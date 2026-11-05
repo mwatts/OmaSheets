@@ -559,7 +559,10 @@ impl ParsedFormula {
         // a name reference fails with `UnknownName`, as it would in a
         // workbook without definitions.
         let defined_names = DefinedNames::default();
-        let external = ExternalCache::default();
+        let external = ExternalCache {
+            reject_references: true,
+            ..ExternalCache::default()
+        };
         Parser::new(source, sheet, &lowered, &defined_names, &external)
             .parse()
             .map(|expression| Self {
@@ -582,7 +585,10 @@ impl ParsedFormula {
             .map(|(name, index)| (name.to_lowercase(), *index))
             .collect();
         let defined_names = DefinedNames::default();
-        let external = ExternalCache::default();
+        let external = ExternalCache {
+            reject_references: true,
+            ..ExternalCache::default()
+        };
         Parser::new_structured(source, sheet, &lowered, &defined_names, &external, context)
             .parse_with_metadata()
             .map(|(expression, structured_tables)| Self {
@@ -1066,6 +1072,11 @@ impl Workbook {
             .or_default()
             .entry(name.into().to_lowercase())
             .or_insert_with(|| definition.into());
+    }
+
+    /// Importers must retain source caches when linked inputs cannot be resolved.
+    pub fn require_external_inputs(&mut self) {
+        self.external.require_inputs = true;
     }
 
     /// Records one external cell. `link_index` is the 1-based order of
@@ -6618,6 +6629,11 @@ struct ExternalCache {
     /// part does not list is `#REF!`, not a blank.
     broken_by_index: HashSet<(u32, String)>,
     broken_by_file: HashSet<(String, String)>,
+    /// Stand-alone parsing has no linked workbook, so an external reference
+    /// is an error instead of a cached value.
+    reject_references: bool,
+    /// A formula compile refuses when a linked cell or sheet is not in the cache.
+    require_inputs: bool,
 }
 
 impl ExternalCache {
@@ -6845,16 +6861,26 @@ fn cached_external_value(
     }
 }
 
-fn lower_external_scalar(cache: &ExternalCache, address: &ExternalAddress) -> Expr {
+fn lower_external_scalar(
+    cache: &ExternalCache,
+    address: &ExternalAddress,
+) -> Result<Expr, FormulaError> {
     match cache.get(&address.book, &address.sheet, address.row, address.column) {
-        Some(value) => value_to_expr(value.clone()),
-        // The sheet is real and this cell was simply empty. A formula that
-        // returns that blank shows 0, matching Excel. An unknown sheet is `#REF!`.
+        Some(value) => Ok(value_to_expr(value.clone())),
+        // A failed refresh lists the cells it still has. Anything it does not
+        // list is `#REF!`, not a blank and not a guess.
         None if cache.refresh_failed(&address.book, &address.sheet) => {
-            Expr::Error(CalcError::InvalidReference)
+            Ok(Expr::Error(CalcError::InvalidReference))
         }
-        None if cache.knows_sheet(&address.book, &address.sheet) => Expr::Empty,
-        None => Expr::Error(CalcError::InvalidReference),
+        // No cached input. Refuse the formula so the importer keeps Excel's
+        // stored result instead of inventing a blank or `#REF!`.
+        None if cache.require_inputs => Err(FormulaError::ExternalReference(
+            "linked cell input is unavailable".into(),
+        )),
+        // Without that demand, a known sheet's missing cell is blank. A formula
+        // that returns that blank shows 0. An unknown sheet is `#REF!`.
+        None if cache.knows_sheet(&address.book, &address.sheet) => Ok(Expr::Empty),
+        None => Ok(Expr::Error(CalcError::InvalidReference)),
     }
 }
 
@@ -6890,6 +6916,11 @@ fn lower_external_range(
     rows: usize,
     columns: usize,
 ) -> Result<Expr, FormulaError> {
+    if cache.require_inputs && !cache.knows_sheet(&anchor.book, &anchor.sheet) {
+        return Err(FormulaError::ExternalReference(
+            "linked sheet inputs are unavailable".into(),
+        ));
+    }
     let requested = rows
         .checked_mul(columns)
         .ok_or(FormulaError::RangeTooLarge)?;
@@ -6973,8 +7004,15 @@ fn lower_external_expressions(
     expression: Expr,
     cache: &ExternalCache,
 ) -> Result<Expr, FormulaError> {
+    if cache.reject_references
+        && matches!(&expression, Expr::External(_) | Expr::ExternalRange { .. })
+    {
+        return Err(FormulaError::ExternalReference(
+            "external inputs are unavailable in native documents".into(),
+        ));
+    }
     Ok(match expression {
-        Expr::External(address) => lower_external_scalar(cache, &address),
+        Expr::External(address) => lower_external_scalar(cache, &address)?,
         Expr::ExternalRange {
             anchor,
             rows,
@@ -10494,6 +10532,36 @@ mod tests {
     }
 
     #[test]
+    fn native_parsing_refuses_external_inputs_instead_of_inventing_values() {
+        for formula in [
+            "=[1]Inputs!A1",
+            "=SUM([1]Inputs!A1:A3)",
+            "=IFERROR('[Book.xlsx]Sheet 1'!A1,0)",
+        ] {
+            assert!(
+                matches!(
+                    ParsedFormula::parse(formula, 0, &HashMap::new()),
+                    Err(FormulaError::ExternalReference(_))
+                ),
+                "{formula}"
+            );
+            assert!(
+                matches!(
+                    ParsedFormula::parse_with_structured_references(
+                        formula,
+                        0,
+                        &HashMap::new(),
+                        StructuredContext::default()
+                    ),
+                    Err(FormulaError::ExternalReference(_))
+                ),
+                "{formula}"
+            );
+        }
+        assert!(ParsedFormula::parse("=LEN(\"[1]Inputs!A1\")", 0, &HashMap::new()).is_ok());
+    }
+
+    #[test]
     fn cached_external_cells_sum_and_defined_names() {
         let mut workbook = Workbook::default();
         workbook.define_sheet(0, "Data");
@@ -12105,10 +12173,12 @@ mod tests {
             ParsedFormula::parse_with_structured_references("=[@Price]", 0, &names, context),
             Err(FormulaError::InvalidStructuredReference(_))
         ));
-        assert!(
-            ParsedFormula::parse_with_structured_references("=[1]Data!A1", 0, &names, context)
-                .is_ok()
-        );
+        // A standalone parse has no linked workbook, so a complete external
+        // address is refused rather than compiled as a blank or a guessed value.
+        assert!(matches!(
+            ParsedFormula::parse_with_structured_references("=[1]Data!A1", 0, &names, context),
+            Err(FormulaError::ExternalReference(_))
+        ));
         assert!(matches!(
             ParsedFormula::parse_with_structured_references("=[1]Data!", 0, &names, context),
             Err(FormulaError::ExternalReference(_))

@@ -45,10 +45,12 @@ used when the file is not opened. A same-named file reached only as the base
 name of an absolute or `file://` target does not replace a populated cache.
 Cached external strings keep their decoded whitespace, including empty values.
 Occupied cells, cached link records and opened targets share the importer's
-cell budget. A cell on a sheet that cache or target workbook knows, with no
-stored value, is blank, and a formula that returns that blank shows 0. A
-sheet whose refresh failed still returns the cells the cache lists; a cell
-that sheet does not list is `#REF!`. An unknown sheet or link is `#REF!`.
+cell budget. Import refuses a formula whose linked cell is not in that cache,
+and keeps Excel's stored result, instead of inventing a blank or `#REF!`.
+A sheet whose refresh failed still returns the cells the cache lists; a cell
+that sheet does not list is `#REF!`. A native workbook that did not demand
+linked inputs treats a missing cell on a known sheet as blank (a formula that
+returns that blank shows 0) and an unknown sheet or link as `#REF!`.
 A missing cell inside an external range on a sheet that refreshed is blank.
 `TODAY`, `NOW`, `RAND` and `RANDBETWEEN` read the stored tick and never the
 system clock. Without a tick or a valid imported random cache they are `#N/A`.
@@ -82,6 +84,28 @@ arguments see those names. A stored name may be written `_xlpm.name`.
 A repeated or cell-like name is `#NAME?`.
 
 ## Registry
+
+### Explicit tick and bounded references
+
+- `TODAY`
+- `NOW`
+- `RAND`
+- `OFFSET`
+- `INDIRECT`
+
+`TODAY`, `NOW` and `RAND` require a persisted `Tick` event before a formula
+can be installed. Use Commands → Data → Refresh date and random formulas
+to create or update that tick. Tick timestamps are UTC Unix milliseconds. Recalculation and
+reopen reuse that tick; a new explicit tick updates the values and dependents.
+RAND uses a fixed deterministic mixing algorithm with the tick, stable native
+cell identity and call order. It is not cryptographic randomness.
+
+`OFFSET` with constant arguments is an ordinary range. A dynamic shift keeps
+that shift's rectangle as its dependency envelope, refuses a result outside
+the grid with `#REF!`, and refuses a height or width over 1,000,000 cells
+with `#NUM!`. `INDIRECT` of A1 text, including text a formula produces and a
+whole column or row, is that reference. R1C1, 3D references, and an external
+workbook are `#REF!`.
 
 ### Matrices and databases
 
@@ -182,7 +206,6 @@ Formula criteria with nonmatching/blank headings are not implemented and return
 - `LOG`
 - `LOG10`
 - `PI`
-- `RAND`
 - `RANDBETWEEN`
 
 ### Text
@@ -220,8 +243,6 @@ Formula criteria with nonmatching/blank headings are not implemented and return
 - `SORT`
 - `LOOKUP`
 - `LET`
-- `OFFSET`
-- `INDIRECT`
 - `CELL`
 - `GETPIVOTDATA`
 
@@ -239,8 +260,6 @@ Formula criteria with nonmatching/blank headings are not implemented and return
 - `DAYS360`
 - `NETWORKDAYS`
 - `WORKDAY`
-- `TODAY`
-- `NOW`
 
 ### Financial
 
@@ -301,3 +320,7 @@ and does not fetch the target. `RANK` is a competition rank over numbers in
 the reference (ties share a rank and the next rank is skipped); a zero or
 omitted order ranks the largest first. An absent target returns `#N/A`.
 `RRI` is `(fv/pv)^(1/nper)-1`; a zero future value returns -1 (total loss).
+
+Native `.omasheets` documents do not yet persist external workbook inputs. Native import therefore retains the source cached value and reports the formula as cached-only; it does not install an external formula that would evaluate to `#REF!` or an empty-range zero. The owned XLSX scorer can resolve linked inputs separately.
+
+Owned XLSX import refuses external scalar formulas without a resolved cell input, and external ranges without any resolved input for their sheet. It retains their source cached values and counts them as unsupported; dependent formulas can still use those caches. Missing cells within an otherwise resolved external range remain blank. This prevents absent workbooks from manufacturing zero or error values and is reflected in the raw coverage denominator.

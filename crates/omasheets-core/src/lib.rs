@@ -1189,10 +1189,62 @@ pub struct SheetSnapshot {
     pub name: String,
     pub rows: Vec<RowId>,
     pub columns: Vec<ColumnId>,
+    /// Engine coordinates of each row, stable across insertion and reorder.
+    /// Empty on a snapshot written before these were recorded; restore then
+    /// uses the view index.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub row_ordinals: BTreeMap<RowId, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_ordinals: BTreeMap<ColumnId, u32>,
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub next_row_ordinal: u32,
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub next_column_ordinal: u32,
     pub column_types: BTreeMap<ColumnId, ColumnType>,
     pub cells: Vec<CellSnapshot>,
     #[serde(default, skip_serializing_if = "SheetPresentation::is_default")]
     pub presentation: SheetPresentation,
+}
+
+fn u32_is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Restores engine coordinates. A snapshot that predates them leaves the map
+/// empty, and the view index is the coordinate those documents used.
+fn restore_ordinals<T: Copy + Ord>(
+    ids: &[T],
+    stored: &BTreeMap<T, u32>,
+    next: u32,
+) -> Result<(BTreeMap<T, u32>, u32), ApplyError> {
+    if stored.is_empty() && next == 0 {
+        if ids.len() != ids.iter().collect::<BTreeSet<_>>().len() {
+            return Err(ApplyError::InvalidDigest);
+        }
+        let map = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index as u32))
+            .collect();
+        return Ok((map, ids.len() as u32));
+    }
+    if stored.len() != ids.len() || ids.iter().any(|id| !stored.contains_key(id)) {
+        return Err(ApplyError::InvalidDigest);
+    }
+    let mut seen = BTreeSet::new();
+    let mut max = 0u32;
+    for value in stored.values() {
+        if !seen.insert(*value) {
+            return Err(ApplyError::InvalidDigest);
+        }
+        max = max.max(*value);
+    }
+    let next = if next > max {
+        next
+    } else {
+        max.saturating_add(1)
+    };
+    Ok((stored.clone(), next))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1294,31 +1346,21 @@ impl Document {
             document.sheet_ordinals.insert(sheet.id, ordinal);
             document.sheet_order.push(sheet.id);
             document.calc.define_sheet(ordinal, sheet.name.clone());
-            let row_ordinals: BTreeMap<RowId, u32> = sheet
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(index, row)| (*row, index as u32))
-                .collect();
-            let column_ordinals: BTreeMap<ColumnId, u32> = sheet
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| (*column, index as u32))
-                .collect();
-            if row_ordinals.len() != sheet.rows.len()
-                || column_ordinals.len() != sheet.columns.len()
-            {
-                return Err(ApplyError::InvalidDigest);
-            }
+            let (row_ordinals, next_row_ordinal) =
+                restore_ordinals(&sheet.rows, &sheet.row_ordinals, sheet.next_row_ordinal)?;
+            let (column_ordinals, next_column_ordinal) = restore_ordinals(
+                &sheet.columns,
+                &sheet.column_ordinals,
+                sheet.next_column_ordinal,
+            )?;
             document.sheets.insert(
                 sheet.id,
                 Sheet {
                     name: sheet.name.clone(),
                     rows: sheet.rows.clone(),
                     columns: sheet.columns.clone(),
-                    next_row_ordinal: sheet.rows.len() as u32,
-                    next_column_ordinal: sheet.columns.len() as u32,
+                    next_row_ordinal,
+                    next_column_ordinal,
                     row_positions: sheet
                         .rows
                         .iter()
@@ -1692,6 +1734,10 @@ impl Document {
                     name: sheet.name.clone(),
                     rows: sheet.rows.clone(),
                     columns: sheet.columns.clone(),
+                    row_ordinals: sheet.row_ordinals.clone(),
+                    column_ordinals: sheet.column_ordinals.clone(),
+                    next_row_ordinal: sheet.next_row_ordinal,
+                    next_column_ordinal: sheet.next_column_ordinal,
                     column_types: sheet.column_types.clone(),
                     presentation: sheet.presentation.clone(),
                     cells: sheet

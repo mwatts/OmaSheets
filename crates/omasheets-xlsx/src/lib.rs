@@ -1164,8 +1164,12 @@ fn file_url_path(url: &str) -> Option<String> {
 }
 
 fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    (text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix))
-        .then_some(&text[prefix.len()..])
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        text.get(prefix.len()..)
+    } else {
+        None
+    }
 }
 
 fn external_book_label(raw_target: &str) -> Option<String> {
@@ -2046,6 +2050,7 @@ fn import_ranges_with_names(
         .collect();
     let mut workbook = Workbook::default();
     workbook.set_date_system(date_system);
+    workbook.require_external_inputs();
     // One recalculation for the whole import instead of one per cell.
     workbook.begin_bulk();
     for sheet in &sheets {
@@ -3658,22 +3663,23 @@ mod tests {
             imported.workbook.value(CellId::new(0, 2, 2)),
             Value::Error(CalcError::InvalidReference)
         );
-        // No link target and no cache: the reference and the defined name
-        // compile, and the missing cell is `#REF!`.
-        assert_eq!(
-            imported.workbook.value(CellId::new(0, 4, 2)),
-            Value::Error(CalcError::InvalidReference)
-        );
-        assert_eq!(
-            imported.workbook.value(CellId::new(0, 5, 2)),
-            Value::Error(CalcError::InvalidReference)
-        );
+        // No linked input: refuse compilation and retain the source cache
+        // (blank here), rather than inventing an error for dependent formulas.
+        assert_eq!(imported.workbook.value(CellId::new(0, 4, 2)), Value::Blank);
+        assert_eq!(imported.workbook.value(CellId::new(0, 5, 2)), Value::Blank);
         let parity = imported.parity();
-        assert_eq!(parity.formula_cells_loaded, 5);
+        // Missing, the bare external reference, and the name whose definition
+        // is an external reference are refused. The three formulas that compile
+        // are the ones that load.
+        assert_eq!(parity.formula_cells_loaded, 3);
         assert_eq!(parity.stored_values_matched, 3);
         assert_eq!(
             imported.report().unsupported_reasons,
-            BTreeMap::from([("unknown_name".to_string(), 1)])
+            BTreeMap::from([
+                ("unknown_name".to_string(), 1),
+                ("external_reference".to_string(), 1),
+                ("unsupported_name".to_string(), 1)
+            ])
         );
     }
 
@@ -3867,6 +3873,36 @@ mod tests {
             link_target,
             &format!(r#"<row r="1"><cell r="A1"><v>{cache_value}</v></cell></row>"#),
         );
+    }
+
+    #[test]
+    fn unavailable_link_inputs_preserve_source_caches_and_dependents() {
+        let root = std::env::temp_dir().join(format!(
+            "omasheets-link-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _cleanup = TempCleanup(root.clone());
+        let source = root.join("Source.xlsx");
+        write_linked_workbook(
+            &source,
+            "Report",
+            r#"<c r="A1"><f>[1]Inputs!B1+2</f><v>12</v></c><c r="B1"><f>SUM([2]Missing!A1:A3)</f><v>15</v></c><c r="C1"><f>A1+B1</f><v>27</v></c><c r="D1"><f>SUM([1]Inputs!A1:A3)</f><v>10</v></c>"#,
+            "",
+            "Missing.xlsx",
+            "10",
+        );
+        let imported = import_xlsx(&source, ImportLimits::default()).unwrap();
+        assert_eq!(imported.unsupported.len(), 2);
+        for (column, expected) in [12.0, 15.0, 27.0, 10.0].into_iter().enumerate() {
+            assert_eq!(
+                imported.workbook.value(CellId::new(0, 0, column as u32)),
+                Value::Number(expected)
+            );
+        }
     }
 
     #[test]
@@ -4113,6 +4149,19 @@ mod tests {
             std::env::temp_dir().join(format!("omasheets-{label}-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         (root.clone(), TempCleanup(root))
+    }
+
+    #[test]
+    fn external_file_urls_handle_short_and_unicode_targets_without_panicking() {
+        for target in ["file://a", "file://é.xlsx", "file://東京.xlsx", "file://"] {
+            let _ = local_relative_target(target);
+        }
+        assert_eq!(strip_ascii_prefix("é", "localhost"), None);
+        assert_eq!(strip_ascii_prefix("12345678é", "localhost"), None);
+        assert_eq!(
+            strip_ascii_prefix("LOCALHOST/a.xlsx", "localhost"),
+            Some("/a.xlsx")
+        );
     }
 
     #[test]
@@ -4410,13 +4459,27 @@ mod tests {
             link,
         );
         let imported = import_xlsx(&source, ImportLimits::default()).unwrap();
-        assert!(imported.unsupported.is_empty());
+        // Missing!A1 has no sheet in the link, and Nominations!Z10 is a hole in
+        // a cached sheet. Both formulas are refused so the stored 0 stays.
+        let mut refused: Vec<_> = imported.unsupported.iter().map(|item| item.cell).collect();
+        refused.sort();
+        assert_eq!(refused, vec![CellId::new(0, 0, 3), CellId::new(0, 9, 25)]);
+        assert!(
+            imported
+                .unsupported
+                .iter()
+                .all(|item| { matches!(item.error, FormulaError::ExternalReference(_)) })
+        );
         assert_eq!(
             imported.workbook.value(CellId::new(0, 9, 4)),
             Value::Number(33926.0)
         );
         assert_eq!(
             imported.workbook.value(CellId::new(0, 9, 25)),
+            Value::Number(0.0)
+        );
+        assert_eq!(
+            imported.workbook.value(CellId::new(0, 0, 3)),
             Value::Number(0.0)
         );
         assert_eq!(
@@ -4430,10 +4493,6 @@ mod tests {
         assert_eq!(
             imported.workbook.value(CellId::new(0, 0, 2)),
             Value::Number(41885.25)
-        );
-        assert_eq!(
-            imported.workbook.value(CellId::new(0, 0, 3)),
-            Value::Error(CalcError::InvalidReference)
         );
 
         let decoy_dir = root.join("decoy");
