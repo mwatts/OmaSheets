@@ -1,0 +1,153 @@
+/// Core spreadsheet data, cell position, formula metadata, and error types.
+namespace calamine
+
+/// Excel cell error values (`#DIV/0!`, `#N/A`, `#NAME?`, etc.).
+@derive(Copy, Eq, Hash, Show)
+pub enum CellErrorType {
+    Div0
+    NA
+    Name
+    Null
+    Num
+    Ref
+    Value
+    GettingData
+}
+
+/// Parses an Excel error literal into its typed [[CellErrorType]].
+pub fn CellErrorType.parse(s: str) -> Option<CellErrorType> {
+    match s {
+        "#DIV/0!" => .Some(.Div0),
+        "#N/A" => .Some(.NA),
+        "#NAME?" => .Some(.Name),
+        "#NULL!" => .Some(.Null),
+        "#NUM!" => .Some(.Num),
+        "#REF!" => .Some(.Ref),
+        "#VALUE!" => .Some(.Value),
+        "#GETTING_DATA" => .Some(.GettingData),
+        _ => .None,
+    }
+}
+
+/// Returns the canonical Excel error text for a [[CellErrorType]].
+pub fn CellErrorType.label(e: CellErrorType) -> str {
+    match e {
+        .Div0 => "#DIV/0!",
+        .NA => "#N/A",
+        .Name => "#NAME?",
+        .Null => "#NULL!",
+        .Num => "#NUM!",
+        .Ref => "#REF!",
+        .Value => "#VALUE!",
+        .GettingData => "#GETTING_DATA",
+    }
+}
+
+/// Distinguishes calendar date/time serials from elapsed duration serials.
+@derive(Copy, Eq, Hash, Show)
+pub enum ExcelDateTimeType {
+    DateTime
+    TimeDelta
+}
+
+/// An Excel date/time serial number paired with its kind and epoch system.
+@derive(Copy, Eq, Show)
+pub struct ExcelDateTime {
+    pub value: f64
+    pub kind: ExcelDateTimeType
+    pub is_1904: bool
+}
+
+/// Constructs an [[ExcelDateTime]] value.
+pub fn ExcelDateTime.new(
+    value: f64,
+    kind: ExcelDateTimeType,
+    is_1904: bool,
+) -> ExcelDateTime {
+    ExcelDateTime { value, kind, is_1904 }
+}
+
+/// Returns the raw Excel serial number.
+pub fn ExcelDateTime.as_f64(dt: ExcelDateTime) -> f64 {
+    dt.value
+}
+
+/// Typed value stored in a spreadsheet cell.
+@derive(Eq, Show)
+pub enum Data {
+    Empty
+    Int(i64)
+    Float(f64)
+    String(str)
+    Bool(bool)
+    DateTime(ExcelDateTime)
+    DateTimeIso(str)
+    DurationIso(str)
+    Error(CellErrorType)
+}
+
+/// Returns `true` only when `d` is [[Data.Empty]].
+pub fn Data.is_empty(d: Data) -> bool {
+    d is .Empty
+}
+
+/// Zero-based worksheet cell coordinate (`(0, 0)` is `A1`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CellPos {
+    pub row: u32
+    pub col: u32
+}
+
+/// Constructs a zero-based [[CellPos]].
+pub fn CellPos.new(row: u32, col: u32) -> CellPos {
+    CellPos { row, col }
+}
+
+/// A value positioned at a zero-based worksheet coordinate.
+@derive(Copy, Eq, Show)
+pub struct Cell<T> {
+    pub pos: CellPos
+    pub value: T
+}
+
+/// Constructs a positioned [[Cell]].
+pub fn Cell.new<T>(pos: CellPos, move value: T) -> Cell<T> {
+    Cell { pos, value }
+}
+
+/// Formula metadata extracted from a worksheet `<f>` element.
+@derive(Eq, Show)
+pub enum XlsxFormulaMetadata {
+    Normal(str)
+    Shared {
+        shared_index: u64
+        formula: str
+        ref_range: Option<str>
+    }
+    SharedDerived(u64)
+    Array {
+        formula: str
+        ref_range: Option<str>
+    }
+}
+
+/// One occupied cell record read from an `.xlsx` worksheet.
+@derive(Eq, Show)
+pub struct CellRecord {
+    pub pos: CellPos
+    pub value: Data
+    pub formula: Option<XlsxFormulaMetadata>
+}
+
+/// Errors returned while reading `.xlsx` packages, worksheets, or formulas.
+@derive(Eq, Show)
+pub enum XlsxError {
+    Zip(str)
+    Xml(str)
+    NotAWorksheet(str)
+    SheetNotFound(str)
+    RelationshipNotFound
+    InvalidCellRef(str)
+    InvalidFormula(str)
+    Malformed(str)
+}

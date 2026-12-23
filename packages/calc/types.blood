@@ -1,0 +1,493 @@
+namespace omasheets.calc
+
+pub const MAX_COLUMNS: u32 = 16_384
+pub const MAX_ROWS: u32 = 1_048_576
+pub const MAX_NAME_DEPTH: u64 = 8
+pub const MAX_RANGE_CELLS: u64 = 1_000_000
+pub const DENSE_RANGE_CELLS: u64 = 5_000_000
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CellId {
+    pub sheet: u32
+    pub row: u32
+    pub column: u32
+}
+
+pub fn CellId.new(sheet: u32, row: u32, column: u32) -> CellId {
+    CellId { sheet, row, column }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CalcError {
+    DivisionByZero
+    InvalidReference
+    NotAvailable
+    InvalidValue
+    InvalidNumber
+    InvalidName
+    NullIntersection
+    Spill
+    Calculation
+    InvalidArguments
+}
+
+pub fn CalcError.label(e: CalcError) -> str {
+    match e {
+        .DivisionByZero => "#DIV/0!"
+        .InvalidReference => "#REF!"
+        .NotAvailable => "#N/A"
+        .InvalidValue => "#VALUE!"
+        .InvalidNumber => "#NUM!"
+        .InvalidName => "#NAME?"
+        .NullIntersection => "#NULL!"
+        .Spill => "#SPILL!"
+        .Calculation => "#CALC!"
+        .InvalidArguments => "#ARGS!"
+    }
+}
+
+pub fn CalcError.parse_literal(text: str) -> Option<CalcError> {
+    if text == "#DIV/0!" { return .Some(.DivisionByZero) }
+    if text == "#REF!" { return .Some(.InvalidReference) }
+    if text == "#N/A" { return .Some(.NotAvailable) }
+    if text == "#VALUE!" { return .Some(.InvalidValue) }
+    if text == "#NUM!" { return .Some(.InvalidNumber) }
+    if text == "#NAME?" { return .Some(.InvalidName) }
+    if text == "#NULL!" { return .Some(.NullIntersection) }
+    if text == "#SPILL!" { return .Some(.Spill) }
+    if text == "#CALC!" { return .Some(.Calculation) }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum Value {
+    Blank
+    Number(f64)
+    Boolean(bool)
+    Text(str)
+    Error(CalcError)
+}
+
+pub fn Value.eq_excel(a: Value, b: Value) -> bool {
+    match a {
+        .Blank => b is .Blank
+        .Number(x) => match b {
+            .Number(y) => x == y || (x.is_nan() && y.is_nan())
+            _ => false
+        }
+        .Boolean(x) => match b {
+            .Boolean(y) => x == y
+            _ => false
+        }
+        .Text(x) => match b {
+            .Text(y) => x == y
+            _ => false
+        }
+        .Error(x) => match b {
+            .Error(y) => x == y
+            _ => false
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct StructuredColumn {
+    pub name: str
+    pub column: u32
+}
+
+@derive(Eq, Show)
+pub struct StructuredTable {
+    pub name: str
+    pub sheet: u32
+    pub header_row: Option<u32>
+    pub totals_row: Option<u32>
+    pub rows: Vec<u32>
+    pub columns: Vec<StructuredColumn>
+}
+
+pub struct StructuredContext {
+    pub tables: Vec<StructuredTable>
+    pub current_table: Option<str>
+    pub current_row: Option<u32>
+}
+
+pub fn StructuredContext.empty() -> StructuredContext {
+    StructuredContext {
+        tables: []
+        current_table: .None
+        current_row: .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum FormulaError {
+    Empty
+    UnexpectedToken(u64)
+    UnsupportedFunction(str)
+    InvalidReference(str)
+    UnknownSheet(str)
+    ExternalReference(str)
+    UnknownName(str)
+    UnknownTable(str)
+    UnknownTableColumn {
+        table: str
+        column: str
+    }
+    InvalidStructuredReference(str)
+    UnsupportedName(str)
+    RangeTooLarge
+    Cycle(Vec<CellId>)
+}
+
+pub fn FormulaError.message(e: FormulaError) -> str {
+    match e {
+        .Empty => "formula is empty"
+        .UnexpectedToken(offset) => "unexpected formula token at byte $offset"
+        .UnsupportedFunction(name) => "unsupported function $name"
+        .InvalidReference(r) => "invalid reference $r"
+        .UnknownSheet(s) => "unknown sheet $s"
+        .ExternalReference(r) => "external workbook reference $r"
+        .UnknownName(n) => "unknown name $n"
+        .UnknownTable(n) => "unknown table $n"
+        .UnknownTableColumn { table, column } => "unknown column $column in table $table"
+        .InvalidStructuredReference(r) => "invalid structured reference $r"
+        .UnsupportedName(n) => "unsupported defined name $n"
+        .RangeTooLarge => "formula range exceeds the M0 safety bound"
+        .Cycle(_) => "formula introduces a cycle"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ArrayValue {
+    pub rows: u64
+    pub columns: u64
+    pub values: Vec<Value>
+}
+
+pub fn ArrayValue.from_parts(rows: u64, columns: u64, move values: Vec<Value>) -> ArrayValue {
+    ArrayValue { rows, columns, values }
+}
+
+pub fn ArrayValue.scalar(move value: Value) -> ArrayValue {
+    let vs: Vec<Value> = [move value]
+    ArrayValue { rows: 1, columns: 1, values: move vs }
+}
+
+@derive(Eq, Hash, Show)
+pub enum ExternalBook {
+    Index(u32)
+    Name(str)
+}
+
+@derive(Eq, Hash, Show)
+pub struct ExternalAddress {
+    pub book: ExternalBook
+    pub sheet: str
+    pub row: u32
+    pub column: u32
+}
+
+@derive(Eq, Hash, Show)
+pub struct ExternalRangeKey {
+    pub anchor: ExternalAddress
+    pub rows: u64
+    pub columns: u64
+}
+
+@derive(Eq, Show)
+pub enum ReferenceGroup {
+    Cell(CellId)
+    Range {
+        anchor: CellId
+        members: Option<Vec<CellId>>
+        rows: u64
+        columns: u64
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub enum RangeKey {
+    Rectangle {
+        anchor: CellId
+        rows: u64
+        columns: u64
+    }
+    Members {
+        members: Vec<CellId>
+        rows: u64
+        columns: u64
+    }
+    Stack {
+        first_sheet: u32
+        last_sheet: u32
+        row: u32
+        column: u32
+        rows: u64
+        columns: u64
+    }
+}
+
+pub fn stack_covers(
+    first_sheet: u32,
+    last_sheet: u32,
+    row: u32,
+    column: u32,
+    rows: u64,
+    columns: u64,
+    cell: CellId,
+) -> bool {
+    cell.sheet >= first_sheet
+        && cell.sheet <= last_sheet
+        && cell.row >= row
+        && cell.column >= column
+        && (cell.row - row).to_u64() < rows
+        && (cell.column - column).to_u64() < columns
+}
+
+pub fn RangeKey.covers(key: RangeKey, cell: CellId) -> bool {
+    match key {
+        .Rectangle { anchor, rows, columns } => {
+            cell.sheet == anchor.sheet
+                && cell.row >= anchor.row
+                && cell.column >= anchor.column
+                && (cell.row - anchor.row).to_u64() < rows
+                && (cell.column - anchor.column).to_u64() < columns
+        }
+        .Members { members, .. } => members.contains(cell)
+        .Stack { first_sheet, last_sheet, row, column, rows, columns } => {
+            stack_covers(first_sheet, last_sheet, row, column, rows, columns, cell)
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BinaryOp {
+    Add
+    Subtract
+    Multiply
+    Divide
+    Power
+    Concat
+    Equal
+    NotEqual
+    Less
+    LessOrEqual
+    Greater
+    GreaterOrEqual
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Function {
+    ReferenceSpan
+    Today
+    Now
+    Rand
+    RandBetween
+    Offset
+    Indirect
+    Transpose
+    MMult
+    DAverage
+    DMax
+    DMin
+    DStDev
+    Sum
+    Average
+    Min
+    Max
+    Count
+    CountA
+    Product
+    Abs
+    Round
+    RoundUp
+    RoundDown
+    Int
+    Mod
+    Power
+    Sqrt
+    If
+    And
+    Or
+    Not
+    IfError
+    Sign
+    Ceiling
+    Floor
+    Trunc
+    Exp
+    Ln
+    Log
+    Log10
+    Pi
+    Len
+    Left
+    Right
+    Mid
+    Trim
+    Upper
+    Lower
+    Proper
+    Concat
+    TextJoin
+    Value
+    Exact
+    CountIf
+    SumIf
+    CountIfs
+    SumIfs
+    AverageIf
+    AverageIfs
+    Index
+    Match
+    VLookup
+    XLookup
+    Date
+    Year
+    Month
+    Day
+    EDate
+    EoMonth
+    Weekday
+    YearFrac
+    Days360
+    NetworkDays
+    WorkDay
+    Lookup
+    Let
+    Pmt
+    Ipmt
+    Ppmt
+    Percentile
+    Pv
+    Irr
+    Npv
+    Xnpv
+    Xirr
+    NormDist
+    NormSDist
+    NormSDistLegacy
+    CovarianceP
+    CovarianceS
+    AverageA
+    Correl
+    IsBlank
+    IsNumber
+    IsText
+    IsLogical
+    IsError
+    N
+    T
+    SumProduct
+    Median
+    Choose
+    SubTotal
+    StDev
+    StDevP
+    Var
+    VarP
+    Na
+    IsNa
+    HLookup
+    Find
+    Rept
+    Row
+    Column
+    Hyperlink
+    Rank
+    Text
+    Rri
+    DateValue
+    Rows
+    Cell
+    Linest
+    Filter
+    Unique
+    Sort
+    GetPivotData
+}
+
+@derive(Copy, Eq, Show)
+pub struct GraphStatistics {
+    pub formula_cells: u64
+    pub range_nodes: u64
+    pub cell_edges: u64
+    pub range_edges: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecalcReport {
+    pub evaluated_cells: u64
+}
+
+/// Flat arena AST node (indexed by u32 in an ExprPool) to avoid recursive inline structs
+/// and deep call stacks.
+@derive(Eq, Show)
+pub enum ExprNode {
+    Number(f64)
+    Boolean(bool)
+    Text(str)
+    Error(CalcError)
+    Empty
+    Local(str)
+    External(ExternalAddress)
+    ExternalRange {
+        anchor: ExternalAddress
+        rows: u64
+        columns: u64
+    }
+    Array(ArrayValue)
+    /// Uncompiled reference (`CellId`) used in ParsedFormula.
+    CellRef(CellId)
+    /// Compiled reference (node index in Workbook graph).
+    NodeRef(u64)
+    UnaryMinus(u32)
+    Percent(u32)
+    Binary {
+        op: BinaryOp
+        left: u32
+        right: u32
+    }
+    /// Uncompiled range used in ParsedFormula.
+    CellRange {
+        anchor: CellId
+        members: Option<Vec<CellId>>
+        rows: u64
+        columns: u64
+    }
+    SheetSpan {
+        first_sheet: u32
+        last_sheet: u32
+        row: u32
+        column: u32
+        rows: u64
+        columns: u64
+    }
+    /// Compiled range pointing to a shared Workbook range node.
+    RangeNode {
+        node: u64
+        rows: u64
+        columns: u64
+    }
+    Call {
+        func: Function
+        args: Vec<u32>
+    }
+}
+
+@derive(Eq, Show)
+pub struct ExprPool {
+    pub nodes: Vec<ExprNode>
+    pub root: u32
+}
+
+pub fn ExprPool.new() -> ExprPool {
+    ExprPool { nodes: [], root: 0 }
+}
+
+pub fn ExprPool.push(mut pool: ExprPool, move node: ExprNode) -> u32 {
+    let id: u32 = pool.nodes.len().to_u32()
+    pool.nodes.push(move node)
+    id
+}

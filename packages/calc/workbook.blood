@@ -1,0 +1,1501 @@
+namespace omasheets.calc
+
+pub const RANGE_BAND_ROWS: u32 = 256
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SheetBandKey {
+    pub sheet: u32
+    pub band: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum RangeShape {
+    Rectangle {
+        anchor: CellId
+        rows: u64
+        columns: u64
+    }
+    Members {
+        rows: u64
+        columns: u64
+    }
+    Stack {
+        first_sheet: u32
+        last_sheet: u32
+        row: u32
+        column: u32
+        rows: u64
+        columns: u64
+    }
+}
+
+pub enum CellInput {
+    Vacant
+    Literal(Value)
+    Formula(ExprPool)
+    Range(RangeShape)
+    Tick
+    Spill(u64)
+}
+
+pub struct CellSlot {
+    pub id: CellId
+    pub input: CellInput
+    pub dependencies: Vec<u64>
+    pub dependents: Vec<u64>
+    pub value: Value
+}
+
+pub struct SpillRecord {
+    pub rows: u64
+    pub columns: u64
+    pub values: Vec<Value>
+    pub members: Vec<u64>
+}
+
+pub enum Bound {
+    Scalar(Value)
+    Grid(ArrayValue)
+}
+
+pub struct EvalCtx {
+    pub evaluating: CellId
+    pub random_slot: u64
+    pub let_scope: Vec<Map<str, Bound>>
+}
+
+pub fn EvalCtx.new(cell: CellId) -> EvalCtx {
+    EvalCtx { evaluating: cell, random_slot: 0, let_scope: [] }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReferenceView {
+    pub has_node: bool
+    pub node: u64
+    pub anchor: CellId
+    pub row: u64
+    pub column: u64
+    pub rows: u64
+    pub columns: u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReferenceView.rectangle(anchor: CellId, rows: u64, columns: u64) -> ReferenceView
+    ensures { r => r.rows == rows && r.columns == columns }
+{
+    ReferenceView { has_node: false, node: 0, anchor, row: 0, column: 0, rows, columns }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ReferenceView.select(v: ReferenceView, row: u64, col: u64, rows: u64, columns: u64) -> ReferenceView
+    ensures { r => r.rows == rows && r.columns == columns }
+{
+    ReferenceView {
+        has_node: v.has_node
+        node: v.node
+        anchor: v.anchor
+        row: v.row + row
+        column: v.column + col
+        rows
+        columns
+    }
+}
+
+pub struct Workbook {
+    pub indices: Map<CellId, u64>
+    pub sheet_cells: Map<u32, Vec<u64>>
+    pub range_bands: Map<SheetBandKey, Vec<u64>>
+    pub cells: Vec<CellSlot>
+    pub dirty_marks: Vec<u64>
+    pub pending: Vec<u64>
+    pub eval_marks: Vec<u64>
+    pub sheet_names: Map<str, u32>
+    pub defined_names: DefinedNames
+    pub external: ExternalCache
+    pub pivot_caches: Vec<omasheets.calc.pivot.PivotCache>
+    pub pivot_tables: Vec<omasheets.calc.pivot.PivotTable>
+    pub ranges: Map<RangeKey, u64>
+    pub free_ranges: Vec<u64>
+    pub generation: u64
+    pub bulk_active: bool
+    pub bulk_seeds: Vec<u64>
+    pub has_tick: bool
+    pub tick_seq: u64
+    pub tick_ms: i64
+    pub tick_node: Option<u64>
+    pub spills: Map<u64, SpillRecord>
+    pub spill_followups: Vec<u64>
+    pub dynamic_edges: Map<u64, Vec<u64>>
+    pub dynamic_errors: Map<u64, CalcError>
+    pub pending_dynamic: Option<Vec<u64>>
+    pub random_keys: Map<CellId, u64>
+    pub late_range_barriers: u64
+    pub array_formulas: Map<CellId, (u64, u64)>
+    pub date_system: omasheets.calc.serial_date.DateSystem
+    pub rand_replay: Map<CellId, f64>
+}
+
+pub fn Workbook.new() -> Workbook {
+    Workbook {
+        indices: Map.new()
+        sheet_cells: Map.new()
+        range_bands: Map.new()
+        cells: []
+        dirty_marks: []
+        pending: []
+        eval_marks: []
+        sheet_names: Map.new()
+        defined_names: DefinedNames.new()
+        external: ExternalCache.new()
+        pivot_caches: []
+        pivot_tables: []
+        ranges: Map.new()
+        free_ranges: []
+        generation: 1
+        bulk_active: false
+        bulk_seeds: []
+        has_tick: false
+        tick_seq: 0
+        tick_ms: 0
+        tick_node: .None
+        spills: Map.new()
+        spill_followups: []
+        dynamic_edges: Map.new()
+        dynamic_errors: Map.new()
+        pending_dynamic: .None
+        random_keys: Map.new()
+        late_range_barriers: 0
+        array_formulas: Map.new()
+        date_system: .Excel1900
+        rand_replay: Map.new()
+    }
+}
+
+pub fn Workbook.set_date_system(mut w: Workbook, sys: omasheets.calc.serial_date.DateSystem) {
+    w.date_system = sys
+}
+
+pub fn Workbook.date_system(w: Workbook) -> omasheets.calc.serial_date.DateSystem {
+    w.date_system
+}
+
+pub fn Workbook.set_random_key(mut w: Workbook, cell: CellId, key: u64) {
+    w.random_keys.insert(cell, key)
+}
+
+pub fn Workbook.replay_cached_random(mut w: Workbook, cell: CellId, value: f64) {
+    if value.is_finite() { w.rand_replay.insert(cell, value) }
+}
+
+pub fn Workbook.define_sheet(mut w: Workbook, index: u32, name: str) {
+    w.sheet_names.insert(ascii_lower(name), index)
+}
+
+pub fn Workbook.define_name(mut w: Workbook, name: str, definition: str) {
+    w.defined_names.define_workbook(name, definition)
+}
+
+pub fn Workbook.define_sheet_name(mut w: Workbook, sheet: u32, name: str, definition: str) {
+    w.defined_names.define_sheet(sheet, name, definition)
+}
+
+pub fn Workbook.require_external_inputs(mut w: Workbook) {
+    w.external.require_inputs = true
+}
+
+pub fn Workbook.cache_external_cell(
+    mut w: Workbook,
+    link_index: u32,
+    book_file: Option<str>,
+    sheet: str,
+    row: u32,
+    column: u32,
+    move value: Value,
+) {
+    w.external.insert(link_index, book_file, sheet, row, column, move value)
+}
+
+pub fn Workbook.note_external_sheet(mut w: Workbook, link_index: u32, book_file: Option<str>, sheet: str) {
+    w.external.note_sheet(link_index, book_file, sheet)
+}
+
+pub fn Workbook.note_broken_external_sheet(mut w: Workbook, link_index: u32, book_file: Option<str>, sheet: str) {
+    w.external.note_broken_sheet(link_index, book_file, sheet)
+}
+
+pub fn Workbook.note_array_formula(mut w: Workbook, cell: CellId, rows: u64, columns: u64) {
+    if rows > 0 && columns > 0 {
+        w.array_formulas.insert(cell, (rows, columns))
+    }
+}
+
+pub fn Workbook.add_pivot_cache(mut w: Workbook, move cache: omasheets.calc.pivot.PivotCache) -> u64 {
+    let idx: u64 = w.pivot_caches.len()
+    w.pivot_caches.push(move cache)
+    idx
+}
+
+pub fn Workbook.add_pivot_table(mut w: Workbook, move table: omasheets.calc.pivot.PivotTable) {
+    w.pivot_tables.push(move table)
+}
+
+pub fn Workbook.value(w: Workbook, cell: CellId) -> Value {
+    match w.indices.lookup(cell) {
+        .Some(idx) => w.cells[idx].value.clone()
+        .None => .Blank
+    }
+}
+
+pub fn Workbook.begin_bulk(mut w: Workbook) {
+    if !w.bulk_active {
+        w.bulk_active = true
+        w.bulk_seeds.clear()
+    }
+}
+
+pub fn Workbook.end_bulk(mut w: Workbook) -> RecalcReport {
+    if !w.bulk_active { return RecalcReport { evaluated_cells: 0 } }
+    w.bulk_active = false
+    let seeds: Vec<u64> = std.mem.take(mut w.bulk_seeds)
+    w.recalculate(seeds.view_of())
+}
+
+pub fn Workbook.set_tick(mut w: Workbook, sequence: u64, unix_ms: i64) -> RecalcReport {
+    w.install_tick(sequence, unix_ms)
+}
+
+pub fn Workbook.advance_tick(mut w: Workbook, at: i64) -> RecalcReport {
+    let next: u64 = if w.has_tick { w.tick_seq + 1 } else { 1 }
+    w.install_tick(next, at)
+}
+
+pub fn Workbook.install_tick(mut w: Workbook, tick: u64, at: i64) -> RecalcReport {
+    w.rand_replay = Map.new()
+    w.has_tick = true
+    w.tick_seq = tick
+    w.tick_ms = at
+    let .Some(node) = w.tick_node else { return RecalcReport { evaluated_cells: 0 } }
+    if w.bulk_active {
+        w.bulk_seeds.push(node)
+        return RecalcReport { evaluated_cells: 0 }
+    }
+    let seeds: [u64; 1] = [node]
+    w.recalculate(seeds)
+}
+
+pub fn Workbook.set_number(mut w: Workbook, cell: CellId, value: f64) -> RecalcReport {
+    w.commit(cell, .Literal(.Number(value)), [])
+}
+
+pub fn Workbook.set_boolean(mut w: Workbook, cell: CellId, value: bool) -> RecalcReport {
+    w.commit(cell, .Literal(.Boolean(value)), [])
+}
+
+pub fn Workbook.set_text(mut w: Workbook, cell: CellId, value: str) -> RecalcReport {
+    w.commit(cell, .Literal(.Text(value.clone())), [])
+}
+
+pub fn Workbook.set_error(mut w: Workbook, cell: CellId, error: CalcError) -> RecalcReport {
+    w.commit(cell, .Literal(.Error(error)), [])
+}
+
+pub fn Workbook.clear(mut w: Workbook, cell: CellId) -> RecalcReport {
+    w.commit(cell, .Literal(.Blank), [])
+}
+
+// --- Range helpers & sheet scan ---
+
+pub fn Workbook.range_shape(w: Workbook, node: u64) -> RangeShape {
+    match w.cells[node].input {
+        .Range(s) => s
+        _ => RangeShape.Rectangle { anchor: CellId.new(0, 0, 0), rows: 0, columns: 0 }
+    }
+}
+
+pub fn Workbook.rectangle_covers(w: Workbook, node: u64, cell: CellId) -> bool {
+    match w.range_shape(node) {
+        .Rectangle { anchor, rows, columns } => {
+            cell.sheet == anchor.sheet
+                && cell.row >= anchor.row
+                && cell.column >= anchor.column
+                && (cell.row - anchor.row).to_u64() < rows
+                && (cell.column - anchor.column).to_u64() < columns
+        }
+        .Members { .. } => false
+        .Stack { first_sheet, last_sheet, row, column, rows, columns } => {
+            stack_covers(first_sheet, last_sheet, row, column, rows, columns, cell)
+        }
+    }
+}
+
+pub fn Workbook.covering_nodes(w: Workbook, cell: CellId) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let key = SheetBandKey { sheet: cell.sheet, band: cell.row / RANGE_BAND_ROWS }
+    if w.range_bands.get_view(key) is .Some(nodes) {
+        for i in 0..nodes.len() {
+            let n: u64 = nodes[i]
+            if w.rectangle_covers(n, cell) { out.push(n) }
+        }
+    }
+    move out
+}
+
+pub fn Workbook.for_each_rectangle_cell(
+    w: Workbook,
+    anchor: CellId,
+    rows: u64,
+    columns: u64,
+    visit: (u64, u64) -> (),
+) {
+    if rows == 0 || columns == 0 { return }
+    let area_small: bool = rows <= 64 && columns <= 64 && rows * columns <= 256
+    if area_small {
+        for r in 0..rows {
+            for c in 0..columns {
+                let cid = CellId.new(anchor.sheet, anchor.row + r.to_u32(), anchor.column + c.to_u32())
+                if w.indices.lookup(cid) is .Some(idx) {
+                    visit(r * columns + c, idx)
+                }
+            }
+        }
+        return
+    }
+    let .Some(list) = w.sheet_cells.get_view(anchor.sheet) else { return }
+    let r1: u32 = anchor.row + rows.to_u32() - 1
+    let c1: u32 = anchor.column + columns.to_u32() - 1
+    for i in 0..list.len() {
+        let idx: u64 = list[i]
+        let id = w.cells[idx].id
+        if id.row >= anchor.row && id.row <= r1 && id.column >= anchor.column && id.column <= c1 {
+            let pos: u64 = (id.row - anchor.row).to_u64() * columns + (id.column - anchor.column).to_u64()
+            visit(pos, idx)
+        }
+    }
+}
+
+pub fn Workbook.for_each_stack_cell(
+    w: Workbook,
+    first_sheet: u32,
+    last_sheet: u32,
+    row: u32,
+    column: u32,
+    rows: u64,
+    columns: u64,
+    visit: (u64, u64) -> (),
+) {
+    let per: u64 = rows * columns
+    let off: u64 = 0
+    for s in first_sheet..=last_sheet {
+        let base: u64 = off * per
+        w.for_each_rectangle_cell(CellId.new(s, row, column), rows, columns) { pos, idx =>
+            visit(base + pos, idx)
+        }
+        off += 1
+    }
+}
+
+pub fn Workbook.range_cell(w: Workbook, node: u64, index: u64) -> Option<u64> {
+    match w.range_shape(node) {
+        .Rectangle { anchor, columns, .. } => {
+            if columns == 0 { return .None }
+            let cid = CellId.new(
+                anchor.sheet,
+                anchor.row + (index / columns).to_u32(),
+                anchor.column + (index % columns).to_u32(),
+            )
+            w.indices.lookup(cid)
+        }
+        .Members { .. } => {
+            if index < w.cells[node].dependencies.len() {
+                .Some(w.cells[node].dependencies[index])
+            } else {
+                .None
+            }
+        }
+        .Stack { first_sheet, row, column, rows, columns, .. } => {
+            let per: u64 = rows * columns
+            if per == 0 || columns == 0 { return .None }
+            let s: u32 = first_sheet + (index / per).to_u32()
+            let within: u64 = index % per
+            w.indices.lookup(CellId.new(s, row + (within / columns).to_u32(), column + (within % columns).to_u32()))
+        }
+    }
+}
+
+pub fn Workbook.range_value(w: Workbook, node: u64, index: u64) -> Value {
+    match w.range_cell(node, index) {
+        .Some(idx) => w.cells[idx].value.clone()
+        .None => .Blank
+    }
+}
+
+pub fn Workbook.range_values(w: Workbook, node: u64) -> Vec<Value> {
+    match w.range_shape(node) {
+        .Rectangle { anchor, rows, columns } => {
+            if rows > DENSE_RANGE_CELLS || columns > DENSE_RANGE_CELLS || rows * columns > DENSE_RANGE_CELLS {
+                return [.Error(.InvalidValue)]
+            }
+            let total: u64 = rows * columns
+            let out: Vec<Value> = Vec.with_capacity(total)
+            for _ in 0..total { out.push(.Blank) }
+            w.for_each_rectangle_cell(anchor, rows, columns) { pos, idx =>
+                let _ = std.mem.replace(mut out[pos], w.cells[idx].value.clone())
+            }
+            move out
+        }
+        .Members { .. } => {
+            let out: Vec<Value> = Vec.with_capacity(w.cells[node].dependencies.len())
+            for m in w.cells[node].dependencies {
+                out.push(w.cells[m].value.clone())
+            }
+            move out
+        }
+        .Stack { first_sheet, last_sheet, row, column, rows, columns } => {
+            let sheets: u64 = (last_sheet - first_sheet).to_u64() + 1
+            if rows > DENSE_RANGE_CELLS || columns > DENSE_RANGE_CELLS || sheets > DENSE_RANGE_CELLS {
+                return [.Error(.InvalidValue)]
+            }
+            let per: u64 = rows * columns
+            if per > DENSE_RANGE_CELLS || sheets * per > DENSE_RANGE_CELLS {
+                return [.Error(.InvalidValue)]
+            }
+            let total: u64 = sheets * per
+            let out: Vec<Value> = Vec.with_capacity(total)
+            for _ in 0..total { out.push(.Blank) }
+            w.for_each_stack_cell(first_sheet, last_sheet, row, column, rows, columns) { pos, idx =>
+                let _ = std.mem.replace(mut out[pos], w.cells[idx].value.clone())
+            }
+            move out
+        }
+    }
+}
+
+pub fn Workbook.range_cells(w: Workbook, node: u64) -> Vec<Option<u64>> {
+    match w.range_shape(node) {
+        .Rectangle { anchor, rows, columns } => {
+            let total: u64 = rows * columns
+            let out: Vec<Option<u64>> = Vec.with_capacity(total)
+            for _ in 0..total { out.push(.None) }
+            w.for_each_rectangle_cell(anchor, rows, columns) { pos, idx =>
+                out[pos] = .Some(idx)
+            }
+            move out
+        }
+        .Members { .. } => {
+            let out: Vec<Option<u64>> = Vec.with_capacity(w.cells[node].dependencies.len())
+            for m in w.cells[node].dependencies { out.push(.Some(m)) }
+            move out
+        }
+        .Stack { first_sheet, last_sheet, row, column, rows, columns } => {
+            let sheets: u64 = (last_sheet - first_sheet).to_u64() + 1
+            let total: u64 = sheets * rows * columns
+            if total > DENSE_RANGE_CELLS { return [.None] }
+            let out: Vec<Option<u64>> = Vec.with_capacity(total)
+            for _ in 0..total { out.push(.None) }
+            w.for_each_stack_cell(first_sheet, last_sheet, row, column, rows, columns) { pos, idx =>
+                out[pos] = .Some(idx)
+            }
+            move out
+        }
+    }
+}
+
+// --- ReferenceView methods ---
+
+pub fn ReferenceView.cell(v: ReferenceView, w: Workbook, row: u64, col: u64) -> CellId {
+    if v.has_node {
+        match w.range_shape(v.node) {
+            .Rectangle { anchor, .. } => CellId.new(
+                anchor.sheet,
+                anchor.row + (v.row + row).to_u32(),
+                anchor.column + (v.column + col).to_u32(),
+            )
+            .Members { columns, .. } => {
+                let idx: u64 = (v.row + row) * columns + v.column + col
+                w.cells[w.cells[v.node].dependencies[idx]].id
+            }
+            .Stack { first_sheet, row: orig_r, column: orig_c, rows: sr, columns: sc, .. } => {
+                let per: u64 = if sr * sc > 0 { sr * sc } else { 1 }
+                let vc: u64 = if v.columns > 0 { v.columns } else { 1 }
+                let idx: u64 = (v.row + row) * vc + v.column + col
+                let sheet: u32 = first_sheet + (idx / per).to_u32()
+                let within: u64 = idx % per
+                let sc_safe: u64 = if sc > 0 { sc } else { 1 }
+                CellId.new(sheet, orig_r + (within / sc_safe).to_u32(), orig_c + (within % sc_safe).to_u32())
+            }
+        }
+    } else {
+        CellId.new(
+            v.anchor.sheet,
+            v.anchor.row + (v.row + row).to_u32(),
+            v.anchor.column + (v.column + col).to_u32(),
+        )
+    }
+}
+
+pub fn ReferenceView.origin(v: ReferenceView, w: Workbook) -> (CellId, u64, u64) {
+    (v.cell(w, 0, 0), v.rows, v.columns)
+}
+
+pub fn ReferenceView.value_at(v: ReferenceView, w: Workbook, index: u64) -> Value {
+    w.value(v.cell(w, index / v.columns, index % v.columns))
+}
+
+pub fn ReferenceView.to_array(v: ReferenceView, w: Workbook) -> ArrayValue {
+    if v.rows > DENSE_RANGE_CELLS || v.columns > DENSE_RANGE_CELLS || v.rows * v.columns > DENSE_RANGE_CELLS {
+        return ArrayValue.scalar(.Error(.InvalidValue))
+    }
+    let count: u64 = v.rows * v.columns
+    let vals: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count { vals.push(v.value_at(w, i)) }
+    ArrayValue.from_parts(v.rows, v.columns, move vals)
+}
+
+pub fn ReferenceView.to_scalar(v: ReferenceView, w: Workbook, origin: CellId) -> Value {
+    if v.rows == 1 && v.columns == 1 { return v.value_at(w, 0) }
+    let count: u64 = v.rows * v.columns
+    for i in 0..count {
+        let c: CellId = v.cell(w, i / v.columns, i % v.columns)
+        if (v.columns == 1 || c.column == origin.column) && (v.rows == 1 || c.row == origin.row) {
+            return w.value(c)
+        }
+    }
+    .Error(.InvalidValue)
+}
+
+// --- Graph allocation, bands, cells, ranges ---
+
+pub fn Workbook.remove_dependent(mut w: Workbook, idx: u64, target: u64) {
+    let list: Vec<u64> = std.mem.take(mut w.cells[idx].dependents)
+    list.retain { d => d != target }
+    w.cells[idx].dependents = move list
+}
+
+pub fn Workbook.remove_dependency(mut w: Workbook, idx: u64, target: u64) {
+    let list: Vec<u64> = std.mem.take(mut w.cells[idx].dependencies)
+    list.retain { d => d != target }
+    w.cells[idx].dependencies = move list
+}
+
+pub fn Workbook.ensure_cell(mut w: Workbook, cell: CellId) -> u64 {
+    if w.indices.lookup(cell) is .Some(idx) { return idx }
+    let idx: u64 = w.cells.len()
+    w.indices.insert(cell, idx)
+    match w.sheet_cells.remove(cell.sheet) {
+        .Some(list) => {
+            list.push(idx)
+            w.sheet_cells.insert(cell.sheet, move list)
+        }
+        .None => {
+            let list: Vec<u64> = [idx]
+            w.sheet_cells.insert(cell.sheet, move list)
+        }
+    }
+    w.cells.push(CellSlot {
+        id: cell
+        input: .Literal(.Blank)
+        dependencies: []
+        dependents: []
+        value: .Blank
+    })
+    w.dirty_marks.push(0)
+    w.pending.push(0)
+    w.eval_marks.push(0)
+    idx
+}
+
+priv fn Workbook.ensure_tick_node(mut w: Workbook) -> u64 {
+    if w.tick_node is .Some(n) { return n }
+    let node: u64 = w.cells.len()
+    w.cells.push(CellSlot {
+        id: CellId.new(4_294_967_295u32, 0, 0)
+        input: .Tick
+        dependencies: []
+        dependents: []
+        value: .Blank
+    })
+    w.dirty_marks.push(0)
+    w.pending.push(0)
+    w.eval_marks.push(0)
+    w.tick_node = .Some(node)
+    node
+}
+
+priv fn Workbook.register_range_bands(mut w: Workbook, node: u64, anchor: CellId, rows: u64) {
+    if rows == 0 { return }
+    let last_row: u32 = anchor.row + rows.to_u32() - 1
+    let b0: u32 = anchor.row / RANGE_BAND_ROWS
+    let b1: u32 = last_row / RANGE_BAND_ROWS
+    for band in b0..=b1 {
+        let key = SheetBandKey { sheet: anchor.sheet, band }
+        match w.range_bands.remove(key) {
+            .Some(list) => {
+                list.push(node)
+                w.range_bands.insert(key, move list)
+            }
+            .None => {
+                let list: Vec<u64> = [node]
+                w.range_bands.insert(key, move list)
+            }
+        }
+    }
+}
+
+priv fn Workbook.unregister_range_bands(mut w: Workbook, node: u64, anchor: CellId, rows: u64) {
+    if rows == 0 { return }
+    let last_row: u32 = anchor.row + rows.to_u32() - 1
+    let b0: u32 = anchor.row / RANGE_BAND_ROWS
+    let b1: u32 = last_row / RANGE_BAND_ROWS
+    for band in b0..=b1 {
+        let key = SheetBandKey { sheet: anchor.sheet, band }
+        if w.range_bands.remove(key) is .Some(list) {
+            list.retain { cand => cand != node }
+            if list.len() > 0 {
+                w.range_bands.insert(key, move list)
+            }
+        }
+    }
+}
+
+pub fn Workbook.ensure_range(mut w: Workbook, key: RangeKey) -> u64 {
+    if w.ranges.lookup(key) is .Some(node) { return node }
+    let member_indices: Vec<u64> = []
+    if key is .Members { members, .. } {
+        for m in members { member_indices.push(w.ensure_cell(m)) }
+    }
+    let node: u64 = (try w.free_ranges.pop()).ok() ?? w.cells.len()
+    let slot: CellSlot = match key {
+        .Rectangle { anchor, rows, columns } => {
+            w.register_range_bands(node, anchor, rows)
+            CellSlot {
+                id: anchor
+                input: .Range(.Rectangle { anchor, rows, columns })
+                dependencies: []
+                dependents: []
+                value: .Blank
+            }
+        }
+        .Members { members, rows, columns } => {
+            for m in member_indices { w.cells[m].dependents.push(node) }
+            CellSlot {
+                id: members[0]
+                input: .Range(.Members { rows, columns })
+                dependencies: move member_indices
+                dependents: []
+                value: .Blank
+            }
+        }
+        .Stack { first_sheet, last_sheet, row, column, rows, columns } => {
+            for s in first_sheet..=last_sheet {
+                w.register_range_bands(node, CellId.new(s, row, column), rows)
+            }
+            CellSlot {
+                id: CellId.new(first_sheet, row, column)
+                input: .Range(.Stack { first_sheet, last_sheet, row, column, rows, columns })
+                dependencies: []
+                dependents: []
+                value: .Blank
+            }
+        }
+    }
+    if node == w.cells.len() {
+        w.cells.push(move slot)
+        w.dirty_marks.push(0)
+        w.pending.push(0)
+        w.eval_marks.push(0)
+    } else {
+        let _ = std.mem.replace(mut w.cells[node], move slot)
+        w.dirty_marks[node] = 0
+        w.pending[node] = 0
+        w.eval_marks[node] = 0
+    }
+    w.ranges.insert(key.clone(), node)
+    node
+}
+
+pub fn Workbook.retire_range(mut w: Workbook, node: u64) {
+    if w.cells[node].dependents.len() > 0 { return }
+    let .Range(shape) = w.cells[node].input else { return }
+    let key: RangeKey = match shape {
+        .Rectangle { anchor, rows, columns } => {
+            w.unregister_range_bands(node, anchor, rows)
+            RangeKey.Rectangle { anchor, rows, columns }
+        }
+        .Members { rows, columns } => {
+            let ms: Vec<CellId> = []
+            for m in w.cells[node].dependencies { ms.push(w.cells[m].id) }
+            RangeKey.Members { members: move ms, rows, columns }
+        }
+        .Stack { first_sheet, last_sheet, row, column, rows, columns } => {
+            for s in first_sheet..=last_sheet {
+                w.unregister_range_bands(node, CellId.new(s, row, column), rows)
+            }
+            RangeKey.Stack { first_sheet, last_sheet, row, column, rows, columns }
+        }
+    }
+    let _ = w.ranges.remove(key)
+    let deps: Vec<u64> = std.mem.take(mut w.cells[node].dependencies)
+    for m in deps {
+        w.remove_dependent(m, node)
+    }
+    w.cells[node].dependents.clear()
+    let _ = std.mem.replace(mut w.cells[node].input, .Vacant)
+    w.free_ranges.push(node)
+}
+
+pub fn Workbook.statistics(w: Workbook) -> GraphStatistics {
+    let formulas: u64 = 0
+    let rnodes: u64 = 0
+    let cedges: u64 = 0
+    let redges: u64 = 0
+    for c in w.cells {
+        match c.input {
+            .Range(_) => {
+                rnodes += 1
+                redges += c.dependencies.len()
+            }
+            .Formula(_) => {
+                formulas += 1
+                cedges += c.dependencies.len()
+            }
+            .Literal(_) | .Spill(_) => {
+                cedges += c.dependencies.len()
+            }
+            .Tick | .Vacant => ()
+        }
+    }
+    GraphStatistics {
+        formula_cells: formulas
+        range_nodes: rnodes
+        cell_edges: cedges
+        range_edges: redges
+    }
+}
+
+// --- Spill management ---
+
+priv fn Workbook.blocks_spill(w: Workbook, idx: u64, anchor: u64) -> bool {
+    match w.cells[idx].input {
+        .Spill(owner) => owner != anchor
+        .Literal(.Blank) => false
+        .Vacant => false
+        _ => true
+    }
+}
+
+priv fn Workbook.clear_members(mut w: Workbook, members: [u64], anchor: u64) -> Vec<u64> {
+    let cleared: Vec<u64> = []
+    for m in members {
+        if w.cells[m].input is .Spill(owner) && owner == anchor {
+            let _ = std.mem.replace(mut w.cells[m].input, .Literal(.Blank))
+            let _ = std.mem.replace(mut w.cells[m].value, .Blank)
+            w.cells[m].dependencies.clear()
+            cleared.push(m)
+        }
+    }
+    move cleared
+}
+
+pub fn Workbook.retract_spill(mut w: Workbook, anchor: u64) -> Vec<u64> {
+    let .Some(spill) = w.spills.remove(anchor) else { return [] }
+    w.clear_members(spill.members.view_of(), anchor)
+}
+
+priv fn Workbook.anchors_covering(w: Workbook, cell: CellId) -> Vec<u64> {
+    let out: Vec<u64> = []
+    w.spills.for_each { anchor, spill =>
+        let id = w.cells[anchor].id
+        if cell != id && cell.sheet == id.sheet && cell.row >= id.row && cell.column >= id.column
+            && (cell.row - id.row).to_u64() < spill.rows
+            && (cell.column - id.column).to_u64() < spill.columns
+        {
+            out.push(anchor)
+        }
+    }
+    move out
+}
+
+pub fn Workbook.spill_member_value(w: Workbook, member: u64, anchor: u64) -> Value {
+    let .Some(spill) = w.spills.get_view(anchor) else { return .Blank }
+    let id = w.cells[member].id
+    let aid = w.cells[anchor].id
+    if id.sheet != aid.sheet || id.row < aid.row || id.column < aid.column { return .Blank }
+    let r: u64 = (id.row - aid.row).to_u64()
+    let c: u64 = (id.column - aid.column).to_u64()
+    let idx: u64 = r * spill.columns + c
+    if idx < spill.values.len() { spill.values[idx].clone() } else { .Blank }
+}
+
+pub fn Workbook.clear_array_literals(mut w: Workbook, anchor: u64, rows: u64, columns: u64) {
+    let id = w.cells[anchor].id
+    for r in 0..rows {
+        for c in 0..columns {
+            if r == 0 && c == 0 { continue }
+            let cid = CellId.new(id.sheet, id.row + r.to_u32(), id.column + c.to_u32())
+            if w.indices.lookup(cid) is .Some(idx) {
+                let is_lit: bool = w.cells[idx].input is .Literal(_) || w.cells[idx].input is .Vacant
+                if is_lit {
+                    let _ = std.mem.replace(mut w.cells[idx].input, .Vacant)
+                    let _ = std.mem.replace(mut w.cells[idx].value, .Blank)
+                    w.cells[idx].dependencies.clear()
+                }
+            }
+        }
+    }
+}
+
+pub fn Workbook.publish_spill(mut w: Workbook, anchor: u64, move arr: ArrayValue) -> Value {
+    let id = w.cells[anchor].id
+    if arr.rows == 0 || arr.columns == 0 || arr.rows > MAX_RANGE_CELLS || arr.columns > MAX_RANGE_CELLS {
+        let cleared: Vec<u64> = w.retract_spill(anchor)
+        for m in cleared { w.spill_followups.push(m) }
+        return .Error(.InvalidNumber)
+    }
+    let count: u64 = arr.rows * arr.columns
+    if arr.values.len() != count || count > MAX_RANGE_CELLS {
+        let cleared: Vec<u64> = w.retract_spill(anchor)
+        for m in cleared { w.spill_followups.push(m) }
+        return .Error(.InvalidNumber)
+    }
+    let last_r: u64 = id.row.to_u64() + arr.rows - 1
+    let last_c: u64 = id.column.to_u64() + arr.columns - 1
+    if last_r >= MAX_ROWS.to_u64() || last_c >= MAX_COLUMNS.to_u64() {
+        let cleared: Vec<u64> = w.retract_spill(anchor)
+        for m in cleared { w.spill_followups.push(m) }
+        return .Error(.Spill)
+    }
+    let blocked: bool = false
+    for r in 0..arr.rows {
+        if blocked { break }
+        for c in 0..arr.columns {
+            if r == 0 && c == 0 { continue }
+            let cid = CellId.new(id.sheet, id.row + r.to_u32(), id.column + c.to_u32())
+            if w.indices.lookup(cid) is .Some(idx) && w.blocks_spill(idx, anchor) {
+                blocked = true
+                break
+            }
+        }
+    }
+    let old_members: Vec<u64> = match w.spills.remove(anchor) {
+        .Some(sp) => move sp.members
+        .None => []
+    }
+    let cleared: Vec<u64> = w.clear_members(old_members.view_of(), anchor)
+    if blocked {
+        w.spills.insert(anchor, SpillRecord { rows: arr.rows, columns: arr.columns, values: [], members: [] })
+        for m in cleared { w.spill_followups.push(m) }
+        return .Error(.Spill)
+    }
+    let members: Vec<u64> = []
+    for r in 0..arr.rows {
+        for c in 0..arr.columns {
+            if r == 0 && c == 0 { continue }
+            let cid = CellId.new(id.sheet, id.row + r.to_u32(), id.column + c.to_u32())
+            let m: u64 = w.ensure_cell(cid)
+            let _ = std.mem.replace(mut w.cells[m].input, .Spill(anchor))
+            let _ = std.mem.replace(mut w.cells[m].value, arr.values[r * arr.columns + c].clone())
+            w.cells[m].dependencies.clear()
+            members.push(m)
+        }
+    }
+    let anchor_val: Value = arr.values[0].clone()
+    for m in cleared { w.spill_followups.push(m) }
+    for m in members { w.spill_followups.push(m) }
+    w.spills.insert(anchor, SpillRecord {
+        rows: arr.rows
+        columns: arr.columns
+        values: move arr.values
+        members: move members
+    })
+    move anchor_val
+}
+
+// --- Cycle detection, commit, and topological recalculation ---
+
+priv fn sort_dedup_u64(mut v: Vec<u64>) {
+    v.sort()
+    let out: Vec<u64> = Vec.with_capacity(v.len())
+    for x in v {
+        if out.len() == 0 || out[out.len() - 1] != x { out.push(x) }
+    }
+    v = move out
+}
+
+pub fn Workbook.prospective_cycle(
+    w: Workbook,
+    changed: CellId,
+    dep_cells: Set<CellId>,
+    range_nodes: [u64],
+) -> Option<Vec<CellId>> {
+    if dep_cells.contains(changed) {
+        return .Some([changed, changed])
+    }
+    for rn in range_nodes {
+        if w.rectangle_covers(rn, changed) { return .Some([changed, changed]) }
+    }
+    let targets: Set<u64> = Set.new()
+    for dc in dep_cells.items_view() {
+        if w.indices.lookup(dc) is .Some(idx) { let _ = targets.insert(idx) }
+    }
+    for rn in range_nodes { let _ = targets.insert(rn) }
+    if targets.len() == 0 { return .None }
+    let roots: Vec<u64> = match w.indices.lookup(changed) {
+        .Some(idx) => [idx]
+        .None => w.covering_nodes(changed)
+    }
+    if roots.len() == 0 { return .None }
+    let n: u64 = w.cells.len()
+    let sentinel: u64 = std.u64.MAX
+    let parents: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { parents.push(sentinel) }
+    let queue: Vec<u64> = []
+    for r in roots {
+        parents[r] = r
+        queue.push(r)
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur: u64 = queue[head]
+        head += 1
+        if targets.contains(cur) {
+            let path: Vec<u64> = [cur]
+            let cursor: u64 = cur
+            while parents[cursor] != cursor {
+                cursor = parents[cursor]
+                path.push(cursor)
+            }
+            path.reverse()
+            let cells: Vec<CellId> = []
+            for idx in path {
+                let skip: bool = w.cells[idx].input is .Range(_) || w.cells[idx].input is .Tick
+                if !skip { cells.push(w.cells[idx].id) }
+            }
+            let out: Vec<CellId> = []
+            if cells.len() == 0 || cells[0] != changed { out.push(changed) }
+            for c in cells { out.push(c) }
+            out.push(changed)
+            return .Some(move out)
+        }
+        for dep in w.cells[cur].dependents {
+            if parents[dep] == sentinel {
+                parents[dep] = cur
+                queue.push(dep)
+            }
+        }
+        let is_barrier: bool = w.cells[cur].input is .Range(_) || w.cells[cur].input is .Tick
+        if !is_barrier {
+            let cov: Vec<u64> = w.covering_nodes(w.cells[cur].id)
+            for node in cov {
+                if parents[node] == sentinel {
+                    parents[node] = cur
+                    queue.push(node)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Workbook.commit(mut w: Workbook, cell: CellId, move input: CellInput, move deps: Vec<u64>) -> RecalcReport {
+    let changed: u64 = w.ensure_cell(cell)
+    let extra: Vec<u64> = w.retract_spill(changed)
+    if w.cells[changed].input is .Spill(anc) { extra.push(anc) }
+    let covering: Vec<u64> = w.anchors_covering(cell)
+    for a in covering { extra.push(a) }
+    extra.retain { idx => idx != changed }
+    sort_dedup_u64(mut extra)
+    let previous: Vec<u64> = std.mem.take(mut w.cells[changed].dependencies)
+    for dep in previous {
+        w.remove_dependent(dep, changed)
+    }
+    for dep in deps {
+        w.cells[dep].dependents.push(changed)
+    }
+    let _ = std.mem.replace(mut w.cells[changed].input, move input)
+    w.cells[changed].dependencies = move deps
+    let _ = std.mem.replace(mut w.cells[changed].value, .Blank)
+    for dep in previous { w.retire_range(dep) }
+    let pend_dyn: Option<Vec<u64>> = std.mem.replace(mut w.pending_dynamic, .None)
+    match move pend_dyn {
+        .Some(dyn_vec) => {
+            if dyn_vec.len() > 0 {
+                w.dynamic_edges.insert(changed, move dyn_vec)
+            } else {
+                let _ = w.dynamic_edges.remove(changed)
+                let _ = w.dynamic_errors.remove(changed)
+            }
+        }
+        .None => {
+            let _ = w.dynamic_edges.remove(changed)
+            let _ = w.dynamic_errors.remove(changed)
+        }
+    }
+    let seeds: Vec<u64> = Vec.with_capacity(1 + extra.len())
+    seeds.push(changed)
+    for e in extra { seeds.push(e) }
+    if w.bulk_active {
+        for s in seeds { w.bulk_seeds.push(s) }
+        return RecalcReport { evaluated_cells: 0 }
+    }
+    w.recalculate(seeds.view_of())
+}
+
+priv fn Workbook.recalculate(mut w: Workbook, seeds: [u64]) -> RecalcReport {
+    let total: u64 = w.recalculate_once(seeds)
+    for _ in 0..4 {
+        let follow: Vec<u64> = std.mem.take(mut w.spill_followups)
+        if follow.len() == 0 { break }
+        total += w.recalculate_once(follow.view_of())
+    }
+    w.spill_followups.clear()
+    RecalcReport { evaluated_cells: total }
+}
+
+priv fn Workbook.recalculate_once(mut w: Workbook, seeds: [u64]) -> u64 {
+    while w.eval_marks.len() < w.cells.len() { w.eval_marks.push(0) }
+    w.generation = w.generation + 1
+    let gen: u64 = w.generation
+    w.late_range_barriers = 0
+    let dirty: Vec<u64> = Vec.with_capacity(seeds.len())
+    for s in seeds {
+        if w.dirty_marks[s] != gen {
+            w.dirty_marks[s] = gen
+            dirty.push(s)
+        }
+    }
+    let rect_pending: Map<u64, u64> = Map.new()
+    let cursor: u64 = 0
+    while cursor < dirty.len() {
+        let idx: u64 = dirty[cursor]
+        cursor += 1
+        let deps_copy: Vec<u64> = w.cells[idx].dependents.clone()
+        for dep in deps_copy {
+            if w.dirty_marks[dep] != gen {
+                w.dirty_marks[dep] = gen
+                dirty.push(dep)
+            }
+        }
+        let is_barrier: bool = w.cells[idx].input is .Range(_) || w.cells[idx].input is .Tick
+        if !is_barrier {
+            let cov: Vec<u64> = w.covering_nodes(w.cells[idx].id)
+            for node in cov {
+                if w.dirty_marks[node] != gen {
+                    w.dirty_marks[node] = gen
+                    dirty.push(node)
+                }
+                let prev_c: u64 = rect_pending.lookup(node) ?? 0
+                rect_pending.insert(node, prev_c + 1)
+            }
+        }
+    }
+    for idx in dirty {
+        w.pending[idx] = match rect_pending.lookup(idx) {
+            .Some(c) => c
+            .None => {
+                let cnt: u64 = 0
+                for d in w.cells[idx].dependencies {
+                    if w.dirty_marks[d] == gen { cnt += 1 }
+                }
+                cnt
+            }
+        }
+    }
+    let ready: Vec<u64> = []
+    for idx in dirty {
+        if w.pending[idx] == 0 { ready.push(idx) }
+    }
+    let rhead: u64 = 0
+    let eval_count: u64 = 0
+    while rhead < ready.len() {
+        let ci: u64 = ready[rhead]
+        rhead += 1
+        let step_res: StepOutcome = w.step_cell(ci, gen)
+        match move step_res {
+            .Deferred => continue
+            .Barrier => {
+                w.eval_marks[ci] = gen
+            }
+            .Done(val) => {
+                let stored: Value = if w.cells[ci].input is .Formula(_) && val is .Blank {
+                    .Number(0.0)
+                } else {
+                    move val
+                }
+                w.eval_marks[ci] = gen
+                let _ = std.mem.replace(mut w.cells[ci].value, move stored)
+                eval_count += 1
+            }
+        }
+        let released: Vec<u64> = []
+        for dep in w.cells[ci].dependents {
+            if w.dirty_marks[dep] == gen { released.push(dep) }
+        }
+        let is_barrier: bool = w.cells[ci].input is .Range(_) || w.cells[ci].input is .Tick
+        if !is_barrier {
+            let cov: Vec<u64> = w.covering_nodes(w.cells[ci].id)
+            for node in cov {
+                if w.dirty_marks[node] == gen { released.push(node) }
+            }
+        }
+        for succ in released {
+            if w.pending[succ] > 0 {
+                w.pending[succ] -= 1
+                if w.pending[succ] == 0 { ready.push(succ) }
+            }
+        }
+    }
+    eval_count
+}
+
+pub enum StepOutcome {
+    Deferred
+    Barrier
+    Done(Value)
+}
+
+// --- Compile & dependency collection ---
+
+priv fn narrow_index_args(mut pool: ExprPool, move args: Vec<u32>) -> Vec<u32> {
+    if args.len() != 2 && args.len() != 3 { return move args }
+    let .CellRange { anchor, members, rows, columns } = pool.nodes[args[0].to_u64()].clone() else {
+        return move args
+    }
+    let horiz: bool = rows == 1 && args.len() == 2
+    let sel_r: Option<u64> = if horiz {
+        .None
+    } else {
+        match pool.nodes[args[1].to_u64()] {
+            .Number(v) => if v.is_finite() && v >= 1.0 && v.trunc() <= rows.to_f64() { .Some(v.trunc().to_u64() - 1) } else { .None }
+            _ => .None
+        }
+    }
+    let sel_c: Option<u64> = if horiz {
+        match pool.nodes[args[1].to_u64()] {
+            .Number(v) => if v.is_finite() && v >= 1.0 && v.trunc() <= columns.to_f64() { .Some(v.trunc().to_u64() - 1) } else { .None }
+            _ => .None
+        }
+    } else if args.len() == 3 {
+        match pool.nodes[args[2].to_u64()] {
+            .Number(v) => if v.is_finite() && v >= 1.0 && v.trunc() <= columns.to_f64() { .Some(v.trunc().to_u64() - 1) } else { .None }
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    if sel_r is .None && sel_c is .None { return move args }
+    let out: Vec<u32> = args.clone()
+    if out.len() == 2 && !horiz {
+        out.push(pool.push(.Number(if columns == 1 { 1.0 } else { 0.0 })))
+    }
+    let fr: u64 = sel_r ?? 0
+    let fc: u64 = sel_c ?? 0
+    let nr: u64 = if sel_r.is_some() { 1 } else { rows }
+    let nc: u64 = if sel_c.is_some() { 1 } else { columns }
+    let new_range: u32 = match members {
+        .Some(ms) => {
+            let sel: Vec<CellId> = []
+            for r in fr..(fr + nr) {
+                for c in fc..(fc + nc) {
+                    sel.push(ms[r * columns + c])
+                }
+            }
+            let na: CellId = sel[0]
+            pool.push(.CellRange { anchor: na, members: .Some(move sel), rows: nr, columns: nc })
+        }
+        .None => pool.push(.CellRange {
+            anchor: CellId.new(anchor.sheet, anchor.row + fr.to_u32(), anchor.column + fc.to_u32())
+            members: .None
+            rows: nr
+            columns: nc
+        })
+    }
+    out[0] = new_range
+    if sel_r.is_some() || (horiz && sel_c.is_some()) { out[1] = pool.push(.Number(1.0)) }
+    if !horiz && sel_c.is_some() { out[2] = pool.push(.Number(1.0)) }
+    move out
+}
+
+priv fn narrow_refs_in_pool(mut pool: ExprPool, id: u32) -> u32 {
+    let idx: u64 = id.to_u64()
+    match pool.nodes[idx] {
+        .UnaryMinus(inner) => {
+            let ni: u32 = narrow_refs_in_pool(mut pool, inner)
+            let _ = std.mem.replace(mut pool.nodes[idx], .UnaryMinus(ni))
+            id
+        }
+        .Percent(inner) => {
+            let ni: u32 = narrow_refs_in_pool(mut pool, inner)
+            let _ = std.mem.replace(mut pool.nodes[idx], .Percent(ni))
+            id
+        }
+        .Binary { op, left, right } => {
+            let nl: u32 = narrow_refs_in_pool(mut pool, left)
+            let nr: u32 = narrow_refs_in_pool(mut pool, right)
+            let _ = std.mem.replace(mut pool.nodes[idx], .Binary { op, left: nl, right: nr })
+            id
+        }
+        .Call { func, args } => {
+            let new_args: Vec<u32> = Vec.with_capacity(args.len())
+            let orig: Vec<u32> = args.clone()
+            for a in orig { new_args.push(narrow_refs_in_pool(mut pool, a)) }
+            if func == .Index && (new_args.len() == 2 || new_args.len() == 3) {
+                new_args = narrow_index_args(mut pool, move new_args)
+            } else if func == .ReferenceSpan && new_args.len() == 3 {
+                let env_is_rect: bool = match pool.nodes[new_args[2].to_u64()] {
+                    .CellRange { members, .. } => members is .None
+                    _ => false
+                }
+                if env_is_rect {
+                    if reference_bounds(pool, new_args[0]) is .Some(b1) && reference_bounds(pool, new_args[1]) is .Some(b2) {
+                        if b1.0.sheet == b2.0.sheet {
+                            let r0: u32 = if b1.0.row < b2.0.row { b1.0.row } else { b2.0.row }
+                            let c0: u32 = if b1.0.column < b2.0.column { b1.0.column } else { b2.0.column }
+                            let r1: u32 = if b1.1.row > b2.1.row { b1.1.row } else { b2.1.row }
+                            let c1: u32 = if b1.1.column > b2.1.column { b1.1.column } else { b2.1.column }
+                            let env = make_range_node(mut pool, CellId.new(b1.0.sheet, r0, c0), CellId.new(b1.0.sheet, r1, c1))
+                            new_args[2] = env
+                        }
+                    }
+                }
+            }
+            let _ = std.mem.replace(mut pool.nodes[idx], .Call { func, args: move new_args })
+            id
+        }
+        _ => id
+    }
+}
+
+priv fn align_criteria_sums_pool(mut pool: ExprPool, id: u32) {
+    let idx: u64 = id.to_u64()
+    match pool.nodes[idx] {
+        .UnaryMinus(inner) => align_criteria_sums_pool(mut pool, inner)
+        .Percent(inner) => align_criteria_sums_pool(mut pool, inner)
+        .Binary { left, right, .. } => {
+            align_criteria_sums_pool(mut pool, left)
+            align_criteria_sums_pool(mut pool, right)
+        }
+        .Call { func, args } => {
+            let copied: Vec<u32> = args.clone()
+            for a in copied { align_criteria_sums_pool(mut pool, a) }
+            if (func == .SumIf || func == .AverageIf) && copied.len() == 3 {
+                let shape: Option<(u64, u64)> = match pool.nodes[copied[0].to_u64()] {
+                    .CellRef(_) => .Some((1, 1))
+                    .CellRange { members, rows, columns, .. } => if members is .None { .Some((rows, columns)) } else { .None }
+                    _ => .None
+                }
+                let anc: Option<CellId> = match pool.nodes[copied[2].to_u64()] {
+                    .CellRef(c) => .Some(c)
+                    .CellRange { anchor, members, .. } => if members is .None { .Some(anchor) } else { .None }
+                    _ => .None
+                }
+                if shape is .Some(sh) && anc is .Some(anchor) {
+                    let max_r: u64 = (MAX_ROWS - anchor.row).to_u64()
+                    let max_c: u64 = (MAX_COLUMNS - anchor.column).to_u64()
+                    let r: u64 = if sh.0 < max_r { sh.0 } else { max_r }
+                    let c: u64 = if sh.1 < max_c { sh.1 } else { max_c }
+                    if r > 0 && c > 0 && r <= DENSE_RANGE_CELLS && c <= DENSE_RANGE_CELLS && r * c <= DENSE_RANGE_CELLS {
+                        let repl: u32 = pool.push(.CellRange { anchor, members: .None, rows: r, columns: c })
+                        let new_args: Vec<u32> = copied.clone()
+                        new_args[2] = repl
+                        let _ = std.mem.replace(mut pool.nodes[idx], .Call { func, args: move new_args })
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_deps_pool(pool: ExprPool, id: u32, mut cells: Set<CellId>, mut ranges: Vec<RangeKey>) {
+    match pool.nodes[id.to_u64()] {
+        .CellRef(c) => { let _ = cells.insert(c) }
+        .CellRange { anchor, members, rows, columns } => {
+            ranges.push(make_range_key(anchor, members.clone(), rows, columns))
+        }
+        .SheetSpan { first_sheet, last_sheet, row, column, rows, columns } => {
+            ranges.push(.Stack { first_sheet, last_sheet, row, column, rows, columns })
+        }
+        .UnaryMinus(inner) => collect_deps_pool(pool, inner, mut cells, mut ranges)
+        .Percent(inner) => collect_deps_pool(pool, inner, mut cells, mut ranges)
+        .Binary { left, right, .. } => {
+            collect_deps_pool(pool, left, mut cells, mut ranges)
+            collect_deps_pool(pool, right, mut cells, mut ranges)
+        }
+        .Call { func, args } => {
+            if func == .Offset {
+                for i in 1..args.len() { collect_deps_pool(pool, args[i], mut cells, mut ranges) }
+            } else if func == .ReferenceSpan {
+                let lim: u64 = if args.len() < 2 { args.len() } else { 2 }
+                for i in 0..lim { collect_deps_pool(pool, args[i], mut cells, mut ranges) }
+            } else {
+                for a in args { collect_deps_pool(pool, a, mut cells, mut ranges) }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_span_envelopes(pool: ExprPool, id: u32, mut out: Vec<RangeKey>) {
+    match pool.nodes[id.to_u64()] {
+        .UnaryMinus(inner) => collect_span_envelopes(pool, inner, mut out)
+        .Percent(inner) => collect_span_envelopes(pool, inner, mut out)
+        .Binary { left, right, .. } => {
+            collect_span_envelopes(pool, left, mut out)
+            collect_span_envelopes(pool, right, mut out)
+        }
+        .Call { func, args } => {
+            if func == .ReferenceSpan && args.len() >= 3 {
+                if pool.nodes[args[2].to_u64()] is .CellRange { anchor, members, rows, columns } {
+                    out.push(make_range_key(anchor, members.clone(), rows, columns))
+                }
+            }
+            for a in args { collect_span_envelopes(pool, a, mut out) }
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_offset_anchors(pool: ExprPool, id: u32, mut out: Set<CellId>) {
+    match pool.nodes[id.to_u64()] {
+        .UnaryMinus(inner) => collect_offset_anchors(pool, inner, mut out)
+        .Percent(inner) => collect_offset_anchors(pool, inner, mut out)
+        .Binary { left, right, .. } => {
+            collect_offset_anchors(pool, left, mut out)
+            collect_offset_anchors(pool, right, mut out)
+        }
+        .Call { func, args } => {
+            if func == .Offset && args.len() > 0 {
+                if pool.nodes[args[0].to_u64()] is .CellRef(c) { let _ = out.insert(c) }
+            }
+            for a in args { collect_offset_anchors(pool, a, mut out) }
+        }
+        _ => ()
+    }
+}
+
+priv fn compile_pool(mut pool: ExprPool, indices: Map<CellId, u64>, range_nodes: Map<RangeKey, u64>) {
+    for i in 0..pool.nodes.len() {
+        match pool.nodes[i] {
+            .CellRef(c) => {
+                if indices.lookup(c) is .Some(ci) {
+                    let _ = std.mem.replace(mut pool.nodes[i], .NodeRef(ci))
+                }
+            }
+            .CellRange { anchor, members, rows, columns } => {
+                let key = make_range_key(anchor, members.clone(), rows, columns)
+                if range_nodes.lookup(key) is .Some(rn) {
+                    let _ = std.mem.replace(mut pool.nodes[i], .RangeNode { node: rn, rows, columns })
+                }
+            }
+            .SheetSpan { first_sheet, last_sheet, row, column, rows, columns } => {
+                let key = RangeKey.Stack { first_sheet, last_sheet, row, column, rows, columns }
+                if range_nodes.lookup(key) is .Some(rn) {
+                    let sheets: u64 = (last_sheet - first_sheet).to_u64() + 1
+                    let _ = std.mem.replace(mut pool.nodes[i], .RangeNode { node: rn, rows: sheets * rows, columns })
+                }
+            }
+            .External(_) | .ExternalRange { .. } => {
+                let _ = std.mem.replace(mut pool.nodes[i], .Error(.InvalidReference))
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn Workbook.set_formula(mut w: Workbook, cell: CellId, formula: str) -> RecalcReport fails { FormulaError } {
+    let parsed: ParsedFormula = parse_formula_internal(
+        formula,
+        cell.sheet,
+        w.sheet_names,
+        w.defined_names,
+        mut w.external,
+        StructuredContext.empty(),
+    )?
+    w.set_parsed_formula(cell, move parsed)?
+}
+
+pub fn Workbook.set_formula_with_tables(
+    mut w: Workbook,
+    cell: CellId,
+    formula: str,
+    tables: [StructuredTable],
+) -> RecalcReport fails { FormulaError } {
+    let cur_table: Option<str> = .None
+    for t in tables {
+        if t.sheet == cell.sheet {
+            let on_row: bool = t.rows.contains(cell.row)
+                || (t.header_row is .Some(hr) && hr == cell.row)
+                || (t.totals_row is .Some(tr) && tr == cell.row)
+            if on_row {
+                cur_table = .Some(t.name.clone())
+                break
+            }
+        }
+    }
+    let tv: Vec<StructuredTable> = []
+    for t in tables { tv.push(t.clone()) }
+    let ctx = StructuredContext {
+        tables: move tv
+        current_table: move cur_table
+        current_row: .Some(cell.row)
+    }
+    let parsed: ParsedFormula = parse_formula_internal(
+        formula,
+        cell.sheet,
+        w.sheet_names,
+        w.defined_names,
+        mut w.external,
+        ctx,
+    )?
+    w.set_parsed_formula(cell, move parsed)?
+}
+
+pub fn Workbook.set_parsed_formula(mut w: Workbook, cell: CellId, move formula: ParsedFormula) -> RecalcReport fails { FormulaError } {
+    let pool: ExprPool = move formula.pool
+    let root: u32 = narrow_refs_in_pool(mut pool, pool.root)
+    pool.root = root
+    align_criteria_sums_pool(mut pool, root)
+    let structural_cells: Set<CellId> = Set.new()
+    let structural_ranges: Vec<RangeKey> = []
+    collect_deps_pool(pool, root, mut structural_cells, mut structural_ranges)
+    let envelopes: Vec<RangeKey> = []
+    collect_span_envelopes(pool, root, mut envelopes)
+    let compile_only_ranges: Vec<RangeKey> = []
+    for key in envelopes {
+        if key.covers(cell) {
+            compile_only_ranges.push(key.clone())
+        } else {
+            structural_ranges.push(key.clone())
+        }
+    }
+    let range_nodes: Map<RangeKey, u64> = Map.new()
+    let range_list: Vec<u64> = []
+    for key in structural_ranges {
+        let node: u64 = w.ensure_range(key)
+        range_nodes.insert(key.clone(), node)
+        range_list.push(node)
+    }
+    if w.prospective_cycle(cell, structural_cells, range_list.view_of()) is .Some(path) {
+        for rn in range_list { w.retire_range(rn) }
+        fail FormulaError.Cycle(move path)
+    }
+    for key in compile_only_ranges {
+        let node: u64 = w.ensure_range(key)
+        if !range_nodes.contains(key) { range_nodes.insert(key.clone(), node) }
+    }
+    let deps: Vec<u64> = []
+    for c in structural_cells.items_view() { deps.push(w.ensure_cell(c)) }
+    for key in structural_ranges {
+        if range_nodes.lookup(key) is .Some(rn) { deps.push(rn) }
+    }
+    if expression_is_volatile(pool, root) {
+        deps.push(w.ensure_tick_node())
+    }
+    sort_dedup_u64(mut deps)
+    let anchors: Set<CellId> = Set.new()
+    collect_offset_anchors(pool, root, mut anchors)
+    for a in anchors.items_view() { let _ = w.ensure_cell(a) }
+    compile_pool(mut pool, w.indices, range_nodes)
+    w.pending_dynamic = .Some([])
+    w.commit(cell, .Formula(move pool), move deps)
+}

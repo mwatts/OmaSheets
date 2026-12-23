@@ -1,0 +1,392 @@
+/// Bounded `.xlsx` import into the owned OmaSheets calculation engine,
+/// plus deterministic `.xlsx` writing over `pkg/zip` and `pkg/xml`.
+namespace omasheets.xlsx
+
+pub const ENGINE_NAME: str = "omasheets-owned-m0"
+pub const MAX_REPORTED_FUNCTIONS: u64 = 128
+pub const MAX_FUNCTION_NAME_CHARS: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub struct ImportLimits {
+    pub max_sheets: u64
+    pub max_cells: u64
+    pub max_formulas: u64
+}
+
+pub fn ImportLimits.default() -> ImportLimits {
+    ImportLimits {
+        max_sheets: 256
+        max_cells: 2_000_000
+        max_formulas: 1_000_000
+    }
+}
+
+@derive(Eq, Show)
+pub struct SheetInfo {
+    pub index: u32
+    pub name: str
+    /// Last occupied source row plus one, including formula-only cells.
+    pub rows: u64
+    /// Last occupied source column plus one, including formula-only cells.
+    pub columns: u64
+}
+
+/// One occupied source cell, retained for bounded conversion into the native
+/// event model and parity comparison against recalculated values.
+@derive(Eq, Show)
+pub struct ImportedCell {
+    pub cell: omasheets.calc.CellId
+    pub stored: omasheets.calc.Value
+    pub formula: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct UnsupportedFormula {
+    pub cell: omasheets.calc.CellId
+    pub error: omasheets.calc.FormulaError
+    pub reason: str
+}
+
+pub fn formula_error_kind(error: omasheets.calc.FormulaError) -> str {
+    match error {
+        .Empty => "empty"
+        .UnexpectedToken(_) => "syntax"
+        .UnsupportedFunction(_) => "unsupported_function"
+        .InvalidReference(_) => "invalid_reference"
+        .UnknownSheet(_) => "unknown_sheet"
+        .ExternalReference(_) => "external_reference"
+        .UnknownName(_) => "unknown_name"
+        .UnknownTable(_) | .UnknownTableColumn { .. } | .InvalidStructuredReference(_) => "structured_reference"
+        .UnsupportedName(_) => "unsupported_name"
+        .RangeTooLarge => "range_too_large"
+        .Cycle(_) => "cycle"
+    }
+}
+
+pub fn UnsupportedFormula.kind(u: UnsupportedFormula) -> str {
+    formula_error_kind(u.error)
+}
+
+/// Bounded, serializable summary of one owned-engine import; the JSON printed
+/// by `omasheets-xlsx-score` and embedded per workbook by `omasheets-corpus`.
+@derive(Eq, Show, std.Json)
+pub struct ScoreReport {
+    pub schema: u8
+    pub engine: str
+    pub date_system: str
+    pub source_sha256: str
+    pub sheets: u64
+    pub formula_cells_observed: u64
+    pub formula_cells_loaded: u64
+    pub formula_cells_compared: u64
+    pub stored_values_matched: u64
+    pub stored_values_mismatched: u64
+    pub unsupported_formulas: u64
+    pub unsupported_functions: Map<str, u64>
+    pub unsupported_reasons: Map<str, u64>
+    pub syntax_failure_tokens: Map<str, u64>
+    pub reference_failure_kinds: Map<str, u64>
+    pub mismatch_value_kinds: Map<str, u64>
+    pub skipped_sheets: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParitySummary {
+    pub formula_cells_observed: u64
+    pub formula_cells_loaded: u64
+    pub formula_cells_compared: u64
+    pub stored_values_matched: u64
+    pub stored_values_mismatched: u64
+    pub unsupported_formulas: u64
+}
+
+@derive(Eq, Show)
+pub struct DefinedName {
+    pub sheet: Option<str>
+    pub name: str
+    pub definition: str
+}
+
+@derive(Eq, Show)
+pub struct MismatchRecord {
+    pub cell: omasheets.calc.CellId
+    pub stored: omasheets.calc.Value
+    pub calculated: omasheets.calc.Value
+}
+
+@derive(Eq, Show)
+pub enum ImportError {
+    Open(str)
+    Read(str)
+    TooManySheets { observed: u64, maximum: u64 }
+    TooManyCells { observed: u64, maximum: u64 }
+    TooManyFormulas { observed: u64, maximum: u64 }
+    UnsupportedDateSystem(str)
+}
+
+pub fn ImportError.message(e: ImportError) -> str {
+    match e {
+        .Open(msg) => "could not open xlsx: $msg"
+        .Read(msg) => "could not read xlsx: $msg"
+        .TooManySheets { observed, maximum } => "workbook has $observed sheets; limit is $maximum"
+        .TooManyCells { observed, maximum } => "workbook has $observed occupied cells; limit is $maximum"
+        .TooManyFormulas { observed, maximum } => "workbook has $observed formulas; limit is $maximum"
+        .UnsupportedDateSystem(obs) => "workbook uses the $obs date system"
+    }
+}
+
+pub fn is_limit_error(error: ImportError) -> bool {
+    match error {
+        .TooManyCells { .. } | .TooManyFormulas { .. } | .TooManySheets { .. } => true
+        _ => false
+    }
+}
+
+pub fn values_match(stored: omasheets.calc.Value, calculated: omasheets.calc.Value) -> bool {
+    match stored {
+        .Number(s) => match calculated {
+            .Number(c) => {
+                if !s.is_finite() || !c.is_finite() { return false }
+                let scale: f64 = if s.abs() > 1.0 { s.abs() } else { 1.0 }
+                (s - c).abs() <= 1.0e-9 * scale
+            }
+            _ => false
+        }
+        _ => stored.eq_excel(calculated)
+    }
+}
+
+pub fn value_kind(v: omasheets.calc.Value) -> str {
+    match v {
+        .Blank => "blank"
+        .Number(_) => "number"
+        .Boolean(_) => "boolean"
+        .Text(_) => "text"
+        .Error(e) => e.label()
+    }
+}
+
+pub struct ImportedWorkbook {
+    pub workbook: omasheets.calc.Workbook
+    pub sheets: Vec<SheetInfo>
+    pub source_sha256: str
+    pub date_system: str
+    pub unsupported: Vec<UnsupportedFormula>
+    pub skipped_sheets: Vec<str>
+    pub source_cells: Vec<ImportedCell>
+    pub compiled_cells: Vec<u64>
+    pub formula_cells_observed: u64
+    pub formula_cells_loaded: u64
+}
+
+pub fn ImportedWorkbook.mismatched_cells(imp: ImportedWorkbook) -> Vec<MismatchRecord> {
+    let out: Vec<MismatchRecord> = []
+    for idx in imp.compiled_cells {
+        let src = imp.source_cells[idx]
+        let calc_val = imp.workbook.value(src.cell)
+        if !values_match(src.stored, calc_val) {
+            out.push(MismatchRecord {
+                cell: src.cell
+                stored: src.stored.clone()
+                calculated: move calc_val
+            })
+        }
+    }
+    move out
+}
+
+pub fn ImportedWorkbook.parity(imp: ImportedWorkbook) -> ParitySummary {
+    let matched: u64 = 0
+    for idx in imp.compiled_cells {
+        let src = imp.source_cells[idx]
+        if values_match(src.stored, imp.workbook.value(src.cell)) {
+            matched += 1
+        }
+    }
+    let compared: u64 = imp.compiled_cells.len()
+    ParitySummary {
+        formula_cells_observed: imp.formula_cells_observed
+        formula_cells_loaded: imp.formula_cells_loaded
+        formula_cells_compared: compared
+        stored_values_matched: matched
+        stored_values_mismatched: compared - matched
+        unsupported_formulas: imp.unsupported.len()
+    }
+}
+
+priv fn sorted_count_map(counts: Map<str, u64>) -> Map<str, u64> {
+    let keys: Vec<str> = []
+    for k in counts.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let out: Map<str, u64> = Map.new()
+    for k in keys {
+        if counts.lookup(k) is .Some(v) {
+            out.insert(k.clone(), v)
+        }
+    }
+    move out
+}
+
+priv fn bump_count(mut m: Map<str, u64>, key: str) {
+    let prev: u64 = m.lookup(key) ?? 0
+    m.insert(key.clone(), prev + 1)
+}
+
+priv fn truncate_chars(text: str, max_chars: u64) -> str {
+    let chars: Vec<u32> = omasheets.calc.collect_chars(text)
+    if chars.len() <= max_chars { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    for i in 0..max_chars {
+        push_utf8_cp(mut out, chars[i])
+    }
+    out.to_str() ?? text.clone()
+}
+
+pub fn ImportedWorkbook.unsupported_functions(imp: ImportedWorkbook) -> Map<str, u64> {
+    let raw: Map<str, u64> = Map.new()
+    for u in imp.unsupported {
+        let .UnsupportedFunction(name) = u.error else { continue }
+        let key: str = truncate_chars(name, MAX_FUNCTION_NAME_CHARS)
+        if raw.len() >= MAX_REPORTED_FUNCTIONS && !raw.contains(key) { continue }
+        bump_count(mut raw, key)
+    }
+    sorted_count_map(raw)
+}
+
+pub fn ImportedWorkbook.unsupported_reasons(imp: ImportedWorkbook) -> Map<str, u64> {
+    let raw: Map<str, u64> = Map.new()
+    for u in imp.unsupported {
+        bump_count(mut raw, u.kind())
+    }
+    sorted_count_map(raw)
+}
+
+priv fn all_ascii_alpha_or_dollar(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '$'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn all_ascii_digit_or_dollar(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || b == '$'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn find_source_formula(cells: [ImportedCell], target: omasheets.calc.CellId) -> Option<str> {
+    let lo: u64 = 0
+    let hi: u64 = cells.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let cur = cells[mid].cell
+        if cur == target {
+            return cells[mid].formula.clone()
+        }
+        let less: bool = cur.sheet < target.sheet
+            || (cur.sheet == target.sheet && cur.row < target.row)
+            || (cur.sheet == target.sheet && cur.row == target.row && cur.column < target.column)
+        if less { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn ImportedWorkbook.report(imp: ImportedWorkbook) -> ScoreReport {
+    let parity = imp.parity()
+    let ref_kinds: Map<str, u64> = Map.new()
+    for u in imp.unsupported {
+        if u.error is .InvalidReference(r) {
+            let kind: str = if r == "range endpoint is number" {
+                "numeric_range_endpoint"
+            } else if r == "range endpoint is function" {
+                "dynamic_range_endpoint"
+            } else if r == "range endpoints must be references" {
+                "non_reference_endpoint"
+            } else if r == "range endpoints cross sheets" {
+                "cross_sheet_range"
+            } else if r.is_empty() {
+                "empty_reference"
+            } else if all_ascii_alpha_or_dollar(r) {
+                "column_without_row"
+            } else if all_ascii_digit_or_dollar(r) {
+                "row_without_column"
+            } else {
+                "invalid_a1"
+            }
+            bump_count(mut ref_kinds, kind)
+        }
+    }
+    let mismatch_kinds: Map<str, u64> = Map.new()
+    let mismatches = imp.mismatched_cells()
+    for m in mismatches {
+        let sk = value_kind(m.stored)
+        let ck = value_kind(m.calculated)
+        bump_count(mut mismatch_kinds, "$sk -> $ck")
+    }
+    let syntax_tokens: Map<str, u64> = Map.new()
+    for u in imp.unsupported {
+        let .UnexpectedToken(offset) = u.error else { continue }
+        let .Some(src_formula) = find_source_formula(imp.source_cells.view_of(), u.cell) else { continue }
+        let body: view str = if src_formula.starts_with("=") {
+            src_formula[1..src_formula.len()]
+        } else {
+            src_formula[0..src_formula.len()]
+        }
+        let tok: str = if offset >= body.len() {
+            "end_of_formula"
+        } else {
+            let b: u8 = body.byte(offset)
+            if b == '{' || b == '}' { "array_brace" }
+            else if b == ':' { "range_colon" }
+            else if b == ',' { "comma" }
+            else if b == ';' { "semicolon" }
+            else if b == '!' { "sheet_separator" }
+            else if b == '[' || b == ']' { "square_bracket" }
+            else if b == '@' { "implicit_intersection" }
+            else if b == '\\' { "backslash_identifier" }
+            else if b == '(' || b == ')' { "parenthesis" }
+            else if b >= 128 { "non_ascii_identifier" }
+            else if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') { "identifier" }
+            else { "other" }
+        }
+        bump_count(mut syntax_tokens, tok)
+    }
+    ScoreReport {
+        schema: 2
+        engine: ENGINE_NAME
+        date_system: imp.date_system.clone()
+        source_sha256: imp.source_sha256.clone()
+        sheets: imp.sheets.len()
+        formula_cells_observed: parity.formula_cells_observed
+        formula_cells_loaded: parity.formula_cells_loaded
+        formula_cells_compared: parity.formula_cells_compared
+        stored_values_matched: parity.stored_values_matched
+        stored_values_mismatched: parity.stored_values_mismatched
+        unsupported_formulas: parity.unsupported_formulas
+        unsupported_functions: imp.unsupported_functions()
+        unsupported_reasons: imp.unsupported_reasons()
+        syntax_failure_tokens: sorted_count_map(syntax_tokens)
+        reference_failure_kinds: sorted_count_map(ref_kinds)
+        mismatch_value_kinds: sorted_count_map(mismatch_kinds)
+        skipped_sheets: imp.skipped_sheets.clone()
+    }
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let b: u8 = digest[i]
+        out.push_byte(hex_digits.byte((b >> 4).to_u64()))
+        out.push_byte(hex_digits.byte((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}

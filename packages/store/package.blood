@@ -1,0 +1,12 @@
+/// Single-file SQLite event store backed by EventStoreBackend.Bsqlite.
+Package {
+    name: "omasheets_store"
+    src: "."
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "omasheets_calc" }
+        Dep { name: "omasheets_core" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

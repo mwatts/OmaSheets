@@ -1,0 +1,426 @@
+/// Pivot cache and pivot table XML extraction from `.xlsx` archives.
+namespace omasheets.xlsx
+
+pub struct PivotLoad {
+    pub caches: Vec<omasheets.calc.pivot.PivotCache>
+    pub tables: Vec<omasheets.calc.pivot.PivotTable>
+}
+
+pub fn PivotLoad.empty() -> PivotLoad {
+    PivotLoad { caches: [], tables: [] }
+}
+
+priv struct PivotFieldDraft {
+    field: omasheets.calc.pivot.PivotCacheField
+    database: bool
+}
+
+priv enum RawPivotScalar {
+    Blank
+    Number(f64)
+    Text(str)
+    Shared(u64)
+}
+
+priv fn push_unique_u64(mut vs: Vec<u64>, v: u64) {
+    if !vs.contains(v) { vs.push(v) }
+}
+
+priv fn raw_scalar(name: str, attrs: str) -> RawPivotScalar {
+    let val: Option<str> = attribute(attrs, "v")
+    if name == "m" || name == "e" {
+        return .Blank
+    }
+    if name == "n" {
+        if val is .Some(s) {
+            if (try std.num.parse_f64(s)) is .Ok(n) && n.is_finite() {
+                return .Number(n)
+            }
+        }
+        return .Blank
+    }
+    if name == "d" {
+        if val is .Some(s) {
+            if omasheets.calc.pivot.cache_datetime_serial(s) is .Some(serial) {
+                return .Number(serial)
+            }
+        }
+        return .Blank
+    }
+    if name == "s" {
+        return .Text(val ?? "")
+    }
+    if name == "b" {
+        let truth: bool = if val is .Some(s) {
+            s == "1" || omasheets.calc.eq_ascii_ci(s, "true")
+        } else {
+            false
+        }
+        return .Number(if truth { 1.0 } else { 0.0 })
+    }
+    if name == "x" {
+        if val is .Some(s) {
+            if opt_parse_u64(s) is .Some(idx) {
+                return .Shared(idx)
+            }
+        }
+        return .Blank
+    }
+    .Blank
+}
+
+priv fn raw_sequence(xml_text: str) -> Vec<RawPivotScalar> {
+    let out: Vec<RawPivotScalar> = []
+    scan_top_level(xml_text) { name, attrs, _ =>
+        out.push(raw_scalar(name, attrs))
+    }
+    move out
+}
+
+priv fn pivot_scalars(xml_text: str) -> Vec<omasheets.calc.pivot.PivotScalar> {
+    let raws = raw_sequence(xml_text)
+    let out: Vec<omasheets.calc.pivot.PivotScalar> = Vec.with_capacity(raws.len())
+    for r in raws {
+        match r {
+            .Blank | .Shared(_) => out.push(.Blank)
+            .Number(n) => out.push(.Number(n))
+            .Text(t) => out.push(.Text(t.clone()))
+        }
+    }
+    move out
+}
+
+priv fn resolve_raw(
+    raw: RawPivotScalar,
+    shared: [omasheets.calc.pivot.PivotScalar],
+) -> omasheets.calc.pivot.PivotScalar {
+    match raw {
+        .Blank => .Blank
+        .Number(n) => .Number(n)
+        .Text(t) => .Text(t.clone())
+        .Shared(idx) => if idx < shared.len() { shared[idx].clone() } else { .Blank }
+    }
+}
+
+priv fn parse_date_group(tag: str, body: str) -> Option<omasheets.calc.pivot.PivotDateGroup> {
+    let base_s: str = attribute(tag, "base") ?? return .None
+    let base: u64 = opt_parse_u64(base_s) ?? return .None
+    let by: Option<omasheets.calc.pivot.PivotGroupBy> = .None
+    let start: Option<f64> = .None
+    let end: Option<f64> = .None
+    scan_elements(body, "rangePr") { rtag, _ =>
+        if attribute(rtag, "groupBy") is .Some(gv) {
+            if gv == "years" { by = .Some(.Years) }
+            else if gv == "quarters" { by = .Some(.Quarters) }
+            else if gv == "months" { by = .Some(.Months) }
+        }
+        if attribute(rtag, "startDate") is .Some(sd) {
+            start = omasheets.calc.pivot.cache_datetime_serial(sd)
+        }
+        if attribute(rtag, "endDate") is .Some(ed) {
+            end = omasheets.calc.pivot.cache_datetime_serial(ed)
+        }
+    }
+    let items: Vec<str> = []
+    scan_elements(body, "groupItems") { _, ibody =>
+        if items.len() == 0 {
+            for sc in pivot_scalars(ibody) {
+                match sc {
+                    .Text(t) => items.push(t.clone())
+                    .Number(n) => items.push("$n")
+                    .Blank => items.push("")
+                }
+            }
+        }
+    }
+    let .Some(by_v) = by else { return .None }
+    let .Some(s_v) = start else { return .None }
+    let .Some(e_v) = end else { return .None }
+    .Some(omasheets.calc.pivot.PivotDateGroup {
+        base
+        by: by_v
+        start: s_v
+        end: e_v
+        items: move items
+    })
+}
+
+pub fn parse_pivot_cache(
+    definition: str,
+    records_xml: str,
+    limits: ImportLimits,
+) -> Option<omasheets.calc.pivot.PivotCache> {
+    let drafts: Vec<PivotFieldDraft> = []
+    scan_elements(definition, "cacheField") { tag, body =>
+        let name: str = attribute(tag, "name") ?? ""
+        let database: bool = match attribute(tag, "databaseField") {
+            .Some(v) => v != "0"
+            .None => true
+        }
+        let shared: Vec<omasheets.calc.pivot.PivotScalar> = []
+        scan_elements(body, "sharedItems") { _, items =>
+            if shared.len() == 0 { shared = pivot_scalars(items) }
+        }
+        let group: Option<omasheets.calc.pivot.PivotDateGroup> = .None
+        scan_elements(body, "fieldGroup") { gtag, gbody =>
+            if group is .None { group = parse_date_group(gtag, gbody) }
+        }
+        if shared.len() == 0 {
+            if group is .Some(g) {
+                for it in g.items { shared.push(.Text(it.clone())) }
+            }
+        }
+        drafts.push(PivotFieldDraft {
+            field: omasheets.calc.pivot.PivotCacheField { name, shared: move shared, group: move group }
+            database
+        })
+    }
+    if drafts.len() == 0 || drafts.len() > limits.max_cells { return .None }
+    for d in drafts {
+        if d.field.shared.len() > limits.max_cells { return .None }
+    }
+    let width: u64 = drafts.len()
+    let records: Vec<Vec<omasheets.calc.pivot.PivotScalar>> = []
+    let overflow: bool = false
+    scan_elements(records_xml, "r") { _, body =>
+        if records.len() >= limits.max_cells {
+            overflow = true
+            return
+        }
+        let children = raw_sequence(body)
+        let rec: Vec<omasheets.calc.pivot.PivotScalar> = Vec.with_capacity(width)
+        for _ in 0..width { rec.push(.Blank) }
+        let child: u64 = 0
+        for idx in 0..width {
+            if !drafts[idx].database { continue }
+            if child < children.len() {
+                rec[idx] = resolve_raw(children[child], drafts[idx].field.shared.view_of())
+            }
+            child += 1
+        }
+        records.push(move rec)
+    }
+    let width_eff: u64 = if width > 0 { width } else { 1 }
+    if overflow || records.len() > limits.max_cells / width_eff { return .None }
+    let fields: Vec<omasheets.calc.pivot.PivotCacheField> = Vec.with_capacity(width)
+    for d in drafts { fields.push(d.field.clone()) }
+    .Some(omasheets.calc.pivot.PivotCache { fields: move fields, records: move records })
+}
+
+priv fn pivot_aggregate(tag: str) -> omasheets.calc.pivot.PivotAggregate {
+    let summed: bool = match attribute(tag, "subtotal") {
+        .None => true
+        .Some(v) => omasheets.calc.eq_ascii_ci(v, "sum")
+    }
+    let normal: bool = match attribute(tag, "showDataAs") {
+        .None => true
+        .Some(v) => omasheets.calc.eq_ascii_ci(v, "normal")
+    }
+    if summed && normal { .Sum } else { .Unsupported }
+}
+
+priv fn parse_date_filter(tag: str, body: str) -> Option<omasheets.calc.pivot.PivotDateFilter> {
+    let ty: str = attribute(tag, "type") ?? return .None
+    let negated: bool = if ty == "dateBetween" { false } else if ty == "dateNotBetween" { true } else { return .None }
+    let fld_s: str = attribute(tag, "fld") ?? return .None
+    let field: u64 = opt_parse_u64(fld_s) ?? return .None
+    let low: Option<(f64, bool)> = .None
+    let high: Option<(f64, bool)> = .None
+    scan_elements(body, "customFilter") { ftag, _ =>
+        let .Some(op) = attribute(ftag, "operator") else { return }
+        let .Some(vs) = attribute(ftag, "val") else { return }
+        let .Ok(val) = (try std.num.parse_f64(vs)) else { return }
+        if !val.is_finite() { return }
+        if op == "greaterThan" { low = .Some((val, false)) }
+        else if op == "greaterThanOrEqual" { low = .Some((val, true)) }
+        else if op == "lessThan" { high = .Some((val, false)) }
+        else if op == "lessThanOrEqual" { high = .Some((val, true)) }
+        else if op == "equal" {
+            low = .Some((val, true))
+            high = .Some((val, true))
+        }
+    }
+    let .Some(lo) = low else { return .None }
+    let .Some(hi) = high else { return .None }
+    .Some(omasheets.calc.pivot.PivotDateFilter {
+        field
+        low: lo.0
+        high: hi.0
+        low_inclusive: lo.1
+        high_inclusive: hi.1
+        negated
+    })
+}
+
+@derive(Copy)
+priv struct PivotItemSpec {
+    shared: Option<u64>
+    hidden: bool
+}
+
+pub fn parse_pivot_table(xml_text: str) -> Option<omasheets.calc.pivot.PivotTable> {
+    let loc: Option<(u32, u32, u32, u32)> = .None
+    scan_elements(xml_text, "location") { tag, _ =>
+        if loc is .None {
+            if attribute(tag, "ref") is .Some(r) { loc = parse_area(r) }
+        }
+    }
+    let .Some(area) = loc else { return .None }
+    let pivot_fields: Vec<Vec<PivotItemSpec>> = []
+    scan_elements(xml_text, "pivotFields") { _, body =>
+        if pivot_fields.len() > 0 { return }
+        scan_elements(body, "pivotField") { _, fbody =>
+            let items: Vec<PivotItemSpec> = []
+            scan_elements(fbody, "item") { itag, _ =>
+                let shared: Option<u64> = match attribute(itag, "x") {
+                    .Some(s) => opt_parse_u64(s)
+                    .None => .None
+                }
+                let hidden: bool = match attribute(itag, "h") {
+                    .Some(s) => s == "1" || omasheets.calc.eq_ascii_ci(s, "true")
+                    .None => false
+                }
+                items.push(PivotItemSpec { shared, hidden })
+            }
+            pivot_fields.push(move items)
+        }
+    }
+    let axis_fields: Vec<u64> = []
+    let containers: Vec<str> = ["rowFields", "colFields"]
+    for cname in containers {
+        scan_elements(xml_text, cname) { _, body =>
+            scan_elements(body, "field") { tag, _ =>
+                if attribute(tag, "x") is .Some(xs) {
+                    if opt_parse_i64(xs) is .Some(iv) && iv >= 0 {
+                        push_unique_u64(mut axis_fields, iv.to_u64())
+                    }
+                }
+            }
+        }
+    }
+    let page_sel: Vec<(u64, u64)> = []
+    scan_elements(xml_text, "pageFields") { _, body =>
+        scan_elements(body, "pageField") { tag, _ =>
+            let .Some(fs) = attribute(tag, "fld") else { return }
+            let .Some(fld) = opt_parse_u64(fs) else { return }
+            push_unique_u64(mut axis_fields, fld)
+            if attribute(tag, "item") is .Some(is_s) {
+                if opt_parse_u64(is_s) is .Some(it) {
+                    page_sel.push((fld, it))
+                }
+            }
+        }
+    }
+    let visible_items: Vec<omasheets.calc.pivot.PivotVisibleItems> = []
+    for ps in page_sel {
+        let fld: u64 = ps.0
+        let it_idx: u64 = ps.1
+        if fld < pivot_fields.len() && it_idx < pivot_fields[fld].len() {
+            if pivot_fields[fld][it_idx].shared is .Some(sh) {
+                visible_items.push(omasheets.calc.pivot.PivotVisibleItems { field: fld, items: [sh] })
+            }
+        }
+    }
+    for idx in 0..pivot_fields.len() {
+        if !axis_fields.contains(idx) { continue }
+        let already: bool = for v in visible_items {
+            if v.field == idx { break true }
+        } else { false }
+        if already { continue }
+        let has_hidden: bool = for it in pivot_fields[idx] {
+            if it.hidden { break true }
+        } else { false }
+        if !has_hidden { continue }
+        let vis: Vec<u64> = []
+        for it in pivot_fields[idx] {
+            if !it.hidden {
+                if it.shared is .Some(sh) { vis.push(sh) }
+            }
+        }
+        visible_items.push(omasheets.calc.pivot.PivotVisibleItems { field: idx, items: move vis })
+    }
+    let data_fields: Vec<omasheets.calc.pivot.PivotDataField> = []
+    scan_elements(xml_text, "dataFields") { _, body =>
+        if data_fields.len() > 0 { return }
+        scan_elements(body, "dataField") { tag, _ =>
+            let .Some(name) = attribute(tag, "name") else { return }
+            let .Some(fs) = attribute(tag, "fld") else { return }
+            let .Some(source) = opt_parse_u64(fs) else { return }
+            data_fields.push(omasheets.calc.pivot.PivotDataField {
+                name: move name
+                source
+                aggregate: pivot_aggregate(tag)
+            })
+        }
+    }
+    let filters: Vec<omasheets.calc.pivot.PivotDateFilter> = []
+    scan_elements(xml_text, "filters") { _, body =>
+        scan_elements(body, "filter") { tag, fbody =>
+            if parse_date_filter(tag, fbody) is .Some(f) { filters.push(move f) }
+        }
+    }
+    .Some(omasheets.calc.pivot.PivotTable {
+        sheet: 0
+        first_row: area.0
+        last_row: area.2
+        first_column: area.1
+        last_column: area.3
+        cache: 0
+        data_fields: move data_fields
+        axis_fields: move axis_fields
+        filters: move filters
+        visible_items: move visible_items
+    })
+}
+
+pub fn read_pivots_from_archive(archive: zip.Archive, opts: zip.Options, limits: ImportLimits) -> PivotLoad {
+    let load = PivotLoad.empty()
+    let .Some(wb_xml) = read_zip_text(archive, opts, "xl/workbook.xml") else { return move load }
+    let rels_xml: str = read_zip_text(archive, opts, "xl/_rels/workbook.xml.rels") ?? ""
+    let rels = parse_relationships(rels_xml)
+    let caches_by_part: Map<str, u64> = Map.new()
+    let sheet_ids = sheet_relationship_ids(wb_xml)
+    for sheet_idx in 0..sheet_ids.len() {
+        let rel_id = sheet_ids[sheet_idx]
+        let target_opt: Option<str> = for r in rels {
+            if r.id == rel_id { break .Some(r.target.clone()) }
+        } else { .None }
+        let .Some(target) = move target_opt else { continue }
+        let sheet_part: str = resolve_package_part("xl/workbook.xml", target)
+        let srels_xml: str = read_zip_text(archive, opts, package_rels_path(sheet_part)) ?? ""
+        for rel in parse_relationships(srels_xml) {
+            if !rel.kind.ends_with("/pivotTable") { continue }
+            let part: str = resolve_package_part(sheet_part, rel.target)
+            let .Some(pxml) = read_zip_text(archive, opts, part) else { continue }
+            let .Some(table) = parse_pivot_table(pxml) else { continue }
+            let trels_xml: str = read_zip_text(archive, opts, package_rels_path(part)) ?? ""
+            let cache_target_opt: Option<str> = for tr in parse_relationships(trels_xml) {
+                if tr.kind.ends_with("/pivotCacheDefinition") { break .Some(tr.target.clone()) }
+            } else { .None }
+            let .Some(cache_target) = move cache_target_opt else { continue }
+            let cache_part: str = resolve_package_part(part, cache_target)
+            let cache_idx: u64 = match caches_by_part.lookup(cache_part) {
+                .Some(ci) => ci
+                .None => {
+                    let .Some(def_xml) = read_zip_text(archive, opts, cache_part) else { continue }
+                    let crels_xml: str = read_zip_text(archive, opts, package_rels_path(cache_part)) ?? ""
+                    let rec_target_opt: Option<str> = for cr in parse_relationships(crels_xml) {
+                        if cr.kind.ends_with("/pivotCacheRecords") { break .Some(cr.target.clone()) }
+                    } else { .None }
+                    let .Some(rec_target) = move rec_target_opt else { continue }
+                    let rec_part: str = resolve_package_part(cache_part, rec_target)
+                    let .Some(rec_xml) = read_zip_text(archive, opts, rec_part) else { continue }
+                    let .Some(cache) = parse_pivot_cache(def_xml, rec_xml, limits) else { continue }
+                    let ci: u64 = load.caches.len()
+                    load.caches.push(move cache)
+                    caches_by_part.insert(cache_part.clone(), ci)
+                    ci
+                }
+            }
+            table.sheet = sheet_idx.to_u32()
+            table.cache = cache_idx
+            load.tables.push(move table)
+        }
+    }
+    move load
+}

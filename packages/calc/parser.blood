@@ -1,0 +1,1970 @@
+namespace omasheets.calc
+
+pub fn parse_function_name(name: str) -> Function fails { FormulaError } {
+    let upper: str = ascii_upper(name)
+    let reg: view str = upper[0..upper.len()]
+    if reg.starts_with("_XLFN.") { reg = reg[6..reg.len()] }
+    if reg.starts_with("_XLWS.") { reg = reg[6..reg.len()] }
+    if reg == "TODAY" { return .Today }
+    if reg == "NOW" { return .Now }
+    if reg == "RAND" { return .Rand }
+    if reg == "RANDBETWEEN" { return .RandBetween }
+    if reg == "OFFSET" { return .Offset }
+    if reg == "INDIRECT" { return .Indirect }
+    if reg == "TRANSPOSE" { return .Transpose }
+    if reg == "MMULT" { return .MMult }
+    if reg == "DAVERAGE" { return .DAverage }
+    if reg == "DMAX" { return .DMax }
+    if reg == "DMIN" { return .DMin }
+    if reg == "DSTDEV" { return .DStDev }
+    if reg == "SUM" { return .Sum }
+    if reg == "AVERAGE" { return .Average }
+    if reg == "MIN" { return .Min }
+    if reg == "MAX" { return .Max }
+    if reg == "COUNT" { return .Count }
+    if reg == "COUNTA" { return .CountA }
+    if reg == "PRODUCT" { return .Product }
+    if reg == "ABS" { return .Abs }
+    if reg == "ROUND" { return .Round }
+    if reg == "ROUNDUP" { return .RoundUp }
+    if reg == "ROUNDDOWN" { return .RoundDown }
+    if reg == "INT" { return .Int }
+    if reg == "MOD" { return .Mod }
+    if reg == "POWER" { return .Power }
+    if reg == "SQRT" { return .Sqrt }
+    if reg == "IF" { return .If }
+    if reg == "AND" { return .And }
+    if reg == "OR" { return .Or }
+    if reg == "NOT" { return .Not }
+    if reg == "IFERROR" { return .IfError }
+    if reg == "SIGN" { return .Sign }
+    if reg == "CEILING" { return .Ceiling }
+    if reg == "FLOOR" { return .Floor }
+    if reg == "TRUNC" { return .Trunc }
+    if reg == "EXP" { return .Exp }
+    if reg == "LN" { return .Ln }
+    if reg == "LOG" { return .Log }
+    if reg == "LOG10" { return .Log10 }
+    if reg == "PI" { return .Pi }
+    if reg == "LEN" { return .Len }
+    if reg == "LEFT" { return .Left }
+    if reg == "RIGHT" { return .Right }
+    if reg == "MID" { return .Mid }
+    if reg == "TRIM" { return .Trim }
+    if reg == "UPPER" { return .Upper }
+    if reg == "LOWER" { return .Lower }
+    if reg == "PROPER" { return .Proper }
+    if reg == "CONCAT" || reg == "CONCATENATE" { return .Concat }
+    if reg == "TEXTJOIN" { return .TextJoin }
+    if reg == "VALUE" { return .Value }
+    if reg == "TEXT" { return .Text }
+    if reg == "HYPERLINK" { return .Hyperlink }
+    if reg == "EXACT" { return .Exact }
+    if reg == "COUNTIF" { return .CountIf }
+    if reg == "SUMIF" { return .SumIf }
+    if reg == "COUNTIFS" { return .CountIfs }
+    if reg == "SUMIFS" { return .SumIfs }
+    if reg == "AVERAGEIF" { return .AverageIf }
+    if reg == "AVERAGEIFS" { return .AverageIfs }
+    if reg == "INDEX" { return .Index }
+    if reg == "MATCH" { return .Match }
+    if reg == "VLOOKUP" { return .VLookup }
+    if reg == "XLOOKUP" { return .XLookup }
+    if reg == "DATE" { return .Date }
+    if reg == "YEAR" { return .Year }
+    if reg == "MONTH" { return .Month }
+    if reg == "DAY" { return .Day }
+    if reg == "EDATE" { return .EDate }
+    if reg == "EOMONTH" { return .EoMonth }
+    if reg == "WEEKDAY" { return .Weekday }
+    if reg == "YEARFRAC" { return .YearFrac }
+    if reg == "DAYS360" { return .Days360 }
+    if reg == "NETWORKDAYS" { return .NetworkDays }
+    if reg == "WORKDAY" { return .WorkDay }
+    if reg == "LOOKUP" { return .Lookup }
+    if reg == "LET" { return .Let }
+    if reg == "PMT" { return .Pmt }
+    if reg == "IPMT" { return .Ipmt }
+    if reg == "PPMT" { return .Ppmt }
+    if reg == "PERCENTILE" { return .Percentile }
+    if reg == "PV" { return .Pv }
+    if reg == "IRR" { return .Irr }
+    if reg == "NPV" { return .Npv }
+    if reg == "XNPV" { return .Xnpv }
+    if reg == "XIRR" { return .Xirr }
+    if reg == "RRI" { return .Rri }
+    if reg == "NORMDIST" || reg == "NORM.DIST" { return .NormDist }
+    if reg == "NORMSDIST" { return .NormSDistLegacy }
+    if reg == "NORM.S.DIST" { return .NormSDist }
+    if reg == "COVAR" || reg == "COVARIANCE.P" { return .CovarianceP }
+    if reg == "COVARIANCE.S" { return .CovarianceS }
+    if reg == "AVERAGEA" { return .AverageA }
+    if reg == "CORREL" { return .Correl }
+    if reg == "ISBLANK" { return .IsBlank }
+    if reg == "ISNUMBER" { return .IsNumber }
+    if reg == "ISTEXT" { return .IsText }
+    if reg == "ISLOGICAL" { return .IsLogical }
+    if reg == "ISERROR" { return .IsError }
+    if reg == "N" { return .N }
+    if reg == "T" { return .T }
+    if reg == "SUMPRODUCT" { return .SumProduct }
+    if reg == "MEDIAN" { return .Median }
+    if reg == "RANK" { return .Rank }
+    if reg == "CHOOSE" { return .Choose }
+    if reg == "SUBTOTAL" { return .SubTotal }
+    if reg == "STDEV" || reg == "STDEV.S" { return .StDev }
+    if reg == "STDEVP" || reg == "STDEV.P" { return .StDevP }
+    if reg == "VAR" || reg == "VAR.S" { return .Var }
+    if reg == "VARP" || reg == "VAR.P" { return .VarP }
+    if reg == "NA" { return .Na }
+    if reg == "ISNA" { return .IsNa }
+    if reg == "HLOOKUP" { return .HLookup }
+    if reg == "FIND" { return .Find }
+    if reg == "REPT" { return .Rept }
+    if reg == "ROW" { return .Row }
+    if reg == "COLUMN" { return .Column }
+    if reg == "DATEVALUE" { return .DateValue }
+    if reg == "ROWS" { return .Rows }
+    if reg == "CELL" { return .Cell }
+    if reg == "LINEST" { return .Linest }
+    if reg == "FILTER" { return .Filter }
+    if reg == "UNIQUE" { return .Unique }
+    if reg == "SORT" { return .Sort }
+    if reg == "GETPIVOTDATA" { return .GetPivotData }
+    fail FormulaError.UnsupportedFunction(move upper)
+}
+
+pub fn supported_function_names() -> Vec<str> {
+    [
+        "TODAY", "NOW", "RAND", "RANDBETWEEN", "OFFSET", "INDIRECT", "TRANSPOSE", "MMULT",
+        "DAVERAGE", "DMAX", "DMIN", "DSTDEV", "SUM", "AVERAGE", "MIN", "MAX", "COUNT", "COUNTA",
+        "PRODUCT", "ABS", "ROUND", "ROUNDUP", "ROUNDDOWN", "INT", "MOD", "POWER", "SQRT", "IF",
+        "AND", "OR", "NOT", "IFERROR", "SIGN", "CEILING", "FLOOR", "TRUNC", "EXP", "LN", "LOG",
+        "LOG10", "PI", "LEN", "LEFT", "RIGHT", "MID", "TRIM", "UPPER", "LOWER", "PROPER", "CONCAT",
+        "CONCATENATE", "TEXTJOIN", "VALUE", "TEXT", "HYPERLINK", "EXACT", "COUNTIF", "SUMIF",
+        "COUNTIFS", "SUMIFS", "AVERAGEIF", "AVERAGEIFS", "INDEX", "MATCH", "VLOOKUP", "XLOOKUP",
+        "DATE", "YEAR", "MONTH", "DAY", "EDATE", "EOMONTH", "WEEKDAY", "YEARFRAC", "DAYS360",
+        "NETWORKDAYS", "WORKDAY", "LOOKUP", "LET", "PMT", "IPMT", "PPMT", "PERCENTILE", "PV",
+        "IRR", "NPV", "XNPV", "XIRR", "RRI", "NORMDIST", "NORM.DIST", "NORMSDIST", "NORM.S.DIST",
+        "COVAR", "COVARIANCE.P", "COVARIANCE.S", "AVERAGEA", "CORREL", "ISBLANK", "ISNUMBER",
+        "ISTEXT", "ISLOGICAL", "ISERROR", "N", "T", "SUMPRODUCT", "MEDIAN", "RANK", "CHOOSE",
+        "SUBTOTAL", "STDEV", "STDEV.S", "STDEVP", "STDEV.P", "VAR", "VAR.S", "VARP", "VAR.P",
+        "NA", "ISNA", "HLOOKUP", "FIND", "REPT", "ROW", "COLUMN", "DATEVALUE", "ROWS", "CELL",
+        "LINEST", "FILTER", "UNIQUE", "SORT", "GETPIVOTDATA",
+    ]
+}
+
+// --- Structured reference parsing ---
+
+@derive(Copy, Eq)
+priv struct RowSpec {
+    all: bool = false
+    headers: bool = false
+    data: bool = false
+    totals: bool = false
+    this_row: bool = false
+}
+
+priv enum ColumnSpec {
+    All
+    One(str)
+    Span { first: str, last: str }
+}
+
+priv struct StructuredSelector {
+    rows: RowSpec
+    columns: ColumnSpec
+}
+
+@derive(Copy)
+priv enum StructuredRowsErr {
+    Invalid
+    Value
+    Null
+}
+
+priv fn row_keyword(text: view str) -> Option<RowSpec> {
+    let low: str = ascii_lower(text.trim_view().to_owned())
+    if low == "#all" { return .Some(RowSpec { all: true }) }
+    if low == "#data" { return .Some(RowSpec { data: true }) }
+    if low == "#headers" { return .Some(RowSpec { headers: true }) }
+    if low == "#totals" { return .Some(RowSpec { totals: true }) }
+    if low == "#this row" { return .Some(RowSpec { this_row: true }) }
+    .None
+}
+
+priv fn row_keyword_token(text: view str) -> Option<RowSpec> {
+    let t: view str = text.trim_view()
+    if t.len() >= 2 && t.byte(0) == '[' && t.byte(t.len() - 1) == ']' {
+        return row_keyword(t[1..t.len() - 1])
+    }
+    row_keyword(t)
+}
+
+priv fn merge_row_spec(mut rows: RowSpec, kw: RowSpec) {
+    rows.all = rows.all || kw.all
+    rows.headers = rows.headers || kw.headers
+    rows.data = rows.data || kw.data
+    rows.totals = rows.totals || kw.totals
+    rows.this_row = rows.this_row || kw.this_row
+}
+
+priv fn unescape_column(name_in: view str) -> str {
+    let name: view str = name_in.trim_view()
+    if name.len() >= 2 && name.byte(0) == '[' && name.byte(name.len() - 1) == ']' {
+        name = name[1..name.len() - 1]
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let i: u64 = 0
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        if b == '\'' {
+            if i + 1 < name.len() {
+                out.push_byte(name.byte(i + 1))
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_column_spec(text_in: view str) -> Option<ColumnSpec> {
+    let text: view str = text_in.trim_view()
+    if text.len() == 0 { return .None }
+    // Look for `]:[`
+    let split_at: Option<u64> = .None
+    if text.len() >= 5 {
+        for i in 0..text.len() - 2 {
+            if text.byte(i) == ']' && text.byte(i + 1) == ':' && text.byte(i + 2) == '[' {
+                split_at = .Some(i)
+                break
+            }
+        }
+    }
+    if split_at is .Some(pos) {
+        if text.byte(0) != '[' || text.byte(text.len() - 1) != ']' { return .None }
+        let left: view str = text[1..pos]
+        let right: view str = text[pos + 3..text.len() - 1]
+        if left.len() == 0 || right.len() == 0 { return .None }
+        return .Some(.Span { first: unescape_column(left), last: unescape_column(right) })
+    }
+    .Some(.One(unescape_column(text)))
+}
+
+priv fn split_structured_parts(inner: view str) -> Option<Vec<str>> {
+    let parts: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    for i in 0..inner.len() {
+        let b: u8 = inner.byte(i)
+        if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            depth -= 1
+            if depth < 0 { return .None }
+        } else if b == ',' && depth == 0 {
+            let p: view str = inner[start..i].trim_view()
+            if p.len() == 0 { return .None }
+            parts.push(p.to_owned())
+            start = i + 1
+        }
+    }
+    if depth != 0 { return .None }
+    let tail: view str = inner[start..inner.len()].trim_view()
+    if tail.len() == 0 { return .None }
+    parts.push(tail.to_owned())
+    .Some(move parts)
+}
+
+priv fn parse_structured_selector(selector: view str) -> Option<StructuredSelector> {
+    if selector.len() < 2 || selector.byte(0) != '[' || selector.byte(selector.len() - 1) != ']' {
+        return .None
+    }
+    let inner: view str = selector[1..selector.len() - 1].trim_view()
+    if inner.len() == 0 { return .None }
+    if inner.byte(0) == '@' {
+        let .Some(cols) = parse_column_spec(inner[1..inner.len()]) else { return .None }
+        return .Some(StructuredSelector { rows: RowSpec { this_row: true }, columns: move cols })
+    }
+    if inner.byte(0) != '[' {
+        if row_keyword(inner) is .Some(rows) {
+            return .Some(StructuredSelector { rows, columns: .All })
+        }
+        return .Some(StructuredSelector { rows: RowSpec { data: true }, columns: .One(unescape_column(inner)) })
+    }
+    let .Some(parts) = split_structured_parts(inner) else { return .None }
+    let rows = RowSpec {}
+    let cols: Option<ColumnSpec> = .None
+    for p in parts {
+        let pv: view str = p[0..p.len()]
+        if row_keyword_token(pv) is .Some(kw) {
+            merge_row_spec(mut rows, kw)
+            continue
+        }
+        if cols.is_some() { return .None }
+        let .Some(c) = parse_column_spec(pv) else { return .None }
+        cols = .Some(move c)
+    }
+    if !rows.all && !rows.headers && !rows.data && !rows.totals && !rows.this_row {
+        rows.data = true
+    }
+    let final_cols: ColumnSpec = match move cols {
+        .Some(c) => move c
+        .None => .All
+    }
+    .Some(StructuredSelector { rows, columns: move final_cols })
+}
+
+priv fn find_table_col(table: StructuredTable, name: str) -> u64 fails { FormulaError } {
+    for i in 0..table.columns.len() {
+        if eq_ascii_ci(table.columns[i].name, name) { return i }
+    }
+    fail FormulaError.UnknownTableColumn { table: table.name.clone(), column: name.clone() }
+}
+
+priv fn structured_rows(
+    table: StructuredTable,
+    spec: RowSpec,
+    current_row: Option<u32>,
+) -> Vec<u32> fails { StructuredRowsErr } {
+    if spec.this_row && (spec.all || spec.headers || spec.data || spec.totals) {
+        fail .Invalid
+    }
+    let rows: Vec<u32> = []
+    if spec.all || spec.headers {
+        if table.header_row is .Some(hr) { rows.push(hr) }
+    }
+    if spec.all || spec.data {
+        for r in table.rows { rows.push(r) }
+    }
+    if spec.all || spec.totals {
+        if table.totals_row is .Some(tr) { rows.push(tr) }
+    }
+    if spec.this_row {
+        let .Some(row) = current_row else { fail .Invalid }
+        if (table.header_row is .Some(hr) && hr == row) || (table.totals_row is .Some(tr) && tr == row) {
+            fail .Value
+        }
+        if !table.rows.contains(row) { fail .Invalid }
+        rows.push(row)
+    }
+    if !spec.all && !spec.headers && !spec.data && !spec.totals && !spec.this_row {
+        fail .Invalid
+    }
+    rows.sort()
+    let deduped: Vec<u32> = []
+    for r in rows {
+        if deduped.len() == 0 || deduped[deduped.len() - 1] != r {
+            deduped.push(r)
+        }
+    }
+    if deduped.len() == 0 && (spec.headers || spec.totals) {
+        fail .Null
+    }
+    move deduped
+}
+
+priv fn structured_expression(
+    mut pool: ExprPool,
+    table: StructuredTable,
+    selector: view str,
+    current_row: Option<u32>,
+) -> u32 fails { FormulaError } {
+    let .Some(spec) = parse_structured_selector(selector) else {
+        fail FormulaError.InvalidStructuredReference(selector.to_owned())
+    }
+    let cols: Vec<u32> = []
+    match spec.columns {
+        .All => {
+            for c in table.columns { cols.push(c.column) }
+        }
+        .One(name) => {
+            let idx: u64 = find_table_col(table, name)?
+            cols.push(table.columns[idx].column)
+        }
+        .Span { first, last } => {
+            let s: u64 = find_table_col(table, first)?
+            let e: u64 = find_table_col(table, last)?
+            if s > e {
+                fail FormulaError.InvalidStructuredReference("[$first]:[$last]")
+            }
+            for i in s..=e { cols.push(table.columns[i].column) }
+        }
+    }
+    let selected_rows: Vec<u32> = try {
+        structured_rows(table, spec.rows, current_row)?
+    } catch {
+        StructuredRowsErr.Invalid => fail FormulaError.InvalidStructuredReference(selector.to_owned())
+        StructuredRowsErr.Value => return pool.push(.Error(.InvalidValue))
+        StructuredRowsErr.Null => return pool.push(.Error(.NullIntersection))
+    }
+    if selected_rows.len() == 0 || cols.len() == 0 {
+        return pool.push(.Empty)
+    }
+    if selected_rows.len() == 1 && cols.len() == 1 {
+        return pool.push(.CellRef(CellId.new(table.sheet, selected_rows[0], cols[0])))
+    }
+    let rows_contig: bool = for i in 1..selected_rows.len() {
+        if selected_rows[i] != selected_rows[i - 1] + 1 { break false }
+    } else { true }
+    let cols_contig: bool = for i in 1..cols.len() {
+        if cols[i] != cols[i - 1] + 1 { break false }
+    } else { true }
+    if rows_contig && cols_contig {
+        return pool.push(.CellRange {
+            anchor: CellId.new(table.sheet, selected_rows[0], cols[0])
+            members: .None
+            rows: selected_rows.len()
+            columns: cols.len()
+        })
+    }
+    if selected_rows.len() * cols.len() > MAX_RANGE_CELLS {
+        fail FormulaError.RangeTooLarge
+    }
+    let members: Vec<CellId> = Vec.with_capacity(selected_rows.len() * cols.len())
+    for r in selected_rows {
+        for c in cols {
+            members.push(CellId.new(table.sheet, r, c))
+        }
+    }
+    let anchor: CellId = members[0]
+    pool.push(.CellRange {
+        anchor
+        members: .Some(move members)
+        rows: selected_rows.len()
+        columns: cols.len()
+    })
+}
+
+// --- LET name helpers ---
+
+priv fn strip_xlpm(token: view str) -> view str {
+    if token.len() >= 6 && eq_ascii_ci_view(token[0..6], "_xlpm.") {
+        token[6..token.len()]
+    } else {
+        token
+    }
+}
+
+priv fn let_binding_name(token: view str) -> Option<str> {
+    let bare: view str = strip_xlpm(strip_leading_dollars(token))
+    if bare.len() == 0 { return .None }
+    let first: u8 = bare.byte(0)
+    if !(is_ascii_alpha(first) || first == '_' || first == '\\') { return .None }
+    for i in 0..bare.len() {
+        let b: u8 = bare.byte(i)
+        if !(is_ascii_alnum(b) || b == '_' || b == '.' || b == '\\') { return .None }
+    }
+    if eq_ascii_ci_view(bare, "TRUE") || eq_ascii_ci_view(bare, "FALSE") { return .None }
+    if (try parse_a1(bare, 0)) is .Ok(_) { return .None }
+    .Some(ascii_lower(bare.to_owned()))
+}
+
+// --- Recursive-descent formula parser emitting into ExprPool ---
+
+@derive(Copy)
+priv enum ExternalEndpoint {
+    Deleted
+    Cell(CellId)
+    Columns { start: u32, end: u32 }
+    Rows { start: u32, end: u32 }
+}
+
+priv struct ParserState {
+    source: str
+    offset: u64
+    sheet: u32
+    name_depth: u64
+    let_names: Vec<str>
+    used_tables: Set<str>
+}
+
+priv fn ParserState.peek(p: ParserState) -> Option<u8> {
+    if p.offset < p.source.len() { .Some(p.source.byte(p.offset)) } else { .None }
+}
+
+priv fn ParserState.skip_space(mut p: ParserState) {
+    while p.offset < p.source.len() && is_ascii_space(p.source.byte(p.offset)) {
+        p.offset += 1
+    }
+}
+
+priv fn ParserState.expect(mut p: ParserState, b: u8) fails { FormulaError } {
+    if p.offset < p.source.len() && p.source.byte(p.offset) == b {
+        p.offset += 1
+    } else {
+        fail FormulaError.UnexpectedToken(p.offset)
+    }
+}
+
+priv fn ParserState.starts_with(p: ParserState, lit: str) -> bool {
+    if p.offset + lit.len() > p.source.len() { return false }
+    for i in 0..lit.len() {
+        if p.source.byte(p.offset + i) != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn ParserState.bounded_from(p: ParserState, start: u64, limit: u64) -> str {
+    let end: u64 = if start + limit < p.source.len() { start + limit } else { p.source.len() }
+    let safe_end: u64 = p.source.floor_char_boundary(end)
+    let slice: view str = p.source[start..safe_end]
+    slice.to_owned()
+}
+
+priv fn ParserState.local_in_scope(p: ParserState, token: view str) -> Option<str> {
+    let bare: view str = strip_xlpm(token)
+    let key: str = ascii_lower(bare.to_owned())
+    if bare.len() != token.len() || p.let_names.contains(key) {
+        .Some(move key)
+    } else {
+        .None
+    }
+}
+
+priv fn ParserState.starts_row_range(p: ParserState) -> bool {
+    let i: u64 = p.offset
+    if i < p.source.len() && p.source.byte(i) == '$' { i += 1 }
+    let start: u64 = i
+    while i < p.source.len() && is_ascii_digit(p.source.byte(i)) { i += 1 }
+    if i == start || i >= p.source.len() || p.source.byte(i) != ':' { return false }
+    i += 1
+    if i < p.source.len() && p.source.byte(i) == '$' { i += 1 }
+    let row2: u64 = i
+    while i < p.source.len() && is_ascii_digit(p.source.byte(i)) { i += 1 }
+    i > row2
+}
+
+priv fn ParserState.looks_like_structured(p: ParserState, structured: StructuredContext) -> bool {
+    if structured.current_table is .None { return false }
+    let depth: i64 = 0
+    let end: Option<u64> = .None
+    for i in p.offset..p.source.len() {
+        let b: u8 = p.source.byte(i)
+        if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            depth -= 1
+            if depth == 0 {
+                end = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(e) = end else { return false }
+    let k: u64 = e + 1
+    while k < p.source.len() && is_ascii_space(p.source.byte(k)) { k += 1 }
+    if k < p.source.len() && p.source.byte(k) == '!' { return false }
+    let head_start: u64 = k
+    while k < p.source.len() {
+        let b: u8 = p.source.byte(k)
+        if b == '!' || b == '(' || b == ')' || b == ',' || b == ';'
+            || b == '+' || b == '-' || b == '*' || b == '/' || b == '^'
+            || b == '&' || b == '%' || b == '=' || b == '<' || b == '>' || b == ' '
+        {
+            break
+        }
+        k += 1
+    }
+    if k > head_start && k < p.source.len() && p.source.byte(k) == '!' { return false }
+    true
+}
+
+priv fn ParserState.top_level_commas_until_close(p: ParserState) -> u64 {
+    let i: u64 = p.offset
+    let depth: i64 = 0
+    let commas: u64 = 0
+    let in_str: bool = false
+    while i < p.source.len() {
+        let b: u8 = p.source.byte(i)
+        if in_str {
+            if b == '"' {
+                if i + 1 < p.source.len() && p.source.byte(i + 1) == '"' {
+                    i += 2
+                    continue
+                }
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+        } else if b == '(' || b == '{' {
+            depth += 1
+        } else if b == ')' || b == '}' {
+            if depth == 0 { return commas }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            commas += 1
+        }
+        i += 1
+    }
+    commas
+}
+
+priv fn resolve_sheet_idx(sheet_names: Map<str, u32>, name: view str) -> u32 fails { FormulaError } {
+    let key: str = ascii_lower(name.to_owned())
+    match sheet_names.lookup(key) {
+        .Some(idx) => idx
+        .None => fail FormulaError.UnknownSheet(name.to_owned())
+    }
+}
+
+priv fn parse_comparison(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let left: u32 = parse_concat(mut p, mut pool, sheet_names, defined_names, structured)?
+    loop {
+        p.skip_space()
+        let op: Option<BinaryOp> = .None
+        let width: u64 = 0
+        if p.starts_with("<>") {
+            op = .Some(.NotEqual); width = 2
+        } else if p.starts_with("<=") {
+            op = .Some(.LessOrEqual); width = 2
+        } else if p.starts_with(">=") {
+            op = .Some(.GreaterOrEqual); width = 2
+        } else if p.peek() is .Some(b) {
+            if b == '=' { op = .Some(.Equal); width = 1 }
+            else if b == '<' { op = .Some(.Less); width = 1 }
+            else if b == '>' { op = .Some(.Greater); width = 1 }
+        }
+        let .Some(bin_op) = op else { break }
+        p.offset += width
+        let right: u32 = parse_concat(mut p, mut pool, sheet_names, defined_names, structured)?
+        left = pool.push(.Binary { op: bin_op, left, right })
+    }
+    left
+}
+
+priv fn parse_concat(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let left: u32 = parse_additive(mut p, mut pool, sheet_names, defined_names, structured)?
+    loop {
+        p.skip_space()
+        if !(p.peek() is .Some(b) && b == '&') { break }
+        p.offset += 1
+        let right: u32 = parse_additive(mut p, mut pool, sheet_names, defined_names, structured)?
+        left = pool.push(.Binary { op: .Concat, left, right })
+    }
+    left
+}
+
+priv fn parse_additive(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let left: u32 = parse_multiplicative(mut p, mut pool, sheet_names, defined_names, structured)?
+    loop {
+        p.skip_space()
+        let op: Option<BinaryOp> = match p.peek() {
+            .Some(b) => {
+                if b == '+' { .Some(.Add) }
+                else if b == '-' { .Some(.Subtract) }
+                else { .None }
+            }
+            .None => .None
+        }
+        let .Some(bin_op) = op else { break }
+        p.offset += 1
+        let right: u32 = parse_multiplicative(mut p, mut pool, sheet_names, defined_names, structured)?
+        left = pool.push(.Binary { op: bin_op, left, right })
+    }
+    left
+}
+
+priv fn parse_multiplicative(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let left: u32 = parse_power(mut p, mut pool, sheet_names, defined_names, structured)?
+    loop {
+        p.skip_space()
+        let op: Option<BinaryOp> = match p.peek() {
+            .Some(b) => {
+                if b == '*' { .Some(.Multiply) }
+                else if b == '/' { .Some(.Divide) }
+                else { .None }
+            }
+            .None => .None
+        }
+        let .Some(bin_op) = op else { break }
+        p.offset += 1
+        let right: u32 = parse_power(mut p, mut pool, sheet_names, defined_names, structured)?
+        left = pool.push(.Binary { op: bin_op, left, right })
+    }
+    left
+}
+
+priv fn parse_power(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let left: u32 = parse_unary(mut p, mut pool, sheet_names, defined_names, structured)?
+    loop {
+        p.skip_space()
+        if !(p.peek() is .Some(b) && b == '^') { break }
+        p.offset += 1
+        let right: u32 = parse_unary(mut p, mut pool, sheet_names, defined_names, structured)?
+        left = pool.push(.Binary { op: .Power, left, right })
+    }
+    left
+}
+
+priv fn parse_unary(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    p.skip_space()
+    if p.peek() is .Some(b) {
+        if b == '-' {
+            p.offset += 1
+            let inner: u32 = parse_unary(mut p, mut pool, sheet_names, defined_names, structured)?
+            return pool.push(.UnaryMinus(inner))
+        }
+        if b == '+' {
+            p.offset += 1
+            return parse_unary(mut p, mut pool, sheet_names, defined_names, structured)?
+        }
+    }
+    parse_postfix(mut p, mut pool, sheet_names, defined_names, structured)?
+}
+
+priv fn parse_postfix(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let expr: u32 = parse_primary(mut p, mut pool, sheet_names, defined_names, structured)?
+    loop {
+        p.skip_space()
+        if !(p.peek() is .Some(b) && b == ':') { break }
+        p.offset += 1
+        p.skip_space()
+        let right_start: u64 = p.offset
+        let right: u32 = parse_primary(mut p, mut pool, sheet_names, defined_names, structured)?
+        let spelling: view str = p.source[right_start..p.offset].trim_view()
+        let inherited_sheet: u32 = match pool.nodes[expr.to_u64()] {
+            .CellRef(c) => c.sheet
+            .CellRange { anchor, .. } => anchor.sheet
+            _ => p.sheet
+        }
+        if pool.nodes[right.to_u64()] is .CellRef(_) {
+            if (try parse_a1(spelling, inherited_sheet)) is .Ok(c) {
+                right = pool.push(.CellRef(c))
+            }
+        }
+        expr = join_reference_range(mut pool, expr, right)?
+    }
+    loop {
+        p.skip_space()
+        if !(p.peek() is .Some(b) && b == '%') { break }
+        p.offset += 1
+        expr = pool.push(.Percent(expr))
+    }
+    expr
+}
+
+priv fn parse_primary(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    p.skip_space()
+    let .Some(b) = p.peek() else { fail FormulaError.UnexpectedToken(p.offset) }
+    if b == '(' {
+        p.offset += 1
+        let inner: u32 = parse_comparison(mut p, mut pool, sheet_names, defined_names, structured)?
+        p.skip_space()
+        p.expect(')')?
+        return inner
+    }
+    if b == '"' {
+        let s: str = parse_string_lit(mut p)?
+        return pool.push(.Text(move s))
+    }
+    if b == '{' {
+        return parse_array_constant(mut p, mut pool)?
+    }
+    if b == '\'' {
+        return parse_quoted_sheet_ref(mut p, mut pool, sheet_names, defined_names, structured)?
+    }
+    if b == '#' {
+        let err: CalcError = parse_error_lit(mut p)?
+        return pool.push(.Error(err))
+    }
+    if b == '[' {
+        if p.looks_like_structured(structured) {
+            return parse_structured_ref(mut p, mut pool, .None, structured)?
+        }
+        return parse_external_ref(mut p, mut pool)?
+    }
+    if is_ascii_digit(b) && p.starts_row_range() {
+        return parse_row_range_on(mut p, mut pool, p.sheet)?
+    }
+    if is_ascii_digit(b) || b == '.' {
+        let n: f64 = parse_number_lit(mut p)?
+        return pool.push(.Number(n))
+    }
+    if is_ascii_alpha(b) || b == '$' || b == '_' {
+        return parse_ref_or_func(mut p, mut pool, sheet_names, defined_names, structured)?
+    }
+    fail FormulaError.UnexpectedToken(p.offset)
+}
+
+priv fn parse_string_lit(mut p: ParserState) -> str fails { FormulaError } {
+    let start: u64 = p.offset
+    p.offset += 1
+    let out = std.bytes.Bytes.new()
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if b == '"' {
+            p.offset += 1
+            if p.offset < p.source.len() && p.source.byte(p.offset) == '"' {
+                out.push_byte('"')
+                p.offset += 1
+                continue
+            }
+            return out.to_str() ?? ""
+        }
+        out.push_byte(b)
+        p.offset += 1
+    }
+    fail FormulaError.UnexpectedToken(start)
+}
+
+priv fn parse_error_lit(mut p: ParserState) -> CalcError fails { FormulaError } {
+    let start: u64 = p.offset
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if is_ascii_alnum(b) || b == '#' || b == '/' || b == '!' || b == '?' {
+            p.offset += 1
+        } else {
+            break
+        }
+    }
+    let slice: view str = p.source[start..p.offset]
+    match CalcError.parse_literal(slice.to_owned()) {
+        .Some(e) => e
+        .None => fail FormulaError.UnexpectedToken(start)
+    }
+}
+
+priv fn parse_number_lit(mut p: ParserState) -> f64 fails { FormulaError } {
+    let start: u64 = p.offset
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if is_ascii_digit(b) || b == '.' { p.offset += 1 } else { break }
+    }
+    if p.offset < p.source.len() && (p.source.byte(p.offset) == 'e' || p.source.byte(p.offset) == 'E') {
+        p.offset += 1
+        if p.offset < p.source.len() && (p.source.byte(p.offset) == '+' || p.source.byte(p.offset) == '-') {
+            p.offset += 1
+        }
+        while p.offset < p.source.len() && is_ascii_digit(p.source.byte(p.offset)) {
+            p.offset += 1
+        }
+    }
+    let slice: view str = p.source[start..p.offset]
+    match (try std.num.parse_f64(slice.to_owned())) {
+        .Ok(n) => n
+        .Err(_) => fail FormulaError.UnexpectedToken(start)
+    }
+}
+
+priv fn parse_array_constant(mut p: ParserState, mut pool: ExprPool) -> u32 fails { FormulaError } {
+    p.expect('{')?
+    let values: Vec<Value> = []
+    let rows: u64 = 0
+    let columns: Option<u64> = .None
+    let row_cols: u64 = 0
+    loop {
+        p.skip_space()
+        let start: u64 = p.offset
+        let .Some(b) = p.peek() else { fail FormulaError.UnexpectedToken(start) }
+        let val: Value = if b == '"' {
+            Value.Text(parse_string_lit(mut p)?)
+        } else if b == '#' {
+            Value.Error(parse_error_lit(mut p)?)
+        } else if b == '+' || b == '-' {
+            let neg: bool = b == '-'
+            p.offset += 1
+            p.skip_space()
+            let n: f64 = parse_number_lit(mut p)?
+            if !n.is_finite() { fail FormulaError.UnexpectedToken(start) }
+            Value.Number(if neg { -n } else { n })
+        } else if is_ascii_digit(b) || b == '.' {
+            let n: f64 = parse_number_lit(mut p)?
+            if !n.is_finite() { fail FormulaError.UnexpectedToken(start) }
+            Value.Number(n)
+        } else if is_ascii_alpha(b) {
+            while p.offset < p.source.len() && is_ascii_alpha(p.source.byte(p.offset)) {
+                p.offset += 1
+            }
+            let word: view str = p.source[start..p.offset]
+            if eq_ascii_ci_view(word, "TRUE") {
+                Value.Boolean(true)
+            } else if eq_ascii_ci_view(word, "FALSE") {
+                Value.Boolean(false)
+            } else {
+                fail FormulaError.UnexpectedToken(start)
+            }
+        } else {
+            fail FormulaError.UnexpectedToken(start)
+        }
+        if values.len() == MAX_RANGE_CELLS { fail FormulaError.RangeTooLarge }
+        values.push(move val)
+        row_cols += 1
+        p.skip_space()
+        let .Some(sep) = p.peek() else { fail FormulaError.UnexpectedToken(p.offset) }
+        if sep == ',' {
+            p.offset += 1
+        } else if sep == ';' || sep == '}' {
+            if columns is .Some(w) {
+                if w != row_cols {
+                    fail FormulaError.UnexpectedToken(p.offset)
+                }
+            }
+            columns = .Some(row_cols)
+            rows += 1
+            row_cols = 0
+            p.offset += 1
+            if sep == '}' {
+                let width: u64 = columns ?? 0
+                return pool.push(.Array(ArrayValue.from_parts(rows, width, move values)))
+            }
+        } else {
+            fail FormulaError.UnexpectedToken(p.offset)
+        }
+    }
+    pool.push(.Empty)
+}
+
+priv fn read_quoted_sheet_body(mut p: ParserState) -> str fails { FormulaError } {
+    let start: u64 = p.offset
+    p.offset += 1
+    let out = std.bytes.Bytes.new()
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        p.offset += 1
+        if b == '\'' {
+            if p.offset < p.source.len() && p.source.byte(p.offset) == '\'' {
+                out.push_byte('\'')
+                p.offset += 1
+                continue
+            }
+            return out.to_str() ?? ""
+        }
+        out.push_byte(b)
+    }
+    fail FormulaError.UnexpectedToken(start)
+}
+
+priv fn parse_whole_axis(mut p: ParserState, mut pool: ExprPool, first: view str, sheet: u32) -> u32 fails { FormulaError } {
+    p.offset += 1
+    p.skip_space()
+    let start: u64 = p.offset
+    if p.offset < p.source.len() && p.source.byte(p.offset) == '$' { p.offset += 1 }
+    let body: u64 = p.offset
+    let is_col: bool = column_number(first).is_some()
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if is_col && is_ascii_alpha(b) { p.offset += 1 }
+        else if !is_col && is_ascii_digit(b) { p.offset += 1 }
+        else { break }
+    }
+    if p.offset == body { fail FormulaError.InvalidReference(p.bounded_from(start, 32)) }
+    let second: view str = p.source[body..p.offset]
+    if is_col {
+        let .Some(left) = column_number(first) else { fail FormulaError.InvalidReference(first.to_owned()) }
+        let .Some(right) = column_number(second) else { fail FormulaError.InvalidReference(second.to_owned()) }
+        let lo: u32 = if left < right { left } else { right }
+        let hi: u32 = if left > right { left } else { right }
+        return make_range_node(mut pool, CellId.new(sheet, 0, lo), CellId.new(sheet, MAX_ROWS - 1, hi))
+    }
+    let .Some(top) = row_number(first) else { fail FormulaError.InvalidReference(first.to_owned()) }
+    let .Some(bot) = row_number(second) else { fail FormulaError.InvalidReference(second.to_owned()) }
+    let lo: u32 = if top < bot { top } else { bot }
+    let hi: u32 = if top > bot { top } else { bot }
+    make_range_node(mut pool, CellId.new(sheet, lo, 0), CellId.new(sheet, hi, MAX_COLUMNS - 1))
+}
+
+priv fn parse_row_range_on(mut p: ParserState, mut pool: ExprPool, sheet: u32) -> u32 fails { FormulaError } {
+    let start: u64 = p.offset
+    if p.offset < p.source.len() && p.source.byte(p.offset) == '$' { p.offset += 1 }
+    let f1: u64 = p.offset
+    while p.offset < p.source.len() && is_ascii_digit(p.source.byte(p.offset)) { p.offset += 1 }
+    let .Some(top) = row_number(p.source[f1..p.offset]) else {
+        fail FormulaError.InvalidReference(p.bounded_from(start, 32))
+    }
+    p.offset += 1
+    if p.offset < p.source.len() && p.source.byte(p.offset) == '$' { p.offset += 1 }
+    let f2: u64 = p.offset
+    while p.offset < p.source.len() && is_ascii_digit(p.source.byte(p.offset)) { p.offset += 1 }
+    let .Some(bot) = row_number(p.source[f2..p.offset]) else {
+        fail FormulaError.InvalidReference(p.bounded_from(start, 32))
+    }
+    let lo: u32 = if top < bot { top } else { bot }
+    let hi: u32 = if top > bot { top } else { bot }
+    make_range_node(mut pool, CellId.new(sheet, lo, 0), CellId.new(sheet, hi, MAX_COLUMNS - 1))
+}
+
+priv fn external_rect_node(mut pool: ExprPool, first: ExternalAddress, second: ExternalAddress) -> u32 {
+    let r0: u32 = if first.row < second.row { first.row } else { second.row }
+    let r1: u32 = if first.row > second.row { first.row } else { second.row }
+    let c0: u32 = if first.column < second.column { first.column } else { second.column }
+    let c1: u32 = if first.column > second.column { first.column } else { second.column }
+    let rows: u64 = (r1 - r0).to_u64() + 1
+    let cols: u64 = (c1 - c0).to_u64() + 1
+    let anchor = ExternalAddress { book: first.book.clone(), sheet: first.sheet.clone(), row: r0, column: c0 }
+    if rows == 1 && cols == 1 {
+        pool.push(.External(move anchor))
+    } else {
+        pool.push(.ExternalRange { anchor: move anchor, rows, columns: cols })
+    }
+}
+
+priv fn parse_external_endpoint(mut p: ParserState) -> ExternalEndpoint fails { FormulaError } {
+    p.skip_space()
+    let start: u64 = p.offset
+    if p.starts_with("#REF!") {
+        p.offset += 5
+        return .Deleted
+    }
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if is_ascii_alnum(b) || b == '$' || b == '_' || b == '.' { p.offset += 1 } else { break }
+    }
+    if p.offset == start { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+    let tok_end: u64 = p.offset
+    p.skip_space()
+    let tok_view: view str = p.source[start..tok_end]
+    if p.peek() is .Some(b) && b == ':' && (column_number(tok_view).is_some() || row_number(tok_view).is_some()) {
+        p.offset += 1
+        p.skip_space()
+        if p.offset < p.source.len() && p.source.byte(p.offset) == '$' { p.offset += 1 }
+        let s2: u64 = p.offset
+        let is_col: bool = column_number(tok_view).is_some()
+        while p.offset < p.source.len() {
+            let b2: u8 = p.source.byte(p.offset)
+            if is_col && is_ascii_alpha(b2) { p.offset += 1 }
+            else if !is_col && is_ascii_digit(b2) { p.offset += 1 }
+            else { break }
+        }
+        if p.offset == s2 { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+        let sec: view str = p.source[s2..p.offset]
+        if is_col {
+            let .Some(l) = column_number(tok_view) else { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+            let .Some(r) = column_number(sec) else { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+            return .Columns { start: l, end: r }
+        }
+        let .Some(t) = row_number(tok_view) else { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+        let .Some(bt) = row_number(sec) else { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+        return .Rows { start: t, end: bt }
+    }
+    match (try parse_a1(tok_view, 0)) {
+        .Ok(c) => .Cell(c)
+        .Err(_) => fail FormulaError.ExternalReference(p.bounded_from(start, 64))
+    }
+}
+
+priv fn parse_bare_external_addr(mut p: ParserState, start: u64) -> (ExternalBook, str, ExternalEndpoint) fails { FormulaError } {
+    if !(p.peek() is .Some(b) && b == '[') { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+    p.offset += 1
+    let book_start: u64 = p.offset
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if b == ']' { break }
+        if b == '[' || b == '!' { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+        p.offset += 1
+    }
+    if !(p.peek() is .Some(b) && b == ']') { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+    let .Some(book) = parse_external_book(p.source[book_start..p.offset]) else {
+        fail FormulaError.ExternalReference(p.bounded_from(start, 64))
+    }
+    p.offset += 1
+    let sheet_start: u64 = p.offset
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if b == '!' || is_ascii_space(b) || b == ',' || b == ')' || b == ';'
+            || b == '+' || b == '-' || b == '*' || b == '/' || b == '^'
+            || b == '&' || b == '=' || b == '<' || b == '>' || b == '%'
+            || b == ':' || b == '[' || b == ']' || b == '{' || b == '}'
+        {
+            break
+        }
+        p.offset += 1
+    }
+    let sheet_slice: view str = p.source[sheet_start..p.offset].trim_view()
+    let sheet: str = sheet_slice.to_owned()
+    p.skip_space()
+    if sheet.is_empty() || !(p.peek() is .Some(b) && b == '!') {
+        fail FormulaError.ExternalReference(p.bounded_from(start, 64))
+    }
+    p.offset += 1
+    let ep: ExternalEndpoint = parse_external_endpoint(mut p)?
+    (move book, move sheet, move ep)
+}
+
+priv fn parse_quoted_external_addr(mut p: ParserState, start: u64) -> (ExternalBook, str, ExternalEndpoint) fails { FormulaError } {
+    let sheet_name: str = try { read_quoted_sheet_body(mut p)? } catch {
+        _ => fail FormulaError.ExternalReference(p.bounded_from(start, 64))
+    }
+    p.skip_space()
+    if !(p.peek() is .Some(b) && b == '!') { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+    p.offset += 1
+    let parsed = split_external_qualifier(sheet_name[0..sheet_name.len()])
+    let .Some(.Ok(pair)) = parsed else { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+    let ep: ExternalEndpoint = parse_external_endpoint(mut p)?
+    (pair.0.clone(), pair.1.clone(), move ep)
+}
+
+priv fn finish_external_span(mut p: ParserState, mut pool: ExprPool, first: ExternalAddress, start: u64) -> u32 fails { FormulaError } {
+    p.skip_space()
+    if !(p.peek() is .Some(b) && b == ':') {
+        return pool.push(.External(first.clone()))
+    }
+    p.offset += 1
+    p.skip_space()
+    if p.starts_with("#REF!") {
+        p.offset += 5
+        return pool.push(.Error(.InvalidReference))
+    }
+    let second: ExternalAddress = if p.peek() is .Some(b) && b == '[' {
+        let t = parse_bare_external_addr(mut p, start)?
+        let .Cell(c) = t.2 else { return pool.push(.Error(.InvalidReference)) }
+        ExternalAddress { book: t.0.clone(), sheet: t.1.clone(), row: c.row, column: c.column }
+    } else if p.peek() is .Some(b) && b == '\'' {
+        let t = parse_quoted_external_addr(mut p, start)?
+        let .Cell(c) = t.2 else { return pool.push(.Error(.InvalidReference)) }
+        ExternalAddress { book: t.0.clone(), sheet: t.1.clone(), row: c.row, column: c.column }
+    } else if p.peek() is .Some(b) && (b == '$' || is_ascii_alpha(b)) {
+        let ep: ExternalEndpoint = parse_external_endpoint(mut p)?
+        let .Cell(c) = ep else { return pool.push(.Error(.InvalidReference)) }
+        ExternalAddress { book: first.book.clone(), sheet: first.sheet.clone(), row: c.row, column: c.column }
+    } else {
+        fail FormulaError.ExternalReference(p.bounded_from(start, 64))
+    }
+    if first.book != second.book || !eq_ascii_ci(first.sheet, second.sheet) {
+        return pool.push(.Error(.InvalidReference))
+    }
+    external_rect_node(mut pool, first, second)
+}
+
+priv fn external_from_endpoint(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    book: ExternalBook,
+    sheet: str,
+    ep: ExternalEndpoint,
+    start: u64,
+) -> u32 fails { FormulaError } {
+    match ep {
+        .Deleted => pool.push(.Error(.InvalidReference))
+        .Cell(c) => finish_external_span(
+            mut p, mut pool,
+            ExternalAddress { book: book.clone(), sheet: sheet.clone(), row: c.row, column: c.column },
+            start,
+        )?
+        .Columns { start: c1, end: c2 } => {
+            let lo: u32 = if c1 < c2 { c1 } else { c2 }
+            let hi: u32 = if c1 > c2 { c1 } else { c2 }
+            external_rect_node(
+                mut pool,
+                ExternalAddress { book: book.clone(), sheet: sheet.clone(), row: 0, column: lo },
+                ExternalAddress { book: book.clone(), sheet: sheet.clone(), row: MAX_ROWS - 1, column: hi },
+            )
+        }
+        .Rows { start: r1, end: r2 } => {
+            let lo: u32 = if r1 < r2 { r1 } else { r2 }
+            let hi: u32 = if r1 > r2 { r1 } else { r2 }
+            external_rect_node(
+                mut pool,
+                ExternalAddress { book: book.clone(), sheet: sheet.clone(), row: lo, column: 0 },
+                ExternalAddress { book: book.clone(), sheet: sheet.clone(), row: hi, column: MAX_COLUMNS - 1 },
+            )
+        }
+    }
+}
+
+priv fn parse_external_ref(mut p: ParserState, mut pool: ExprPool) -> u32 fails { FormulaError } {
+    let start: u64 = p.offset
+    let t = parse_bare_external_addr(mut p, start)?
+    external_from_endpoint(mut p, mut pool, t.0, t.1, t.2, start)?
+}
+
+priv fn parse_area_on_sheet(mut p: ParserState, mut pool: ExprPool, sheet: u32) -> u32 fails { FormulaError } {
+    if p.starts_row_range() {
+        return parse_row_range_on(mut p, mut pool, sheet)?
+    }
+    let start: u64 = p.offset
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if is_ascii_alnum(b) || b == '$' || b == '_' || b == '.' { p.offset += 1 } else { break }
+    }
+    if p.offset == start { fail FormulaError.InvalidReference(p.bounded_from(start, 32)) }
+    let tok_end: u64 = p.offset
+    p.skip_space()
+    let tok_view: view str = p.source[start..tok_end]
+    if p.peek() is .Some(b) && b == ':' && (column_number(tok_view).is_some() || row_number(tok_view).is_some()) {
+        return parse_whole_axis(mut p, mut pool, tok_view, sheet)?
+    }
+    let first: CellId = parse_a1(tok_view, sheet)?
+    p.skip_space()
+    if !(p.peek() is .Some(b) && b == ':') {
+        return pool.push(.CellRef(first))
+    }
+    p.offset += 1
+    p.skip_space()
+    let end_start: u64 = p.offset
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if is_ascii_alnum(b) || b == '$' { p.offset += 1 } else { break }
+    }
+    if p.offset == end_start { fail FormulaError.InvalidReference(p.bounded_from(end_start, 32)) }
+    let second: CellId = parse_a1(p.source[end_start..p.offset], sheet)?
+    make_range_node(mut pool, first, second)
+}
+
+priv fn finish_sheet_span(mut p: ParserState, mut pool: ExprPool, first: u32, second: u32) -> u32 fails { FormulaError } {
+    p.skip_space()
+    if p.starts_with("#REF!") {
+        p.offset += 5
+        return pool.push(.Error(.InvalidReference))
+    }
+    let low: u32 = if first < second { first } else { second }
+    let high: u32 = if first > second { first } else { second }
+    let area: u32 = parse_area_on_sheet(mut p, mut pool, low)?
+    match pool.nodes[area.to_u64()] {
+        .Error(e) => return pool.push(.Error(e))
+        .CellRef(c) => {
+            if low == high {
+                return pool.push(.CellRef(CellId.new(low, c.row, c.column)))
+            }
+            return pool.push(.SheetSpan {
+                first_sheet: low, last_sheet: high, row: c.row, column: c.column, rows: 1, columns: 1
+            })
+        }
+        .CellRange { anchor, members, rows, columns } => {
+            if members.is_some() { fail FormulaError.InvalidReference("3D reference") }
+            if low == high {
+                return make_range_node(
+                    mut pool,
+                    CellId.new(low, anchor.row, anchor.column),
+                    CellId.new(low, anchor.row + rows.to_u32() - 1, anchor.column + columns.to_u32() - 1),
+                )
+            }
+            return pool.push(.SheetSpan {
+                first_sheet: low, last_sheet: high, row: anchor.row, column: anchor.column, rows, columns
+            })
+        }
+        _ => fail FormulaError.InvalidReference("3D reference")
+    }
+}
+
+priv fn parse_quoted_sheet_ref(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let start: u64 = p.offset
+    let sheet_name: str = read_quoted_sheet_body(mut p)?
+    p.skip_space()
+    if split_sheet_span(sheet_name[0..sheet_name.len()]) is .Some(pair) {
+        let l_ok: bool = sheet_names.contains(ascii_lower(pair.0))
+        let r_ok: bool = sheet_names.contains(ascii_lower(pair.1))
+        if l_ok || r_ok {
+            p.expect('!')?
+            let first: u32 = resolve_sheet_idx(sheet_names, pair.0[0..pair.0.len()])?
+            let second: u32 = resolve_sheet_idx(sheet_names, pair.1[0..pair.1.len()])?
+            return finish_sheet_span(mut p, mut pool, first, second)?
+        }
+    }
+    if split_external_qualifier(sheet_name[0..sheet_name.len()]) is .Some(parsed) {
+        if !(p.peek() is .Some(b) && b == '!') {
+            fail FormulaError.ExternalReference(p.bounded_from(start, 64))
+        }
+        p.offset += 1
+        let .Ok(pair) = parsed else { fail FormulaError.ExternalReference(p.bounded_from(start, 64)) }
+        let ep: ExternalEndpoint = parse_external_endpoint(mut p)?
+        return external_from_endpoint(mut p, mut pool, pair.0, pair.1, ep, start)?
+    }
+    p.expect('!')?
+    let sheet: u32 = resolve_sheet_idx(sheet_names, sheet_name[0..sheet_name.len()])?
+    parse_qualified_ref(mut p, mut pool, sheet, sheet_names, defined_names, structured)?
+}
+
+priv fn parse_qualified_ref(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet: u32,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    p.skip_space()
+    if p.starts_with("#REF!") {
+        p.offset += 5
+        return pool.push(.Error(.InvalidReference))
+    }
+    let start: u64 = p.offset
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if is_ascii_alnum(b) || b == '$' || b == '_' || b == '.' { p.offset += 1 } else { break }
+    }
+    let tok_end: u64 = p.offset
+    p.skip_space()
+    let tok: view str = p.source[start..tok_end]
+    let bare_low: str = ascii_lower(strip_leading_dollars(tok).to_owned())
+    if p.peek() is .Some(b) && b == ':'
+        && (column_number(tok).is_some() || row_number(tok).is_some())
+        && defined_names.resolve(sheet, bare_low) is .None
+    {
+        return parse_whole_axis(mut p, mut pool, tok, sheet)?
+    }
+    match (try parse_a1(tok, sheet)) {
+        .Ok(first) => pool.push(.CellRef(first))
+        .Err(err) => {
+            if defined_names.resolve(sheet, bare_low).is_some() {
+                parse_defined_name_in_sheet(mut p, mut pool, tok, sheet, sheet_names, defined_names, structured)?
+            } else {
+                fail err
+            }
+        }
+    }
+}
+
+priv fn parse_defined_name_in_sheet(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    token: view str,
+    sheet: u32,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let name: view str = strip_leading_dollars(token)
+    if p.local_in_scope(name) is .Some(local_key) {
+        return pool.push(.Local(move local_key))
+    }
+    let low: str = ascii_lower(name.to_owned())
+    let .Some(def_src) = defined_names.resolve(sheet, low) else {
+        fail FormulaError.UnknownName(name.to_owned())
+    }
+    if p.name_depth >= MAX_NAME_DEPTH {
+        fail FormulaError.UnsupportedName(name.to_owned())
+    }
+    let stripped: str = if def_src.starts_with("=") {
+        let rest: view str = def_src[1..def_src.len()]
+        rest.to_owned()
+    } else {
+        def_src.clone()
+    }
+    let inner_p = ParserState {
+        source: move stripped
+        offset: 0
+        sheet
+        name_depth: p.name_depth + 1
+        let_names: []
+        used_tables: Set.new()
+    }
+    let res: u32 = try {
+        inner_p.skip_space()
+        if inner_p.offset == inner_p.source.len() { fail FormulaError.Empty }
+        let root: u32 = parse_comparison(mut inner_p, mut pool, sheet_names, defined_names, structured)?
+        inner_p.skip_space()
+        if inner_p.offset != inner_p.source.len() { fail FormulaError.UnexpectedToken(inner_p.offset) }
+        root
+    } catch {
+        _ => fail FormulaError.UnsupportedName(name.to_owned())
+    }
+    for t in inner_p.used_tables.items_view() {
+        let _ = p.used_tables.insert(t.clone())
+    }
+    res
+}
+
+priv fn parse_structured_ref(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    move table_name_in: Option<str>,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let table_name: str = match move table_name_in {
+        .Some(n) => move n
+        .None => match structured.current_table {
+            .Some(ct) => ct.clone()
+            .None => fail FormulaError.InvalidStructuredReference(p.bounded_from(p.offset, 64))
+        }
+    }
+    let start: u64 = p.offset
+    let depth: u64 = 0
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if b == '[' {
+            depth += 1
+            p.offset += 1
+        } else if b == ']' {
+            if depth > 0 { depth -= 1 }
+            p.offset += 1
+            if depth == 0 { break }
+        } else {
+            p.offset += 1
+        }
+    }
+    if depth != 0 || p.offset == start {
+        fail FormulaError.InvalidStructuredReference(p.bounded_from(start, 64))
+    }
+    let selector: view str = p.source[start..p.offset]
+    for i in 0..structured.tables.len() {
+        if eq_ascii_ci(structured.tables[i].name, table_name) {
+            let _ = p.used_tables.insert(ascii_lower(structured.tables[i].name))
+            return structured_expression(mut pool, structured.tables[i], selector, structured.current_row)?
+        }
+    }
+    fail FormulaError.UnknownTable(move table_name)
+}
+
+priv fn parse_sheet_span_opt(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    first_name: view str,
+    sheet_names: Map<str, u32>,
+) -> Option<u32> fails { FormulaError } {
+    if !(p.peek() is .Some(b) && b == ':') { return .None }
+    if column_number(first_name).is_some() || row_number(first_name).is_some() { return .None }
+    let saved: u64 = p.offset
+    p.offset += 1
+    p.skip_space()
+    let s2: u64 = p.offset
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if is_ascii_alnum(b) || b == '_' || b == '.' { p.offset += 1 } else { break }
+    }
+    if p.offset == s2 { p.offset = saved; return .None }
+    let second_name: str = p.source[s2..p.offset]
+    p.skip_space()
+    if !(p.peek() is .Some(b) && b == '!') { p.offset = saved; return .None }
+    let .Some(first) = sheet_names.lookup(ascii_lower(first_name.to_owned())) else {
+        p.offset = saved
+        return .None
+    }
+    let second: u32 = resolve_sheet_idx(sheet_names, second_name[0..second_name.len()])?
+    p.offset += 1
+    .Some(finish_sheet_span(mut p, mut pool, first, second)?)
+}
+
+priv fn finish_call(
+    mut pool: ExprPool,
+    func: Function,
+    move args: Vec<u32>,
+    sheet: u32,
+    sheet_names: Map<str, u32>,
+) -> u32 {
+    if func == .Indirect && args.len() == 1 {
+        let arg0: u32 = args[0]
+        match pool.nodes[arg0.to_u64()] {
+            .Text(t) => {
+                let text: str = t.clone()
+                match resolve_a1_reference(mut pool, text, sheet, sheet_names) {
+                    .Some(node) => return node
+                    .None => return pool.push(.Error(.InvalidReference))
+                }
+            }
+            .Error(e) => return pool.push(.Error(e))
+            _ => ()
+        }
+    }
+    if func == .Offset && args.len() >= 3 && args.len() <= 5 {
+        let arg0: u32 = args[0]
+        let is_plain_ref: bool = match pool.nodes[arg0.to_u64()] {
+            .CellRef(_) => true
+            .CellRange { members, .. } => members is .None
+            _ => false
+        }
+        if is_plain_ref && reference_bounds(pool, arg0) is .Some(bounds) {
+            let r_opt: Option<f64> = match pool.nodes[args[1].to_u64()] {
+                .Number(v) => if v.is_finite() { .Some(v) } else { .None }
+                _ => .None
+            }
+            let c_opt: Option<f64> = match pool.nodes[args[2].to_u64()] {
+                .Number(v) => if v.is_finite() { .Some(v) } else { .None }
+                _ => .None
+            }
+            if r_opt is .Some(dr) && c_opt is .Some(dc) {
+                let base_h: f64 = (bounds.1.row - bounds.0.row + 1).to_f64()
+                let base_w: f64 = (bounds.1.column - bounds.0.column + 1).to_f64()
+                let h_opt: Option<f64> = if args.len() <= 3 {
+                    .Some(base_h)
+                } else {
+                    match pool.nodes[args[3].to_u64()] {
+                        .Empty => .Some(base_h)
+                        .Number(v) => if v.is_finite() { .Some(v) } else { .None }
+                        _ => .None
+                    }
+                }
+                let w_opt: Option<f64> = if args.len() <= 4 {
+                    .Some(base_w)
+                } else {
+                    match pool.nodes[args[4].to_u64()] {
+                        .Empty => .Some(base_w)
+                        .Number(v) => if v.is_finite() { .Some(v) } else { .None }
+                        _ => .None
+                    }
+                }
+                if h_opt is .Some(h) && w_opt is .Some(w) {
+                    match (try rectangle_shift(bounds.0, dr, dc, h, w)) {
+                        .Ok(shifted) => {
+                            return pool.push(.CellRange {
+                                anchor: shifted.0
+                                members: .None
+                                rows: shifted.1
+                                columns: shifted.2
+                            })
+                        }
+                        .Err(e) => return pool.push(.Error(e))
+                    }
+                }
+            }
+        }
+    }
+    pool.push(.Call { func, args: move args })
+}
+
+priv fn parse_let_name(mut p: ParserState) -> str fails { FormulaError } {
+    p.skip_space()
+    let start: u64 = p.offset
+    let .Some(first) = p.peek() else { fail FormulaError.UnexpectedToken(start) }
+    if !(is_ascii_alpha(first) || first == '_' || first == '$' || first == '\\') {
+        fail FormulaError.UnexpectedToken(start)
+    }
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if is_ascii_alnum(b) || b == '_' || b == '.' || b == '$' || b == '\\' {
+            p.offset += 1
+        } else {
+            break
+        }
+    }
+    let tok: view str = p.source[start..p.offset]
+    match let_binding_name(tok) {
+        .Some(name) => move name
+        .None => fail FormulaError.UnsupportedName(tok.to_owned())
+    }
+}
+
+priv fn parse_let_call(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let depth: u64 = p.let_names.len()
+    let args: Vec<u32> = []
+    loop {
+        let name: str = try { parse_let_name(mut p)? } catch {
+            e => { p.let_names.truncate(depth); fail e }
+        }
+        p.skip_space()
+        if !(p.peek() is .Some(b) && b == ',') {
+            p.let_names.truncate(depth)
+            fail FormulaError.UnexpectedToken(p.offset)
+        }
+        p.offset += 1
+        let val: u32 = try {
+            parse_comparison(mut p, mut pool, sheet_names, defined_names, structured)?
+        } catch {
+            e => { p.let_names.truncate(depth); fail e }
+        }
+        args.push(pool.push(.Local(name.clone())))
+        args.push(val)
+        p.let_names.push(move name)
+        p.skip_space()
+        if !(p.peek() is .Some(b) && b == ',') {
+            p.let_names.truncate(depth)
+            fail FormulaError.UnexpectedToken(p.offset)
+        }
+        let commas: u64 = p.top_level_commas_until_close()
+        p.offset += 1
+        if commas <= 1 {
+            let calc: u32 = try {
+                parse_comparison(mut p, mut pool, sheet_names, defined_names, structured)?
+            } catch {
+                e => { p.let_names.truncate(depth); fail e }
+            }
+            args.push(calc)
+            p.skip_space()
+            if !(p.peek() is .Some(b) && b == ')') {
+                p.let_names.truncate(depth)
+                fail FormulaError.UnexpectedToken(p.offset)
+            }
+            p.offset += 1
+            p.let_names.truncate(depth)
+            return finish_call(mut pool, .Let, move args, p.sheet, sheet_names)
+        }
+    }
+    pool.push(.Empty)
+}
+
+priv fn parse_function(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    name: view str,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let func: Function = parse_function_name(name.to_owned())?
+    p.expect('(')?
+    if func == .Let {
+        return parse_let_call(mut p, mut pool, sheet_names, defined_names, structured)?
+    }
+    let args: Vec<u32> = []
+    p.skip_space()
+    if p.peek() is .Some(b) && b == ')' {
+        p.offset += 1
+        return finish_call(mut pool, func, move args, p.sheet, sheet_names)
+    }
+    loop {
+        p.skip_space()
+        let arg: u32 = if p.peek() is .Some(b) && (b == ',' || b == ')') {
+            pool.push(.Empty)
+        } else {
+            parse_comparison(mut p, mut pool, sheet_names, defined_names, structured)?
+        }
+        args.push(arg)
+        p.skip_space()
+        let .Some(sep) = p.peek() else { fail FormulaError.UnexpectedToken(p.offset) }
+        if sep == ',' {
+            p.offset += 1
+        } else if sep == ')' {
+            p.offset += 1
+            break
+        } else {
+            fail FormulaError.UnexpectedToken(p.offset)
+        }
+    }
+    finish_call(mut pool, func, move args, p.sheet, sheet_names)
+}
+
+priv fn parse_ref_or_func(
+    mut p: ParserState,
+    mut pool: ExprPool,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    structured: StructuredContext,
+) -> u32 fails { FormulaError } {
+    let start: u64 = p.offset
+    while p.offset < p.source.len() {
+        let b: u8 = p.source.byte(p.offset)
+        if is_ascii_alnum(b) || b == '$' || b == '_' || b == '.' { p.offset += 1 } else { break }
+    }
+    let tok_end: u64 = p.offset
+    p.skip_space()
+    let tok: view str = p.source[start..tok_end]
+    let bare_low: str = ascii_lower(strip_leading_dollars(tok).to_owned())
+    if p.peek() is .Some(b) && b == ':'
+        && (column_number(tok).is_some() || row_number(tok).is_some())
+        && defined_names.resolve(p.sheet, bare_low) is .None
+    {
+        return parse_whole_axis(mut p, mut pool, tok, p.sheet)?
+    }
+    if p.peek() is .Some(b) && b == ':' {
+        if parse_sheet_span_opt(mut p, mut pool, tok, sheet_names)? is .Some(span) {
+            return span
+        }
+    }
+    if p.peek() is .Some(b) && b == '!' {
+        let sheet: u32 = resolve_sheet_idx(sheet_names, tok)?
+        p.offset += 1
+        return parse_qualified_ref(mut p, mut pool, sheet, sheet_names, defined_names, structured)?
+    }
+    if p.peek() is .Some(b) && b == '(' {
+        return parse_function(mut p, mut pool, tok, sheet_names, defined_names, structured)?
+    }
+    if p.peek() is .Some(b) && b == '[' {
+        return parse_structured_ref(mut p, mut pool, .Some(tok.to_owned()), structured)?
+    }
+    if eq_ascii_ci_view(tok, "TRUE") { return pool.push(.Boolean(true)) }
+    if eq_ascii_ci_view(tok, "FALSE") { return pool.push(.Boolean(false)) }
+    match (try parse_a1(tok, p.sheet)) {
+        .Ok(c) => pool.push(.CellRef(c))
+        .Err(_) => parse_defined_name_in_sheet(mut p, mut pool, tok, p.sheet, sheet_names, defined_names, structured)?
+    }
+}
+
+// --- Public ParsedFormula API ---
+
+@derive(Eq, Show)
+pub struct ParsedFormula {
+    pub pool: ExprPool
+    pub structured_tables: Vec<str>
+}
+
+pub fn parse_formula_internal(
+    source: str,
+    sheet: u32,
+    sheet_names: Map<str, u32>,
+    defined_names: DefinedNames,
+    mut external: ExternalCache,
+    structured: StructuredContext,
+) -> ParsedFormula fails { FormulaError } {
+    let stripped: str = if source.starts_with("=") {
+        let rest: view str = source[1..source.len()]
+        rest.to_owned()
+    } else {
+        source.clone()
+    }
+    let p = ParserState {
+        source: move stripped
+        offset: 0
+        sheet
+        name_depth: 0
+        let_names: []
+        used_tables: Set.new()
+    }
+    let pool = ExprPool.new()
+    p.skip_space()
+    if p.offset == p.source.len() { fail FormulaError.Empty }
+    let root: u32 = parse_comparison(mut p, mut pool, sheet_names, defined_names, structured)?
+    p.skip_space()
+    if p.offset != p.source.len() { fail FormulaError.UnexpectedToken(p.offset) }
+    pool.root = root
+    lower_external_pool(mut pool, mut external)?
+    let tables: Vec<str> = []
+    for t in p.used_tables.items_view() { tables.push(t.clone()) }
+    tables.sort()
+    ParsedFormula { pool: move pool, structured_tables: move tables }
+}
+
+pub fn ParsedFormula.parse(
+    source: str,
+    sheet: u32,
+    sheet_names: Map<str, u32>,
+) -> ParsedFormula fails { FormulaError } {
+    let lowered: Map<str, u32> = Map.new()
+    sheet_names.for_each { k, v => lowered.insert(ascii_lower(k), v) }
+    let defs = DefinedNames.new()
+    let ext = ExternalCache.new()
+    ext.reject_references = true
+    parse_formula_internal(source, sheet, lowered, defs, mut ext, StructuredContext.empty())?
+}
+
+pub fn ParsedFormula.parse_with_structured_references(
+    source: str,
+    sheet: u32,
+    sheet_names: Map<str, u32>,
+    context: StructuredContext,
+) -> ParsedFormula fails { FormulaError } {
+    let lowered: Map<str, u32> = Map.new()
+    sheet_names.for_each { k, v => lowered.insert(ascii_lower(k), v) }
+    let defs = DefinedNames.new()
+    let ext = ExternalCache.new()
+    ext.reject_references = true
+    parse_formula_internal(source, sheet, lowered, defs, mut ext, context)?
+}
+
+priv fn count_refs_node(pool: ExprPool, id: u32) -> u64 {
+    match pool.nodes[id.to_u64()] {
+        .CellRef(_) => 1
+        .CellRange { rows, columns, .. } => rows * columns
+        .SheetSpan { first_sheet, last_sheet, rows, columns, .. } => {
+            ((last_sheet - first_sheet).to_u64() + 1) * rows * columns
+        }
+        .UnaryMinus(inner) => count_refs_node(pool, inner)
+        .Percent(inner) => count_refs_node(pool, inner)
+        .Binary { left, right, .. } => count_refs_node(pool, left) + count_refs_node(pool, right)
+        .Call { args, .. } => {
+            let n: u64 = 0
+            for a in args { n += count_refs_node(pool, a) }
+            n
+        }
+        _ => 0
+    }
+}
+
+pub fn ParsedFormula.reference_count(f: ParsedFormula) -> u64 {
+    count_refs_node(f.pool, f.pool.root)
+}
+
+priv fn visit_refs_node(pool: ExprPool, id: u32, mut out: Vec<CellId>) {
+    match pool.nodes[id.to_u64()] {
+        .CellRef(c) => out.push(c)
+        .UnaryMinus(inner) => visit_refs_node(pool, inner, mut out)
+        .Percent(inner) => visit_refs_node(pool, inner, mut out)
+        .Binary { left, right, .. } => {
+            visit_refs_node(pool, left, mut out)
+            visit_refs_node(pool, right, mut out)
+        }
+        .CellRange { anchor, members, rows, columns } => match members {
+            .Some(ms) => { for c in ms { out.push(c) } }
+            .None => {
+                for r in 0..rows {
+                    for c in 0..columns {
+                        out.push(CellId.new(anchor.sheet, anchor.row + r.to_u32(), anchor.column + c.to_u32()))
+                    }
+                }
+            }
+        }
+        .SheetSpan { first_sheet, last_sheet, row, column, rows, columns } => {
+            for s in first_sheet..=last_sheet {
+                for r in 0..rows {
+                    for c in 0..columns {
+                        out.push(CellId.new(s, row + r.to_u32(), column + c.to_u32()))
+                    }
+                }
+            }
+        }
+        .Call { args, .. } => {
+            for a in args { visit_refs_node(pool, a, mut out) }
+        }
+        _ => ()
+    }
+}
+
+pub fn ParsedFormula.references(f: ParsedFormula) -> Vec<CellId> {
+    let out: Vec<CellId> = []
+    visit_refs_node(f.pool, f.pool.root, mut out)
+    move out
+}
+
+priv fn visit_groups_node(pool: ExprPool, id: u32, mut out: Vec<ReferenceGroup>) {
+    match pool.nodes[id.to_u64()] {
+        .CellRef(c) => out.push(.Cell(c))
+        .CellRange { anchor, members, rows, columns } => {
+            out.push(.Range { anchor, members: members.clone(), rows, columns })
+        }
+        .SheetSpan { first_sheet, last_sheet, row, column, rows, columns } => {
+            for s in first_sheet..=last_sheet {
+                out.push(.Range { anchor: CellId.new(s, row, column), members: .None, rows, columns })
+            }
+        }
+        .UnaryMinus(inner) => visit_groups_node(pool, inner, mut out)
+        .Percent(inner) => visit_groups_node(pool, inner, mut out)
+        .Binary { left, right, .. } => {
+            visit_groups_node(pool, left, mut out)
+            visit_groups_node(pool, right, mut out)
+        }
+        .Call { args, .. } => {
+            for a in args { visit_groups_node(pool, a, mut out) }
+        }
+        _ => ()
+    }
+}
+
+pub fn ParsedFormula.reference_groups(f: ParsedFormula) -> Vec<ReferenceGroup> {
+    let out: Vec<ReferenceGroup> = []
+    visit_groups_node(f.pool, f.pool.root, mut out)
+    move out
+}
+
+priv fn rebind_node(mut pool: ExprPool, id: u32, mapper: CellId -> CellId) {
+    let idx: u64 = id.to_u64()
+    match pool.nodes[idx] {
+        .CellRef(c) => {
+            let _ = std.mem.replace(mut pool.nodes[idx], .CellRef(mapper(c)))
+        }
+        .UnaryMinus(inner) => rebind_node(mut pool, inner, mapper)
+        .Percent(inner) => rebind_node(mut pool, inner, mapper)
+        .Binary { left, right, .. } => {
+            rebind_node(mut pool, left, mapper)
+            rebind_node(mut pool, right, mapper)
+        }
+        .CellRange { anchor, members, rows, columns } => {
+            let mapped: Vec<CellId> = []
+            match members {
+                .Some(ms) => {
+                    for c in ms { mapped.push(mapper(c)) }
+                }
+                .None => {
+                    for r in 0..rows {
+                        for c in 0..columns {
+                            mapped.push(mapper(CellId.new(anchor.sheet, anchor.row + r.to_u32(), anchor.column + c.to_u32())))
+                        }
+                    }
+                }
+            }
+            if mapped.len() > 0 {
+                let first: CellId = mapped[0]
+                let rectangular: bool = for i in 0..mapped.len() {
+                    let exp = CellId.new(
+                        first.sheet,
+                        first.row + (i / columns).to_u32(),
+                        first.column + (i % columns).to_u32(),
+                    )
+                    if mapped[i] != exp { break false }
+                } else { true }
+                let new_members: Option<Vec<CellId>> = if rectangular { .None } else { .Some(move mapped) }
+                let _ = std.mem.replace(mut pool.nodes[idx], .CellRange {
+                    anchor: first
+                    members: move new_members
+                    rows
+                    columns
+                })
+            }
+        }
+        .SheetSpan { first_sheet, last_sheet, row, column, rows, columns } => {
+            let anchor = mapper(CellId.new(first_sheet, row, column))
+            let end = mapper(CellId.new(first_sheet, row + rows.to_u32() - 1, column + columns.to_u32() - 1))
+            let last = mapper(CellId.new(last_sheet, row, column))
+            let s0: u32 = if anchor.sheet < last.sheet { anchor.sheet } else { last.sheet }
+            let s1: u32 = if anchor.sheet > last.sheet { anchor.sheet } else { last.sheet }
+            let r0: u32 = if anchor.row < end.row { anchor.row } else { end.row }
+            let r1: u32 = if anchor.row > end.row { anchor.row } else { end.row }
+            let c0: u32 = if anchor.column < end.column { anchor.column } else { end.column }
+            let c1: u32 = if anchor.column > end.column { anchor.column } else { end.column }
+            let _ = std.mem.replace(mut pool.nodes[idx], .SheetSpan {
+                first_sheet: s0
+                last_sheet: s1
+                row: r0
+                column: c0
+                rows: (r1 - r0).to_u64() + 1
+                columns: (c1 - c0).to_u64() + 1
+            })
+        }
+        .Call { args, .. } => {
+            let copied: Vec<u32> = args.clone()
+            for a in copied { rebind_node(mut pool, a, mapper) }
+        }
+        _ => ()
+    }
+}
+
+pub fn ParsedFormula.map_references(move f: ParsedFormula, mapper: CellId -> CellId) -> ParsedFormula {
+    let pool = f.pool
+    let root: u32 = pool.root
+    rebind_node(mut pool, root, mapper)
+    ParsedFormula { pool: move pool, structured_tables: move f.structured_tables }
+}

@@ -1,0 +1,305 @@
+/// OOXML escape decoding (`_xHHHH_`) and XML UTF-8 encoding normalization.
+namespace calamine
+
+/// Windows-1252 mapping for bytes `0x80..=0x9F`.
+/// Undefined code points map to U+FFFD so transcoded XML stays valid XML 1.0 UTF-8.
+priv const WIN1252_HIGH: [u32; 32] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0xFFFD, 0x017D, 0xFFFD,
+    0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178,
+]
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10).to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte(0xEF)
+        out.push_byte(0xBF)
+        out.push_byte(0xBD)
+    }
+}
+
+priv fn parse_escape_unit(s: str, at: u64) -> Option<u32> {
+    if at + 7 > s.len() {
+        return .None
+    }
+    if s.byte(at) != '_' || s.byte(at + 1) != 'x' || s.byte(at + 6) != '_' {
+        return .None
+    }
+    let .Some(d0) = hex_nibble(s.byte(at + 2)) else { return .None }
+    let .Some(d1) = hex_nibble(s.byte(at + 3)) else { return .None }
+    let .Some(d2) = hex_nibble(s.byte(at + 4)) else { return .None }
+    let .Some(d3) = hex_nibble(s.byte(at + 5)) else { return .None }
+    .Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+priv fn write_utf8_scalar_buf(mut buf: [u8], pos: u64, cp: u32) -> u64 {
+    if cp <= 0x7F {
+        buf[pos] = cp.to_u8()
+        pos + 1
+    } else if cp <= 0x7FF {
+        buf[pos] = (0xC0 | (cp >> 6)).to_u8()
+        buf[pos + 1] = (0x80 | (cp & 0x3F)).to_u8()
+        pos + 2
+    } else if cp <= 0xFFFF {
+        buf[pos] = (0xE0 | (cp >> 12)).to_u8()
+        buf[pos + 1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
+        buf[pos + 2] = (0x80 | (cp & 0x3F)).to_u8()
+        pos + 3
+    } else if cp <= 0x10FFFF {
+        buf[pos] = (0xF0 | (cp >> 18)).to_u8()
+        buf[pos + 1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8()
+        buf[pos + 2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
+        buf[pos + 3] = (0x80 | (cp & 0x3F)).to_u8()
+        pos + 4
+    } else {
+        buf[pos] = 0xEF
+        buf[pos + 1] = 0xBF
+        buf[pos + 2] = 0xBD
+        pos + 3
+    }
+}
+
+/// Decodes Excel OOXML `_xHHHH_` escape sequences (including UTF-16 surrogate pairs) into UTF-8
+/// using a scoped `std.mem.Arena` scratch buffer so transient decoding memory never fragments the heap.
+pub fn decode_excel_escapes(s: str) -> str {
+    if !s.contains("_x") {
+        return s.clone()
+    }
+    let bytes: [u8] = s
+    let n = bytes.len()
+    provide { std.mem.Arena } {
+        let scratch: [u8] = std.slice.new<u8>(n, 0u8)
+        let out_len: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            if parse_escape_unit(s, i) is .Some(u) {
+                if u >= 0xD800 && u <= 0xDBFF {
+                    if parse_escape_unit(s, i + 7) is .Some(lo) && lo >= 0xDC00 && lo <= 0xDFFF {
+                        let cp: u32 = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                        out_len = write_utf8_scalar_buf(mut scratch, out_len, cp)
+                        i += 14
+                    } else {
+                        scratch[out_len] = bytes[i]
+                        out_len += 1
+                        i += 1
+                    }
+                } else if u >= 0xDC00 && u <= 0xDFFF {
+                    scratch[out_len] = bytes[i]
+                    out_len += 1
+                    i += 1
+                } else {
+                    out_len = write_utf8_scalar_buf(mut scratch, out_len, u)
+                    i += 7
+                }
+            } else {
+                scratch[out_len] = bytes[i]
+                out_len += 1
+                i += 1
+            }
+        }
+        (try std.text.from_utf8_slice(scratch[0..out_len])).ok() ?? s.clone()
+    }
+}
+
+@derive(Copy)
+priv enum XmlEncoding {
+    Utf8
+    Latin1
+    Win1252
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + ('a' - 'A') } else { b }
+}
+
+priv fn bytes_eq_ascii_ci(data: [u8], from: u64, to: u64, lit: str) -> bool {
+    if to - from != lit.len() {
+        return false
+    }
+    for j in 0..lit.len() {
+        if ascii_lower_byte(data[from + j]) != ascii_lower_byte(lit.byte(j)) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct DeclEncodingSpan {
+    encoding: XmlEncoding
+    val_start: u64
+    val_end: u64
+    has_span: bool
+}
+
+priv fn detect_xml_encoding(data: [u8]) -> DeclEncodingSpan {
+    let n = data.len()
+    let none = DeclEncodingSpan {
+        encoding: .Utf8,
+        val_start: 0,
+        val_end: 0,
+        has_span: false,
+    }
+    // Skip optional leading ASCII whitespace before `<?xml`
+    let p: u64 = 0
+    while p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\r' || data[p] == '\n') {
+        p += 1
+    }
+    if p + 6 > n {
+        return none
+    }
+    if data[p] != '<' || data[p + 1] != '?' || data[p + 2] != 'x' || data[p + 3] != 'm' || data[p + 4] != 'l' {
+        return none
+    }
+    let sep = data[p + 5]
+    if sep != ' ' && sep != '\t' && sep != '\r' && sep != '\n' {
+        return none
+    }
+    // Find closing `?>` within the first 512 bytes
+    let scan_limit: u64 = if p + 512 < n { p + 512 } else { n }
+    let decl_end: u64 = 0
+    let found_end = false
+    let k: u64 = p + 6
+    while k + 1 < scan_limit {
+        if data[k] == '?' && data[k + 1] == '>' {
+            decl_end = k
+            found_end = true
+            break
+        }
+        k += 1
+    }
+    if !found_end {
+        return none
+    }
+    // Search for `encoding` pseudo-attribute inside `p + 6 .. decl_end`
+    let i: u64 = p + 6
+    while i < decl_end {
+        while i < decl_end && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+            i += 1
+        }
+        let name_start = i
+        while i < decl_end && data[i] != '=' && data[i] != ' ' && data[i] != '\t' && data[i] != '\r' && data[i] != '\n' {
+            i += 1
+        }
+        let name_end = i
+        while i < decl_end && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+            i += 1
+        }
+        if i >= decl_end || data[i] != '=' {
+            break
+        }
+        i += 1
+        while i < decl_end && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+            i += 1
+        }
+        if i >= decl_end || (data[i] != '"' && data[i] != '\'') {
+            break
+        }
+        let quote = data[i]
+        i += 1
+        let val_start = i
+        while i < decl_end && data[i] != quote {
+            i += 1
+        }
+        let val_end = i
+        if i < decl_end && data[i] == quote {
+            i += 1
+        }
+        if bytes_eq_ascii_ci(data, name_start, name_end, "encoding") {
+            let enc: XmlEncoding = if bytes_eq_ascii_ci(data, val_start, val_end, "windows-1252")
+                || bytes_eq_ascii_ci(data, val_start, val_end, "cp1252")
+                || bytes_eq_ascii_ci(data, val_start, val_end, "win-1252")
+                || bytes_eq_ascii_ci(data, val_start, val_end, "x-cp1252")
+            {
+                .Win1252
+            } else if bytes_eq_ascii_ci(data, val_start, val_end, "iso-8859-1")
+                || bytes_eq_ascii_ci(data, val_start, val_end, "iso_8859-1")
+                || bytes_eq_ascii_ci(data, val_start, val_end, "iso8859-1")
+                || bytes_eq_ascii_ci(data, val_start, val_end, "iso88591")
+                || bytes_eq_ascii_ci(data, val_start, val_end, "latin1")
+                || bytes_eq_ascii_ci(data, val_start, val_end, "latin-1")
+                || bytes_eq_ascii_ci(data, val_start, val_end, "l1")
+            {
+                .Latin1
+            } else {
+                .Utf8
+            }
+            return DeclEncodingSpan {
+                encoding: enc,
+                val_start,
+                val_end,
+                has_span: true,
+            }
+        }
+    }
+    none
+}
+
+/// Normalizes an XML byte buffer to UTF-8 without a leading UTF-8 BOM.
+///
+/// Inspects any leading `<?xml ... encoding="..." ?>` declaration:
+/// - UTF-8, ASCII, or absent declarations copy the bytes (stripping a UTF-8 BOM if present).
+/// - `ISO-8859-1` / `Latin1` and `Windows-1252` / `cp1252` declarations transcode all bytes
+///   to valid UTF-8 and rewrite the declaration's encoding attribute to `UTF-8`.
+pub fn normalize_xml_utf8(raw: [u8]) -> Vec<u8> {
+    let start: u64 = if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        3
+    } else {
+        0
+    }
+    let body = raw[start..]
+    let decl = detect_xml_encoding(body)
+    if decl.encoding is .Utf8 {
+        let out = std.bytes.Bytes.with_capacity(body.len())
+        out.push_bytes(body)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64)
+    let is_win1252 = decl.encoding is .Win1252
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        if decl.has_span && i == decl.val_start {
+            out.push_str("UTF-8")
+            i = decl.val_end
+        } else {
+            let b = body[i]
+            if b < 0x80 {
+                out.push_byte(b)
+            } else if is_win1252 && b < 0xA0 {
+                let cp = WIN1252_HIGH[(b - 0x80).to_u64()]
+                push_utf8_scalar(mut out, cp)
+            } else {
+                push_utf8_scalar(mut out, b.to_u32())
+            }
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

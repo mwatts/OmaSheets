@@ -1,0 +1,132 @@
+namespace omasheets.calc.serial_date
+
+priv fn civil(year: i64, month: u32, day: u32) -> CivilDate {
+    CivilDate { year, month, day }
+}
+
+test "yearfrac basis one counts 1900 as 365 days" {
+    let fraction: f64 = year_fraction(41_885, 0, 1)?
+    let expected: f64 = 41_885.0 / (42_003.0 / 115.0)
+    assert (fraction - expected).abs() < 0.000000000001
+    assert (try date_value("1/0/00")).is_err()
+    assert (try date_value("2/31/2020")).is_err()
+    assert date_value("2/29/2000")? == serial_from_civil(2000, 2, 29)?
+}
+
+test "enron mismatch today serial round trips through unix millis" {
+    let midnight: i64 = unix_millis_from_serial(41_885.0)?
+    assert serial_from_unix_millis(midnight)? == 41_885.0
+    let afternoon: i64 = unix_millis_from_serial(41_885.25)?
+    assert serial_from_unix_millis(afternoon)? == 41_885.25
+    assert afternoon - midnight == 21_600_000
+    assert (try unix_millis_from_serial(60.0)).is_err()
+}
+
+test "maps 1900 boundary serials exactly as Excel" {
+    assert civil_from_serial(0)? == civil(1900, 1, 0)
+    assert civil_from_serial(1)? == civil(1900, 1, 1)
+    assert civil_from_serial(59)? == civil(1900, 2, 28)
+    assert civil_from_serial(60)? == civil(1900, 2, 29)
+    assert civil_from_serial(61)? == civil(1900, 3, 1)
+    assert civil_from_serial(25_569)? == civil(1970, 1, 1)
+    assert civil_from_serial(45_292)? == civil(2024, 1, 1)
+    assert civil_from_serial(45_351)? == civil(2024, 2, 29)
+    assert civil_from_serial(MAX_SERIAL)? == civil(9999, 12, 31)
+    assert (try civil_from_serial(-1)) is .Err(.InvalidNumber)
+    assert (try civil_from_serial(MAX_SERIAL + 1)) is .Err(.InvalidNumber)
+}
+
+test "round trips serials across boundaries" {
+    let _ = civil_from_serial(0)?
+    for serial in 1i64..=1000i64 {
+        let date: CivilDate = civil_from_serial(serial)?
+        assert serial_from_civil(date.year, date.month.to_i64(), date.day.to_i64())? == serial
+    }
+    for serial in 45_200i64..=45_700i64 {
+        let date: CivilDate = civil_from_serial(serial)?
+        assert serial_from_civil(date.year, date.month.to_i64(), date.day.to_i64())? == serial
+    }
+    let last: CivilDate = civil_from_serial(MAX_SERIAL)?
+    assert serial_from_civil(last.year, last.month.to_i64(), last.day.to_i64())? == MAX_SERIAL
+}
+
+test "builds date serials with Excel overflow and year rules" {
+    assert date_serial(1900.0, 1.0, 1.0)? == 1
+    assert date_serial(1900.0, 1.0, 0.0)? == 0
+    assert date_serial(1900.0, 2.0, 29.0)? == 60
+    assert date_serial(1900.0, 2.0, 30.0)? == 61
+    assert date_serial(1900.0, 3.0, 0.0)? == 60
+    assert date_serial(1900.0, 1.0, 61.0)? == 61
+    assert date_serial(2024.0, 2.0, 29.0)? == 45_351
+    assert date_serial(2023.0, 14.0, 29.0)? == 45_351
+    assert date_serial(2024.0, 3.0, 0.0)? == 45_351
+    assert date_serial(2025.0, -10.0, 29.0)? == 45_351
+    assert date_serial(2024.9, 2.9, 29.9)? == 45_351
+    assert date_serial(24.0, 2.0, 29.0)? == date_serial(1924.0, 2.0, 29.0)?
+    assert date_serial(0.0, 1.0, 1.0)? == 1
+    assert date_serial(9999.0, 12.0, 31.0)? == MAX_SERIAL
+    assert (try date_serial(9999.0, 12.0, 32.0)) is .Err(.InvalidNumber)
+    assert (try date_serial(1900.0, 1.0, -1.0)) is .Err(.InvalidNumber)
+    assert (try date_serial(-1.0, 1.0, 1.0)) is .Err(.InvalidNumber)
+    assert (try date_serial(10_000.0, 1.0, 1.0)) is .Err(.InvalidNumber)
+    assert (try date_serial(2024.0, 0.0 / 0.0, 1.0)) is .Err(.InvalidNumber)
+    assert (try date_serial(2024.0, 1.0, 1_000_000_000_000.0)) is .Err(.InvalidNumber)
+}
+
+test "shifts months with end of month clamping" {
+    let jan_31_2024: i64 = date_serial(2024.0, 1.0, 31.0)?
+    assert add_months(jan_31_2024, 1)? == 45_351
+    assert add_months(jan_31_2024, 13)? == date_serial(2025.0, 2.0, 28.0)?
+    assert add_months(jan_31_2024, -2)? == date_serial(2023.0, 11.0, 30.0)?
+    assert add_months(jan_31_2024, 0)? == jan_31_2024
+    assert add_months(59, 1)? == 88
+    assert add_months(60, 12)? == date_serial(1901.0, 2.0, 28.0)?
+    assert add_months(0, 1)? == 31
+    assert end_of_month(jan_31_2024, 0)? == jan_31_2024
+    assert end_of_month(jan_31_2024, 1)? == 45_351
+    assert end_of_month(45_292, -1)? == date_serial(2023.0, 12.0, 31.0)?
+    assert end_of_month(1, 0)? == 31
+    assert end_of_month(32, 0)? == 60
+    assert (try end_of_month(MAX_SERIAL, 1)) is .Err(.InvalidNumber)
+    assert (try add_months(-1, 1)) is .Err(.InvalidNumber)
+}
+
+test "reports weekdays from serial alone" {
+    assert weekday(0, 1)? == 7
+    assert weekday(1, 1)? == 1
+    assert weekday(61, 1)? == 5
+    assert weekday(45_292, 1)? == 2
+    assert weekday(45_292, 2)? == 1
+    assert weekday(45_292, 3)? == 0
+    assert weekday(45_291, 2)? == 7
+    assert weekday(45_291, 3)? == 6
+    assert (try weekday(45_292, 11)) is .Err(.InvalidNumber)
+    assert (try weekday(-1, 1)) is .Err(.InvalidNumber)
+}
+
+test "truncates serial numbers and rejects out of range" {
+    assert serial_from_number(45_292.75)? == 45_292
+    assert serial_from_number(0.5)? == 0
+    assert serial_from_number(2_958_465.999)? == MAX_SERIAL
+    assert (try serial_from_number(-0.5)) is .Err(.InvalidNumber)
+    assert (try serial_from_number(2_958_466.0)) is .Err(.InvalidNumber)
+    assert (try serial_from_number(1.0 / 0.0)) is .Err(.InvalidNumber)
+}
+
+test "maps 1904 serials without 1900 leap day" {
+    let sys: DateSystem = .Excel1904
+    assert civil_from_serial_in(sys, 0)? == civil(1904, 1, 1)
+    assert date_serial_in(sys, 1904.0, 1.0, 1.0)? == 0
+    assert date_serial_in(sys, 1904.0, 2.0, 29.0)? == 59
+    assert date_serial_in(sys, 1904.0, 3.0, 1.0)? == 60
+    assert civil_from_serial_in(sys, 60)? == civil(1904, 3, 1)
+    assert weekday_in(sys, 0, 1)? == 6
+    assert (try date_serial_in(sys, 1900.0, 1.0, 1.0)) is .Err(.InvalidNumber)
+    assert date_serial_in(sys, 9999.0, 12.0, 31.0)? == MAX_SERIAL_1904
+    assert (try serial_from_number_in(sys, (MAX_SERIAL_1904 + 1).to_f64())) is .Err(.InvalidNumber)
+    let epoch: f64 = serial_from_unix_millis_in(sys, 0)?
+    assert epoch == 24_107.0
+    assert unix_millis_from_serial_in(sys, epoch)? == 0
+    assert date_value_in(sys, "1/1/1904")? == 0
+    assert civil_from_serial_in(sys, date_serial_in(sys, 2024.0, 1.0, 1.0)?)? == civil(2024, 1, 1)
+}

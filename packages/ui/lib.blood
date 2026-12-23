@@ -1,0 +1,4 @@
+namespace omasheets.ui
+
+pub const VISIBLE_ROWS: u32 = 32
+pub const VISIBLE_COLUMNS: u32 = 12

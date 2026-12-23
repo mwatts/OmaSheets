@@ -1,0 +1,6 @@
+namespace omasheets.calc
+
+test "grid bounds match Excel" {
+    assert MAX_COLUMNS == 16_384
+    assert MAX_ROWS == 1_048_576
+}

@@ -1,0 +1,12 @@
+/// Bounded XLSX importer, appearance/format projection, and deterministic XLSX writer.
+Package {
+    name: "omasheets_xlsx"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "calamine" }
+        Dep { name: "omasheets_calc" }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

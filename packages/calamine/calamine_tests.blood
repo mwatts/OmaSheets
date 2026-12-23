@@ -1,0 +1,353 @@
+/// Unit and end-to-end tests for pure-Blood `calamine`.
+namespace calamine
+
+priv fn make_simple_xlsx(
+    workbook_xml: str,
+    workbook_rels: str,
+    sheet1_xml: str,
+    shared_strings_xml: Option<str>,
+    styles_xml: Option<str>,
+) -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+    arch.put("_rels/.rels", root_rels, .Deflated)?
+    arch.put("xl/workbook.xml", workbook_xml, .Deflated)?
+    arch.put("xl/_rels/workbook.xml.rels", workbook_rels, .Deflated)?
+    arch.put("xl/worksheets/sheet1.xml", sheet1_xml, .Deflated)?
+    if shared_strings_xml is .Some(ss) {
+        arch.put("xl/sharedStrings.xml", ss, .Deflated)?
+    }
+    if styles_xml is .Some(st) {
+        arch.put("xl/styles.xml", st, .Deflated)?
+    }
+    zip.Archive.to_bytes(arch)
+}
+
+test "cell error type parse and label roundtrip" {
+    let cases: [(str, CellErrorType)] = [
+        ("#DIV/0!", .Div0),
+        ("#N/A", .NA),
+        ("#NAME?", .Name),
+        ("#NULL!", .Null),
+        ("#NUM!", .Num),
+        ("#REF!", .Ref),
+        ("#VALUE!", .Value),
+        ("#GETTING_DATA", .GettingData),
+    ]
+    for c in cases {
+        assert CellErrorType.parse(c.0) == .Some(c.1)
+        assert CellErrorType.label(c.1) == c.0
+    }
+    assert CellErrorType.parse("#UNKNOWN!") == .None
+    assert Data.is_empty(.Empty)
+    assert !Data.is_empty(.String(""))
+    assert !Data.is_empty(.Int(0))
+}
+
+test "parse_a1_pos and format_col_letters" {
+    assert parse_a1_pos("A1") == .Some(CellPos { row: 0, col: 0 })
+    assert parse_a1_pos(r"$A$1") == .Some(CellPos { row: 0, col: 0 })
+    assert parse_a1_pos(r"$B5") == .Some(CellPos { row: 4, col: 1 })
+    assert parse_a1_pos(r"z$10") == .Some(CellPos { row: 9, col: 25 })
+    assert parse_a1_pos("AA1") == .Some(CellPos { row: 0, col: 26 })
+    assert parse_a1_pos("XFD1048576") == .Some(CellPos { row: 1_048_575, col: 16_383 })
+    assert parse_a1_pos("XFE1") == .None
+    assert parse_a1_pos("A1048577") == .None
+    assert parse_a1_pos("A0") == .None
+    assert parse_a1_pos("A01") == .None
+    assert parse_a1_pos("TABLE1") == .None
+    assert parse_a1_pos("") == .None
+
+    assert format_col_letters(0) == "A"
+    assert format_col_letters(25) == "Z"
+    assert format_col_letters(26) == "AA"
+    assert format_col_letters(701) == "ZZ"
+    assert format_col_letters(702) == "AAA"
+    assert format_col_letters(16_383) == "XFD"
+}
+
+test "decode_excel_escapes decodes control chars BMP and surrogate pairs" {
+    assert decode_excel_escapes("plain text") == "plain text"
+    assert decode_excel_escapes("line1_x000D__x000A_line2") == "line1\r\nline2"
+    assert decode_excel_escapes("under_x005F_score") == "under_score"
+    assert decode_excel_escapes("euro _x20AC_ ok") == "euro € ok"
+    // Surrogate pair U+1F600 (grinning face)
+    assert decode_excel_escapes("hi _xD83D__xDE00_!") == "hi 😀!"
+    // Malformed / incomplete escape stays verbatim
+    assert decode_excel_escapes("_x123_ _xGGGG_") == "_x123_ _xGGGG_"
+}
+
+test "expand_shared_formula handles anchors pins sheets functions strings and ref errors" {
+    // Non-top-left anchor B5 (4, 1) shifted to A6 (5, 0) -> drow=+1, dcol=-1
+    assert expand_shared_formula("B4*2", CellPos.new(4, 1), CellPos.new(5, 0))? == "A5*2"
+    assert expand_shared_formula("B4*2", CellPos.new(4, 1), CellPos.new(5, 1))? == "B5*2"
+
+    // Absolute vs relative pins: $A$1, $A1, A$1, A1
+    let pinned = expand_shared_formula(r"$A$1+$A1+A$1+A1", CellPos.new(0, 0), CellPos.new(2, 3))?
+    assert pinned == r"$A$1+$A3+D$1+D3"
+
+    // Sheet-qualified refs (unquoted and quoted with escaped apostrophe)
+    let sheet_q = expand_shared_formula(r"Sheet1!A1+'My Sheet'!$B2:C5+'It''s'!D1", CellPos.new(0, 0), CellPos.new(1, 2))?
+    assert sheet_q == r"Sheet1!C2+'My Sheet'!$B3:E6+'It''s'!F2"
+
+    // Function names, string literals, scientific numbers, defined names, errors, structured refs
+    let complex = expand_shared_formula(
+        r#"IF(A1>1E5,LOG10(B1)+SUM(C1:C2)+TABLE1+Table1[A1],"A1 ""B2""")+IFERROR(#REF!,#N/A)"#,
+        CellPos.new(0, 0),
+        CellPos.new(3, 1),
+    )?
+    assert complex == r#"IF(B4>1E5,LOG10(C4)+SUM(D4:D5)+TABLE1+Table1[A1],"A1 ""B2""")+IFERROR(#REF!,#N/A)"#
+
+    // Out-of-bounds negative and positive shifts become #REF!
+    assert expand_shared_formula("A1+B2", CellPos.new(1, 1), CellPos.new(0, 0))? == "#REF!+A1"
+    assert expand_shared_formula("XFD1048576", CellPos.new(0, 0), CellPos.new(0, 1))? == "#REF!"
+
+    // Whole-column and whole-row ranges
+    assert expand_shared_formula(r"SUM(A:B)+SUM($C:D)+SUM(1:2)+SUM($3:4)", CellPos.new(0, 0), CellPos.new(2, 1))?
+        == r"SUM(B:C)+SUM($C:E)+SUM(3:4)+SUM($3:6)"
+}
+
+test "shared strings plain rich text whitespace escapes and phonetic runs" {
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#
+    let ss_xml = r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4"><si><t>hello</t></si><si><r><t xml:space="preserve">  rich </t></r><r><t>text  </t></r></si><si><t>a_x000D__x000A_b</t></si><si><t>漢字</t><rPh sb="0" eb="2"><t>かんじ</t></rPh></si></sst>"#
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c></row></sheetData></worksheet>"#
+
+    let bytes = make_simple_xlsx(wb_xml, rels, sheet_xml, .Some(ss_xml), .None) catch { _ => fail XlsxError.Malformed("zip") }
+    let wb = Xlsx.from_bytes(bytes)?
+    assert wb.sheet_names() == ["Data"]
+    assert !wb.is_1904()
+    let cells = wb.worksheet_cells("Data")?
+    assert cells.len() == 4
+    assert cells[0].value == .String("hello")
+    assert cells[1].value == .String("  rich text  ")
+    assert cells[2].value == .String("a\r\nb")
+    assert cells[3].value == .String("漢字")
+}
+
+test "date and time style detection for 1900 and 1904 epochs" {
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#
+    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="3"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/><numFmt numFmtId="165" formatCode="[h]:mm:ss"/><numFmt numFmtId="166" formatCode="[Red]#,##0 &quot;days&quot;"/></numFmts><cellStyleXfs count="1"><xf numFmtId="14"/></cellStyleXfs><cellXfs count="6"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="46"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/></cellXfs></styleSheet>"#
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="0"><v>42</v></c><c r="B1" s="1"><v>45000</v></c><c r="C1" s="2"><v>1.5</v></c><c r="D1" s="3"><v>45001.25</v></c><c r="E1" s="4"><v>2.25</v></c><c r="F1" s="5"><v>99</v></c></row></sheetData></worksheet>"#
+
+    // 1900 epoch workbook
+    let wb1900_xml = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Dates" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    let bytes1900 = make_simple_xlsx(wb1900_xml, rels, sheet_xml, .None, .Some(styles_xml.clone())) catch { _ => fail XlsxError.Malformed("zip") }
+    let wb1900 = Xlsx.from_bytes(bytes1900)?
+    assert !wb1900.is_1904()
+    let c1900 = wb1900.worksheet_cells("Dates")?
+    assert c1900.len() == 6
+    assert c1900[0].value == .Int(42)
+    assert c1900[1].value == .DateTime(ExcelDateTime.new(45000.0, .DateTime, false))
+    assert c1900[2].value == .DateTime(ExcelDateTime.new(1.5, .TimeDelta, false))
+    assert c1900[3].value == .DateTime(ExcelDateTime.new(45001.25, .DateTime, false))
+    assert c1900[4].value == .DateTime(ExcelDateTime.new(2.25, .TimeDelta, false))
+    // `[Red]#,##0 "days"` must NOT be classified as a date!
+    assert c1900[5].value == .Int(99)
+
+    // 1904 epoch workbook
+    let wb1904_xml = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr date1904="1"/><sheets><sheet name="Dates" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    let bytes1904 = make_simple_xlsx(wb1904_xml, rels, sheet_xml, .None, .Some(styles_xml)) catch { _ => fail XlsxError.Malformed("zip") }
+    let wb1904 = Xlsx.from_bytes(bytes1904)?
+    assert wb1904.is_1904()
+    let c1904 = wb1904.worksheet_cells("Dates")?
+    assert c1904[1].value == .DateTime(ExcelDateTime.new(45000.0, .DateTime, true))
+    assert c1904[2].value == .DateTime(ExcelDateTime.new(1.5, .TimeDelta, true))
+}
+
+test "normal array and shared formulas read and expand from non-top-left anchor" {
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Calc" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="4"><c r="A4"><v>7</v></c><c r="B4"><v>11</v></c></row><row r="5"><c r="A5"><f>A4*10</f><v>70</v></c><c r="B5"><f t="shared" ref="A5:B6" si="0">B4*2</f><v>22</v></c><c r="C5"><f t="array" ref="C5:C6">A4:A5*2</f><v>14</v></c></row><row r="6"><c r="A6"><f t="shared" si="0"/><v>140</v></c><c r="B6"><f t="shared" si="0"/><v>44</v></c></row></sheetData></worksheet>"#
+
+    let bytes = make_simple_xlsx(wb_xml, rels, sheet_xml, .None, .None) catch { _ => fail XlsxError.Malformed("zip") }
+    let wb = Xlsx.from_bytes(bytes)?
+    let cells = wb.worksheet_cells("Calc")?
+    assert cells.len() == 7
+
+    assert cells[2].pos == CellPos.new(4, 0)
+    assert cells[2].formula == .Some(.Normal("A4*10"))
+
+    assert cells[3].pos == CellPos.new(4, 1)
+    assert cells[3].formula == .Some(.Shared { shared_index: 0, formula: "B4*2", ref_range: .Some("A5:B6") })
+
+    assert cells[4].pos == CellPos.new(4, 2)
+    assert cells[4].formula == .Some(.Array { formula: "A4:A5*2", ref_range: .Some("C5:C6") })
+
+    assert cells[5].pos == CellPos.new(5, 0)
+    assert cells[5].formula == .Some(.SharedDerived(0))
+
+    assert cells[6].pos == CellPos.new(5, 1)
+    assert cells[6].formula == .Some(.SharedDerived(0))
+
+    // Expand A6 and B6 from anchor B5
+    assert expand_shared_formula("B4*2", cells[3].pos, cells[5].pos)? == "A5*2"
+    assert expand_shared_formula("B4*2", cells[3].pos, cells[6].pos)? == "B5*2"
+}
+
+test "chartsheet returns NotAWorksheet and unknown sheet returns SheetNotFound" {
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Chart1" sheetId="2" r:id="rId2"/></sheets></workbook>"#
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/></Relationships>"#
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#
+    let chart_xml = r#"<?xml version="1.0" encoding="UTF-8"?><chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#
+
+    let arch = zip.Archive.new()
+    arch.put("xl/workbook.xml", wb_xml, .Deflated) catch { _ => fail XlsxError.Malformed("zip") }
+    arch.put("xl/_rels/workbook.xml.rels", rels, .Deflated) catch { _ => fail XlsxError.Malformed("zip") }
+    arch.put("xl/worksheets/sheet1.xml", sheet_xml, .Deflated) catch { _ => fail XlsxError.Malformed("zip") }
+    arch.put("xl/chartsheets/sheet1.xml", chart_xml, .Deflated) catch { _ => fail XlsxError.Malformed("zip") }
+    let bytes = zip.Archive.to_bytes(arch)
+
+    let wb = Xlsx.from_bytes(bytes)?
+    let metas = wb.sheet_metas()
+    assert metas.len() == 2
+    assert metas[0].kind == .Worksheet
+    assert metas[1].kind == .ChartSheet
+
+    let r_chart = try wb.worksheet_cells("Chart1")
+    assert r_chart == .Err(.NotAWorksheet("Chart1"))
+
+    let r_missing = try wb.worksheet_cells("Nope")
+    assert r_missing == .Err(.SheetNotFound("Nope"))
+}
+
+test "dangling or empty sheet relationship returns RelationshipNotFound" {
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#
+
+    // Empty r:id
+    let wb_empty_id = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Module1" sheetId="2" r:id=""/></sheets></workbook>"#
+    let b1 = make_simple_xlsx(wb_empty_id, rels, sheet_xml, .None, .None) catch { _ => fail XlsxError.Malformed("zip") }
+    assert (try Xlsx.from_bytes(b1)) is .Err(.RelationshipNotFound)
+
+    // Unknown r:id
+    let wb_missing_id = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Code" sheetId="2" r:id="rId9"/></sheets></workbook>"#
+    let b2 = make_simple_xlsx(wb_missing_id, rels, sheet_xml, .None, .None) catch { _ => fail XlsxError.Malformed("zip") }
+    assert (try Xlsx.from_bytes(b2)) is .Err(.RelationshipNotFound)
+}
+
+test "windows-1252 and latin1 xml normalization and bom stripping" {
+    // Windows-1252 bytes: 0x80 (€), 0x93 (“), 0x94 (”), 0x97 (—), 0xE9 (é)
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(r#"<?xml version="1.0" encoding="Windows-1252"?><t>"#)
+    raw.push_byte(0x80)
+    raw.push_byte(0x93)
+    raw.push_str("caf")
+    raw.push_byte(0xE9)
+    raw.push_byte(0x94)
+    raw.push_byte(0x97)
+    raw.push_str("</t>")
+    let normalized = normalize_xml_utf8(raw)
+    let text = std.text.from_utf8(normalized)?
+    assert text == r#"<?xml version="1.0" encoding="UTF-8"?><t>€“café”—</t>"#
+
+    // UTF-8 BOM stripped cleanly
+    let bom = std.bytes.Bytes.new()
+    bom.push_byte(0xEF)
+    bom.push_byte(0xBB)
+    bom.push_byte(0xBF)
+    bom.push_str("<root/>")
+    let stripped = normalize_xml_utf8(bom)
+    assert std.text.from_utf8(stripped)? == "<root/>"
+
+    // End-to-end Windows-1252 sharedStrings.xml inside an .xlsx archive
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#
+    let ss_raw = std.bytes.Bytes.new()
+    ss_raw.push_str(r#"<?xml version="1.0" encoding="windows-1252"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>100"#)
+    ss_raw.push_byte(0x80)
+    ss_raw.push_str(" caf")
+    ss_raw.push_byte(0xE9)
+    ss_raw.push_str("</t></si></sst>")
+
+    let arch = zip.Archive.new()
+    arch.put("xl/workbook.xml", wb_xml, .Deflated) catch { _ => fail XlsxError.Malformed("zip") }
+    arch.put("xl/_rels/workbook.xml.rels", rels, .Deflated) catch { _ => fail XlsxError.Malformed("zip") }
+    arch.put("xl/worksheets/sheet1.xml", sheet_xml, .Deflated) catch { _ => fail XlsxError.Malformed("zip") }
+    arch.put("xl/sharedStrings.xml", ss_raw, .Deflated) catch { _ => fail XlsxError.Malformed("zip") }
+    let wb = Xlsx.from_bytes(zip.Archive.to_bytes(arch))?
+    let cells = wb.worksheet_cells("S1")?
+    assert cells.len() == 1
+    assert cells[0].value == .String("100€ café")
+}
+
+test "inline strings booleans errors formula strings iso dates omitted refs and part_bytes" {
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Mix" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c t="inlineStr"><is><t>inline_x0020_one</t></is></c><c t="inlineStr"><is><r><t>rich </t></r><r><t>two</t></r></is></c><c t="b"><v>1</v></c><c t="b"><v>0</v></c></row><row><c t="e"><v>#DIV/0!</v></c><c t="e"><v>#N/A</v></c><c t="str"><f>"ok"</f><v>ok</v></c><c t="d"><v>2025-03-15T12:30:00Z</v></c></row><row r="5"><c><v>3.5</v></c><c><v>-12</v></c></row></sheetData></worksheet>"#
+
+    let bytes = make_simple_xlsx(wb_xml, rels, sheet_xml, .None, .None) catch { _ => fail XlsxError.Malformed("zip") }
+    let wb = Xlsx.from_bytes(bytes)?
+    let cells = wb.worksheet_cells("Mix")?
+    assert cells.len() == 10
+
+    // Row 0 (implicit)
+    assert cells[0].pos == CellPos.new(0, 0)
+    assert cells[0].value == .String("inline one")
+    assert cells[1].pos == CellPos.new(0, 1)
+    assert cells[1].value == .String("rich two")
+    assert cells[2].pos == CellPos.new(0, 2)
+    assert cells[2].value == .Bool(true)
+    assert cells[3].pos == CellPos.new(0, 3)
+    assert cells[3].value == .Bool(false)
+
+    // Row 1 (implicit)
+    assert cells[4].pos == CellPos.new(1, 0)
+    assert cells[4].value == .Error(.Div0)
+    assert cells[5].pos == CellPos.new(1, 1)
+    assert cells[5].value == .Error(.NA)
+    assert cells[6].pos == CellPos.new(1, 2)
+    assert cells[6].value == .String("ok")
+    assert cells[6].formula == .Some(.Normal(r#""ok""#))
+    assert cells[7].pos == CellPos.new(1, 3)
+    assert cells[7].value == .DateTimeIso("2025-03-15T12:30:00Z")
+
+    // Row 4 (explicit r="5", implicit cols 0 and 1)
+    assert cells[8].pos == CellPos.new(4, 0)
+    assert cells[8].value == .Float(3.5)
+    assert cells[9].pos == CellPos.new(4, 1)
+    assert cells[9].value == .Int(-12)
+
+    // part_bytes and entry_names expose underlying ZIP contents
+    assert wb.part_bytes("xl/workbook.xml")?.is_some()
+    assert wb.part_bytes("xl/doesNotExist.xml")?.is_none()
+    assert wb.entry_names().contains("xl/worksheets/sheet1.xml")
+}
+
+test "iso-8859-1 normalization and formula-only cell without cached value" {
+    // ISO-8859-1 byte 0xE9 (é) and 0xF1 (ñ)
+    let latin = std.bytes.Bytes.new()
+    latin.push_str(r#"<?xml version="1.0" encoding="ISO-8859-1"?><t>caf"#)
+    latin.push_byte(0xE9)
+    latin.push_str(" ni")
+    latin.push_byte(0xF1)
+    latin.push_str("o</t>")
+    let norm = normalize_xml_utf8(latin)
+    assert std.text.from_utf8(norm)? == r#"<?xml version="1.0" encoding="UTF-8"?><t>café niño</t>"#
+
+    // Formula cell with no <v> element still emits a CellRecord with Data.Empty + formula
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="F" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="1"/><c r="B1"><f>1+2</f></c></row></sheetData></worksheet>"#
+
+    let bytes = make_simple_xlsx(wb_xml, rels, sheet_xml, .None, .None) catch { _ => fail XlsxError.Malformed("zip") }
+    let opts = zip.Options.default()
+    let wb = Xlsx.from_bytes_with(bytes, opts)?
+    let cells = wb.worksheet_cells("F")?
+    assert cells.len() == 1
+    assert cells[0].pos == CellPos.new(0, 1)
+    assert cells[0].value.is_empty()
+    assert cells[0].formula == .Some(.Normal("1+2"))
+
+    let dt = ExcelDateTime.new(45000.5, .DateTime, false)
+    assert dt.as_f64() == 45000.5
+    let c = Cell.new(CellPos.new(1, 2), Data.Int(7))
+    assert c.pos == CellPos.new(1, 2)
+    assert c.value == .Int(7)
+    let cs = Cell.new(CellPos.new(2, 0), "SUM(A1:A2)")
+    assert cs.pos == CellPos.new(2, 0)
+    assert cs.value == "SUM(A1:A2)"
+    let cd = Cell.new(CellPos.new(0, 0), Data.String("hi"))
+    assert cd.value == .String("hi")
+}

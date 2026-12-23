@@ -1,0 +1,11 @@
+/// Bounded corpus indexer, verifier, scorer, and Rust vs Blood calc comparator.
+Package {
+    name: "omasheets_corpus"
+    src: "."
+    entry: "omasheets.corpus.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "omasheets_calc" }
+        Dep { name: "omasheets_xlsx" }
+    ]
+}

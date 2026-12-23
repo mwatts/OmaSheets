@@ -1,0 +1,2041 @@
+/// Standalone Blood `pkg/ui` MVU desktop view and entrypoint for OmaSheets.
+///
+/// Combines the full formatting, XLSX appearance/styles, keyboard navigation,
+/// type-to-edit, scroll wheel, double-click edit/autofit, selection ranges,
+/// undo/redo, clipboard, find, go-to, command palette, and keyboard help
+/// features present across `crates/omasheets-gpui/` and `spikes/qt-grid/`.
+namespace omasheets.ui
+
+priv const TOP_BAR_PX: f32 = 34.0
+priv const TOOLBAR_PX: f32 = 32.0
+priv const FORMULA_BAR_PX: f32 = 34.0
+priv const AUX_BAR_PX: f32 = 32.0
+priv const STATUS_BAR_PX: f32 = 24.0
+priv const SHEET_TABS_PX: f32 = 30.0
+priv const ROW_HEADER_PX: f32 = 52.0
+priv const COL_HEADER_PX: f32 = 26.0
+
+@derive(Copy, Eq, Show)
+pub enum ActiveOverlay {
+    None
+    Find
+    GoTo
+    Commands
+    Help
+}
+
+/// Messages handled by `on(mut state, move msg, mut cmds)`.
+pub enum Msg {
+    SelectCell { row: u64, col: u64 }
+    SelectCellExt { row: u64, col: u64, extend: bool }
+    CellDoubleClick { row: u64, col: u64 }
+    Navigate { drow: i64, dcol: i64 }
+    NavigateExt { drow: i64, dcol: i64, extend: bool }
+    JumpNavigate { drow: i64, dcol: i64, extend: bool }
+    NavigateEdge { target: EdgeTarget, extend: bool }
+    ActivateSheet { idx: u64 }
+    SwitchSheetDelta { delta: i64 }
+    AddSheet
+    InsertRows
+    InsertCols
+    SetFormulaDraft { text: str }
+    FocusFormula
+    SetEditing { active: bool }
+    BeginEdit
+    BeginEditWith { text: str }
+    CommitFormula
+    CommitFormulaAndAdvance { drow: i64, dcol: i64 }
+    CancelEdit
+    ClearSelection
+    Undo
+    Redo
+    CopySelection
+    CutSelection
+    PasteSelection
+    FillDown
+    FillRight
+    ApplyStyle { patch: StylePatch }
+    ToggleMerge
+    ToggleFreeze
+    ToggleGridLines
+    ApplyCommand { command: omasheets.core.Command }
+    ResizeColumn { col: u64, width_px: f32 }
+    ResizeRow { row: u64, height_px: f32 }
+    AutofitColumn { col: u64 }
+    AutofitRow { row: u64 }
+    ColumnDrag { col: u64, ev: ui.DragEvent }
+    RowDrag { row: u64, ev: ui.DragEvent }
+    ScrollBy { drow: i64, dcol: i64 }
+    GridWheel { dx: f32, dy: f32, precise: bool, shift: bool }
+    OpenOverlay { overlay: ActiveOverlay }
+    CloseOverlay
+    SetFindQuery { text: str }
+    FindStep { delta: i64 }
+    SetGoToQuery { text: str }
+    SubmitGoTo
+    SetCommandQuery { text: str }
+    RunPaletteCommand { id: str }
+    OpenFileDialog
+    ExportXlsxDialog
+    ClearStatus
+    Noop
+}
+
+/// Top-level Elm/MVU state for the standalone OmaSheets desktop window.
+pub struct AppState {
+    pub session: SpreadsheetSession
+    pub status_message: str
+    pub status_is_error: bool
+    pub editing: bool
+    pub overlay: ActiveOverlay
+    pub find_query: str
+    pub find_matches: Vec<FindMatch>
+    pub find_index: u64
+    pub goto_query: str
+    pub command_query: str
+    pub events: Vec<UiEvent>
+    priv drag_col_start: f32
+    priv drag_row_start: f32
+    priv scroll_rows_accum: f32
+    priv scroll_cols_accum: f32
+}
+
+pub fn AppState.new(move session: SpreadsheetSession) -> AppState {
+    AppState {
+        session: move session
+        status_message: ""
+        status_is_error: false
+        editing: false
+        overlay: .None
+        find_query: ""
+        find_matches: []
+        find_index: 0
+        goto_query: ""
+        command_query: ""
+        events: []
+        drag_col_start: DEFAULT_COL_WIDTH_PX
+        drag_row_start: DEFAULT_ROW_HEIGHT_PX
+        scroll_rows_accum: 0.0
+        scroll_cols_accum: 0.0
+    }
+}
+
+pub fn AppState.open_blank(name: str) -> AppState fails { omasheets.core.ApplyError } {
+    let session = SpreadsheetSession.open(name)?
+    AppState.new(move session)
+}
+
+/// Stable `ui.Id` for the root workspace column inside the overlay stack.
+pub fn workspace_root_id() -> ui.Id {
+    ui.key("omasheets-stack").child("omasheets-root")
+}
+
+/// Stable `ui.Id` for the formula input field.
+pub fn formula_input_id() -> ui.Id {
+    workspace_root_id()
+        .child("formula-bar")
+        .child("formula-input")
+}
+
+/// Stable `ui.Id` for the focusable spreadsheet grid container.
+pub fn grid_id() -> ui.Id {
+    workspace_root_id()
+        .child("grid")
+}
+
+/// Stable `ui.Id` for the inline find input field.
+pub fn find_input_id() -> ui.Id {
+    workspace_root_id()
+        .child("find-bar")
+        .child("find-input")
+}
+
+/// Stable `ui.Id` for the inline go-to input field.
+pub fn goto_input_id() -> ui.Id {
+    workspace_root_id()
+        .child("goto-bar")
+        .child("goto-input")
+}
+
+/// Stable `ui.Id` for the command palette filter input field.
+pub fn command_input_id() -> ui.Id {
+    ui.key("omasheets-stack")
+        .child("command-overlay")
+        .child("command-box")
+        .child("command-input")
+}
+
+priv fn set_formula_draft_msg(move text: str) -> Msg {
+    Msg.SetFormulaDraft { text: move text }
+}
+
+priv fn set_find_query_msg(move text: str) -> Msg {
+    Msg.SetFindQuery { text: move text }
+}
+
+priv fn set_goto_query_msg(move text: str) -> Msg {
+    Msg.SetGoToQuery { text: move text }
+}
+
+priv fn set_command_query_msg(move text: str) -> Msg {
+    Msg.SetCommandQuery { text: move text }
+}
+
+priv fn record_event(mut state: AppState, move ev: UiEvent) {
+    match ev {
+        .CommandFailed { message } => {
+            state.status_message = message.clone()
+            state.status_is_error = true
+        }
+        .EditCommitted { sheet, a1, source } => {
+            state.status_message = if source.is_empty() {
+                "Cleared $sheet!$a1"
+            } else {
+                "Committed $sheet!$a1 = $source"
+            }
+            state.status_is_error = false
+        }
+        .SelectionChanged { .. } => {
+            if state.status_is_error {
+                state.status_message = ""
+                state.status_is_error = false
+            }
+        }
+    }
+    state.events.push(move ev)
+}
+
+priv fn map_grid_key(key: ui.KeyIn, mods: ui.Mods, readonly: bool, page_rows: i64) -> ui.Reply<Msg> {
+    let primary: bool = mods.cmd || mods.ctrl
+    if mods.opt {
+        return .Pass
+    }
+    if primary {
+        return match key {
+            .Up => .Send(.JumpNavigate { drow: -1, dcol: 0, extend: mods.shift })
+            .Down => .Send(.JumpNavigate { drow: 1, dcol: 0, extend: mods.shift })
+            .Left => .Send(.JumpNavigate { drow: 0, dcol: -1, extend: mods.shift })
+            .Right => .Send(.JumpNavigate { drow: 0, dcol: 1, extend: mods.shift })
+            .Home => .Send(.NavigateEdge { target: .SheetStart, extend: mods.shift })
+            .End => .Send(.NavigateEdge { target: .SheetEnd, extend: mods.shift })
+            .PageUp => .Send(.SwitchSheetDelta { delta: -1 })
+            .PageDown => .Send(.SwitchSheetDelta { delta: 1 })
+            .Space => .Send(.OpenOverlay { overlay: .Commands })
+            .Char { ch } => {
+                if ch == 'b' || ch == 'B' { .Send(.ApplyStyle { patch: .ToggleBold }) }
+                else if ch == 'i' || ch == 'I' { .Send(.ApplyStyle { patch: .ToggleItalic }) }
+                else if ch == 'u' || ch == 'U' { .Send(.ApplyStyle { patch: .ToggleUnderline }) }
+                else if ch == 'z' || ch == 'Z' {
+                    if mods.shift { .Send(.Redo) } else { .Send(.Undo) }
+                }
+                else if ch == 'y' || ch == 'Y' { .Send(.Redo) }
+                else if ch == 'c' || ch == 'C' { .Send(.CopySelection) }
+                else if ch == 'x' || ch == 'X' { .Send(.CutSelection) }
+                else if ch == 'v' || ch == 'V' { .Send(.PasteSelection) }
+                else if ch == 'd' || ch == 'D' { .Send(.FillDown) }
+                else if ch == 'r' || ch == 'R' { .Send(.FillRight) }
+                else if ch == 'f' || ch == 'F' { .Send(.OpenOverlay { overlay: .Find }) }
+                else if ch == 'g' || ch == 'G' { .Send(.OpenOverlay { overlay: .GoTo }) }
+                else if ch == 'o' || ch == 'O' { .Send(.OpenFileDialog) }
+                else if ch == 's' || ch == 'S' {
+                    if mods.shift { .Send(.ExportXlsxDialog) } else { .Send(.CommitFormula) }
+                }
+                else if (ch == 'p' || ch == 'P') && mods.shift { .Send(.OpenOverlay { overlay: .Commands }) }
+                else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+    match key {
+        .Up => .Send(.NavigateExt { drow: -1, dcol: 0, extend: mods.shift })
+        .Down => .Send(.NavigateExt { drow: 1, dcol: 0, extend: mods.shift })
+        .Left => .Send(.NavigateExt { drow: 0, dcol: -1, extend: mods.shift })
+        .Right => .Send(.NavigateExt { drow: 0, dcol: 1, extend: mods.shift })
+        .PageUp => .Send(.NavigateExt { drow: -page_rows, dcol: 0, extend: mods.shift })
+        .PageDown => .Send(.NavigateExt { drow: page_rows, dcol: 0, extend: mods.shift })
+        .Home => .Send(.NavigateEdge { target: .RowStart, extend: mods.shift })
+        .End => .Send(.NavigateEdge { target: .RowEnd, extend: mods.shift })
+        .Tab => .Send(.NavigateExt { drow: 0, dcol: if mods.shift { -1 } else { 1 }, extend: false })
+        .Enter => if !readonly { .Send(.BeginEdit) } else { .Take }
+        .F { n } => {
+            if n == 2u8 && !readonly { .Send(.BeginEdit) }
+            else if n == 1u8 { .Send(.OpenOverlay { overlay: .Help }) }
+            else { .Pass }
+        }
+        .Delete | .Backspace => if !readonly { .Send(.ClearSelection) } else { .Take }
+        .Escape => .Send(.CancelEdit)
+        .Char { ch } => {
+            if !readonly && ch >= 32u32 && ch != 127u32 {
+                .Send(.BeginEditWith { text: std.text.from_scalar(ch) })
+            } else {
+                .Pass
+            }
+        }
+        _ => .Pass
+    }
+}
+
+priv fn bind_grid_shortcuts(mut v: ui.View<Msg>, readonly: bool, page_rows: i64) {
+    let none_m = ui.Mods {}
+    let shift_m = ui.Mods { shift: true }
+    let cmd_m = ui.Mods { cmd: true }
+    let cmd_shift_m = ui.Mods { cmd: true, shift: true }
+    let ctrl_m = ui.Mods { ctrl: true }
+    let ctrl_shift_m = ui.Mods { ctrl: true, shift: true }
+
+    // Movement & range selection
+    v.key(.Up, none_m, .NavigateExt { drow: -1, dcol: 0, extend: false })
+    v.key(.Down, none_m, .NavigateExt { drow: 1, dcol: 0, extend: false })
+    v.key(.Left, none_m, .NavigateExt { drow: 0, dcol: -1, extend: false })
+    v.key(.Right, none_m, .NavigateExt { drow: 0, dcol: 1, extend: false })
+    v.key(.Up, shift_m, .NavigateExt { drow: -1, dcol: 0, extend: true })
+    v.key(.Down, shift_m, .NavigateExt { drow: 1, dcol: 0, extend: true })
+    v.key(.Left, shift_m, .NavigateExt { drow: 0, dcol: -1, extend: true })
+    v.key(.Right, shift_m, .NavigateExt { drow: 0, dcol: 1, extend: true })
+    v.key(.PageUp, none_m, .NavigateExt { drow: -page_rows, dcol: 0, extend: false })
+    v.key(.PageDown, none_m, .NavigateExt { drow: page_rows, dcol: 0, extend: false })
+    v.key(.Home, none_m, .NavigateEdge { target: .RowStart, extend: false })
+    v.key(.End, none_m, .NavigateEdge { target: .RowEnd, extend: false })
+    v.key(.Tab, none_m, .NavigateExt { drow: 0, dcol: 1, extend: false })
+    v.key(.Tab, shift_m, .NavigateExt { drow: 0, dcol: -1, extend: false })
+
+    // Cmd & Ctrl jump navigation + sheet switching
+    v.key(.Up, cmd_m, .JumpNavigate { drow: -1, dcol: 0, extend: false })
+    v.key(.Down, cmd_m, .JumpNavigate { drow: 1, dcol: 0, extend: false })
+    v.key(.Left, cmd_m, .JumpNavigate { drow: 0, dcol: -1, extend: false })
+    v.key(.Right, cmd_m, .JumpNavigate { drow: 0, dcol: 1, extend: false })
+    v.key(.Up, ctrl_m, .JumpNavigate { drow: -1, dcol: 0, extend: false })
+    v.key(.Down, ctrl_m, .JumpNavigate { drow: 1, dcol: 0, extend: false })
+    v.key(.Left, ctrl_m, .JumpNavigate { drow: 0, dcol: -1, extend: false })
+    v.key(.Right, ctrl_m, .JumpNavigate { drow: 0, dcol: 1, extend: false })
+    v.key(.Home, cmd_m, .NavigateEdge { target: .SheetStart, extend: false })
+    v.key(.End, cmd_m, .NavigateEdge { target: .SheetEnd, extend: false })
+    v.key(.Home, ctrl_m, .NavigateEdge { target: .SheetStart, extend: false })
+    v.key(.End, ctrl_m, .NavigateEdge { target: .SheetEnd, extend: false })
+    v.key(.PageUp, cmd_m, .SwitchSheetDelta { delta: -1 })
+    v.key(.PageDown, cmd_m, .SwitchSheetDelta { delta: 1 })
+    v.key(.PageUp, ctrl_m, .SwitchSheetDelta { delta: -1 })
+    v.key(.PageDown, ctrl_m, .SwitchSheetDelta { delta: 1 })
+
+    // Edit, clear, help, command menu
+    if !readonly {
+        v.key(.Enter, none_m, .BeginEdit)
+        v.key(.F { n: 2u8 }, none_m, .BeginEdit)
+        v.key(.Delete, none_m, .ClearSelection)
+        v.key(.Backspace, none_m, .ClearSelection)
+    }
+    v.key(.Escape, none_m, .CancelEdit)
+    v.key(.F { n: 1u8 }, none_m, .OpenOverlay { overlay: .Help })
+
+    // Formatting, undo/redo, clipboard, fill, find, go-to, commands (both Cmd and Ctrl)
+    v.key(.Char { ch: 'b' }, cmd_m, .ApplyStyle { patch: .ToggleBold })
+    v.key(.Char { ch: 'b' }, ctrl_m, .ApplyStyle { patch: .ToggleBold })
+    v.key(.Char { ch: 'i' }, cmd_m, .ApplyStyle { patch: .ToggleItalic })
+    v.key(.Char { ch: 'i' }, ctrl_m, .ApplyStyle { patch: .ToggleItalic })
+    v.key(.Char { ch: 'u' }, cmd_m, .ApplyStyle { patch: .ToggleUnderline })
+    v.key(.Char { ch: 'u' }, ctrl_m, .ApplyStyle { patch: .ToggleUnderline })
+    v.key(.Char { ch: 'z' }, cmd_m, .Undo)
+    v.key(.Char { ch: 'z' }, ctrl_m, .Undo)
+    v.key(.Char { ch: 'z' }, cmd_shift_m, .Redo)
+    v.key(.Char { ch: 'z' }, ctrl_shift_m, .Redo)
+    v.key(.Char { ch: 'y' }, cmd_m, .Redo)
+    v.key(.Char { ch: 'y' }, ctrl_m, .Redo)
+    v.key(.Char { ch: 'c' }, cmd_m, .CopySelection)
+    v.key(.Char { ch: 'c' }, ctrl_m, .CopySelection)
+    v.key(.Char { ch: 'x' }, cmd_m, .CutSelection)
+    v.key(.Char { ch: 'x' }, ctrl_m, .CutSelection)
+    v.key(.Char { ch: 'v' }, cmd_m, .PasteSelection)
+    v.key(.Char { ch: 'v' }, ctrl_m, .PasteSelection)
+    v.key(.Char { ch: 'd' }, cmd_m, .FillDown)
+    v.key(.Char { ch: 'd' }, ctrl_m, .FillDown)
+    v.key(.Char { ch: 'r' }, cmd_m, .FillRight)
+    v.key(.Char { ch: 'r' }, ctrl_m, .FillRight)
+    v.key(.Char { ch: 'f' }, cmd_m, .OpenOverlay { overlay: .Find })
+    v.key(.Char { ch: 'f' }, ctrl_m, .OpenOverlay { overlay: .Find })
+    v.key(.Char { ch: 'g' }, cmd_m, .OpenOverlay { overlay: .GoTo })
+    v.key(.Char { ch: 'g' }, ctrl_m, .OpenOverlay { overlay: .GoTo })
+    v.key(.Char { ch: 'o' }, cmd_m, .OpenFileDialog)
+    v.key(.Char { ch: 'o' }, ctrl_m, .OpenFileDialog)
+    v.key(.Char { ch: 's' }, cmd_shift_m, .ExportXlsxDialog)
+    v.key(.Char { ch: 's' }, ctrl_shift_m, .ExportXlsxDialog)
+    v.key(.Space, cmd_m, .OpenOverlay { overlay: .Commands })
+    v.key(.Space, ctrl_m, .OpenOverlay { overlay: .Commands })
+    v.key(.Char { ch: 'p' }, cmd_shift_m, .OpenOverlay { overlay: .Commands })
+    v.key(.Char { ch: 'p' }, ctrl_shift_m, .OpenOverlay { overlay: .Commands })
+}
+
+priv struct PaletteItem {
+    id: str
+    label: str
+    shortcut: str
+}
+
+priv fn palette_entries(query: str) -> Vec<PaletteItem> {
+    let all: Vec<PaletteItem> = [
+        PaletteItem { id: "format.bold", label: "Format: Toggle Bold", shortcut: "Cmd+B" }
+        PaletteItem { id: "format.italic", label: "Format: Toggle Italic", shortcut: "Cmd+I" }
+        PaletteItem { id: "format.underline", label: "Format: Toggle Underline", shortcut: "Cmd+U" }
+        PaletteItem { id: "format.align.left", label: "Format: Align Left", shortcut: "" }
+        PaletteItem { id: "format.align.center", label: "Format: Align Center", shortcut: "" }
+        PaletteItem { id: "format.align.right", label: "Format: Align Right", shortcut: "" }
+        PaletteItem { id: "format.num.general", label: "Number Format: General", shortcut: "" }
+        PaletteItem { id: "format.num.decimal", label: "Number Format: #,##0.00", shortcut: "" }
+        PaletteItem { id: "format.num.currency", label: "Number Format: Currency ($#,##0.00)", shortcut: "" }
+        PaletteItem { id: "format.num.percent", label: "Number Format: Percent (0.0%)", shortcut: "" }
+        PaletteItem { id: "format.num.date", label: "Number Format: Date (yyyy-mm-dd)", shortcut: "" }
+        PaletteItem { id: "format.num.sci", label: "Number Format: Scientific (0.00E+00)", shortcut: "" }
+        PaletteItem { id: "format.border", label: "Format: Cycle Borders (None / All / Bottom)", shortcut: "" }
+        PaletteItem { id: "format.merge", label: "Format: Merge / Unmerge Selection", shortcut: "" }
+        PaletteItem { id: "format.clear", label: "Format: Clear Formatting", shortcut: "" }
+        PaletteItem { id: "edit.undo", label: "Edit: Undo", shortcut: "Cmd+Z" }
+        PaletteItem { id: "edit.redo", label: "Edit: Redo", shortcut: "Cmd+Shift+Z" }
+        PaletteItem { id: "edit.copy", label: "Edit: Copy Selection", shortcut: "Cmd+C" }
+        PaletteItem { id: "edit.cut", label: "Edit: Cut Selection", shortcut: "Cmd+X" }
+        PaletteItem { id: "edit.paste", label: "Edit: Paste", shortcut: "Cmd+V" }
+        PaletteItem { id: "edit.clear", label: "Edit: Clear Selected Cells", shortcut: "Del" }
+        PaletteItem { id: "edit.fill_down", label: "Edit: Fill Down", shortcut: "Cmd+D" }
+        PaletteItem { id: "edit.fill_right", label: "Edit: Fill Right", shortcut: "Cmd+R" }
+        PaletteItem { id: "edit.find", label: "Edit: Find in Sheet", shortcut: "Cmd+F" }
+        PaletteItem { id: "edit.goto", label: "Edit: Go to Cell or Range", shortcut: "Cmd+G" }
+        PaletteItem { id: "view.freeze", label: "View: Toggle Freeze Panes at Selection", shortcut: "" }
+        PaletteItem { id: "view.gridlines", label: "View: Toggle Gridlines", shortcut: "" }
+        PaletteItem { id: "sheet.add", label: "Sheet: Add New Sheet", shortcut: "" }
+        PaletteItem { id: "sheet.insert_rows", label: "Sheet: Insert Rows Above Selection", shortcut: "" }
+        PaletteItem { id: "sheet.insert_cols", label: "Sheet: Insert Columns Before Selection", shortcut: "" }
+        PaletteItem { id: "file.open", label: "File: Open Workbook (.xlsx / .omasheets)", shortcut: "Cmd+O" }
+        PaletteItem { id: "file.export_xlsx", label: "File: Export Workbook as .xlsx", shortcut: "Cmd+Shift+S" }
+        PaletteItem { id: "help.keyboard", label: "Help: Keyboard Shortcuts", shortcut: "F1" }
+    ]
+    let q = omasheets.calc.ascii_lower(query.trim())
+    if q.is_empty() { return move all }
+    let out: Vec<PaletteItem> = []
+    for item in all {
+        if omasheets.calc.ascii_lower(item.label).contains(q)
+            || omasheets.calc.ascii_lower(item.shortcut).contains(q)
+        {
+            out.push(item.clone())
+        }
+    }
+    move out
+}
+
+/// Clickable icon button backed by a native SF Symbol (`ui.View.system_symbol`) on macOS and iOS.
+priv fn icon_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    symbol: str,
+    a11y_label: str,
+    w: f32,
+    h: f32,
+    pt_size: f32,
+    st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, a11y_label)
+        v.system_symbol("ico", symbol, pt_size + 4.0, pt_size, 1u8, .StyleInk)
+    }
+}
+
+/// Clickable toolbar button combining a native SF Symbol with a concise text label.
+priv fn icon_label_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    symbol: str,
+    label: str,
+    h: f32,
+    pt_size: f32,
+    st: ui.StyleId,
+    txt_st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, gap: 5.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, label)
+        v.system_symbol("ico", symbol, pt_size + 2.0, pt_size, 1u8, .StyleInk)
+        v.text_box("lbl", label, .Hug, .Fixed { pt: h - 4.0 }, txt_st)
+    }
+}
+
+/// Pure view function declaring header, formatting toolbar, formula bar, optional find/go-to bars,
+/// virtualized spreadsheet grid with styles/merges/borders/scroll/keys, sheet tabs, stats, and overlays.
+pub fn draw(state: AppState, mut v: ui.View<Msg>) {
+    // Palette aligned with `spikes/qt-grid/src/theme.rs` & `Main.qml`
+    let canvas_bg = ui.Color.from_rgb(0x111318u32, 1.0)
+    let alt_row_bg = ui.Color.from_rgb(0x14171Fu32, 1.0)
+    let header_bg = ui.Color.from_rgb(0x161922u32, 1.0)
+    let panel_bg = ui.Color.from_rgb(0x1B1F2Au32, 1.0)
+    let btn_bg = ui.Color.from_rgb(0x232836u32, 1.0)
+    let btn_hover_bg = ui.Color.from_rgb(0x2C3346u32, 1.0)
+    let btn_active_bg = ui.Color.from_rgb(0x2B4473u32, 1.0)
+    let selected_cell_bg = ui.Color.from_rgb(0x1D2D4Au32, 1.0)
+    let selected_hdr_bg = ui.Color.from_rgb(0x223354u32, 1.0)
+    let grid_line = ui.Color.from_rgb(0x272C3Au32, 1.0)
+    let strong_border = ui.Color.from_rgb(0x8D94A3u32, 1.0)
+    let accent = ui.Color.from_rgb(0x7AA2F7u32, 1.0)
+    let formula_ink = ui.Color.from_rgb(0xBB9AF7u32, 1.0)
+    let fg_text = ui.Color.from_rgb(0xE7E9EEu32, 1.0)
+    let fg_muted = ui.Color.from_rgb(0x8D94A3u32, 1.0)
+    let fg_error = ui.Color.from_rgb(0xF7768Eu32, 1.0)
+    let fg_success = ui.Color.from_rgb(0x9ECE6Au32, 1.0)
+    let handle_bg = ui.Color.from_rgb(0x3B4252u32, 0.55)
+    let overlay_backdrop = ui.Color.from_rgb(0x090B10u32, 0.72)
+
+    let root_st = v.style(ui.Style { bg: .Some(canvas_bg), color: .Some(fg_text) })
+    let top_bar_st = v.style(ui.Style {
+        bg: .Some(header_bg)
+        border: .Some(grid_line)
+        border_w: 1.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let brand_st = v.style(ui.Style {
+        color: .Some(accent)
+        font: ui.Font.sized(12.0, ui.FACE_BOLD)
+    })
+    let doc_title_st = v.style(ui.Style {
+        color: .Some(fg_text)
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(fg_muted)
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+    })
+    let toolbar_st = v.style(ui.Style {
+        bg: .Some(panel_bg)
+        border: .Some(grid_line)
+        border_w: 1.0
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let tb_btn_st = v.style(ui.Style {
+        bg: .Some(btn_bg)
+        hover_bg: .Some(btn_hover_bg)
+        pressed_bg: .Some(btn_active_bg)
+        border: .Some(grid_line)
+        hover_border: .Some(strong_border)
+        pressed_border: .Some(accent)
+        border_w: 1.0
+        radius: 5.0
+        corners: .Squircle
+        color: .Some(fg_text)
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let tb_btn_active_st = v.style(ui.Style {
+        bg: .Some(btn_active_bg)
+        hover_bg: .Some(btn_active_bg)
+        pressed_bg: .Some(btn_active_bg)
+        border: .Some(accent)
+        border_w: 1.0
+        radius: 5.0
+        corners: .Squircle
+        color: .Some(accent)
+        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center)
+        text_trim: .Cap
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let tb_btn_txt_st = v.style(ui.Style {
+        color: .Some(fg_text)
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+    })
+    let tb_btn_active_txt_st = v.style(ui.Style {
+        color: .Some(accent)
+        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center)
+        text_trim: .Cap
+    })
+    let tb_icon_st = v.style(ui.Style {
+        bg: .Some(btn_bg)
+        hover_bg: .Some(btn_hover_bg)
+        pressed_bg: .Some(btn_active_bg)
+        border: .Some(grid_line)
+        hover_border: .Some(strong_border)
+        pressed_border: .Some(accent)
+        border_w: 1.0
+        radius: 5.0
+        corners: .Squircle
+        color: .Some(fg_text)
+        pad: ui.Insets.all(0.0)
+    })
+    let tb_icon_active_st = v.style(ui.Style {
+        bg: .Some(btn_active_bg)
+        hover_bg: .Some(btn_active_bg)
+        pressed_bg: .Some(btn_active_bg)
+        border: .Some(accent)
+        border_w: 1.0
+        radius: 5.0
+        corners: .Squircle
+        color: .Some(accent)
+        pad: ui.Insets.all(0.0)
+    })
+    let tb_icon_dim_st = v.style(ui.Style {
+        bg: .Some(header_bg)
+        border: .Some(grid_line)
+        border_w: 1.0
+        radius: 5.0
+        corners: .Squircle
+        color: .Some(fg_muted)
+        pad: ui.Insets.all(0.0)
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(grid_line) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(panel_bg)
+        border: .Some(grid_line)
+        border_w: 1.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(header_bg)
+        hover_bg: .Some(btn_hover_bg)
+        pressed_bg: .Some(btn_active_bg)
+        border: .Some(grid_line)
+        hover_border: .Some(accent)
+        border_w: 1.0
+        radius: 5.0
+        corners: .Squircle
+        color: .Some(accent)
+        font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center)
+        text_trim: .Cap
+        pad: ui.Insets.xy(6.0, 3.0)
+    })
+    let fx_st = v.style(ui.Style {
+        color: .Some(formula_ink)
+        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)
+        text_trim: .Cap
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(canvas_bg)
+        border: .Some(if state.editing { accent } else { grid_line })
+        border_w: 1.0
+        radius: 5.0
+        corners: .Squircle
+        color: .Some(fg_text)
+        caret_ink: .Some(accent)
+        font: ui.Font.sized(12.5, ui.FACE_MONO)
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let commit_st = v.style(ui.Style {
+        bg: .Some(btn_active_bg)
+        hover_bg: .Some(accent)
+        pressed_bg: .Some(accent)
+        border: .Some(accent)
+        border_w: 1.0
+        radius: 5.0
+        corners: .Squircle
+        color: .Some(fg_text)
+        font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center)
+        text_trim: .Cap
+    })
+    let status_st = v.style(ui.Style {
+        bg: .Some(header_bg)
+        border: .Some(grid_line)
+        border_w: 1.0
+        pad: ui.Insets.xy(10.0, 2.0)
+    })
+    let status_txt_st = v.style(ui.Style {
+        color: .Some(if state.status_is_error { fg_error } else { fg_muted })
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+    })
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(header_bg)
+        border: .Some(grid_line)
+        border_w: 1.0
+        color: .Some(fg_muted)
+        font: ui.Font.aligned(11.0, ui.FACE_MONO, .Center)
+    })
+    let hdr_active_st = v.style(ui.Style {
+        bg: .Some(selected_hdr_bg)
+        border: .Some(grid_line)
+        border_w: 1.0
+        color: .Some(accent)
+        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center)
+    })
+    let hdr_txt_st = v.style(ui.Style {
+        color: .Some(fg_muted)
+        font: ui.Font.aligned(11.0, ui.FACE_MONO, .Center)
+    })
+    let hdr_active_txt_st = v.style(ui.Style {
+        color: .Some(accent)
+        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center)
+    })
+    let handle_st = v.style(ui.Style { bg: .Some(handle_bg) })
+    let grid_st = v.style(ui.Style { bg: .Some(canvas_bg), clip_children: true })
+    let tab_bar_st = v.style(ui.Style {
+        bg: .Some(header_bg)
+        border: .Some(grid_line)
+        border_w: 1.0
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let tab_active_st = v.style(ui.Style {
+        bg: .Some(selected_hdr_bg)
+        border: .Some(accent)
+        border_w: 1.0
+        radius: 5.0
+        corners: .Squircle
+        color: .Some(accent)
+        font: ui.Font.sized(11.5, ui.FACE_BOLD)
+        text_trim: .Cap
+        pad: ui.Insets.xy(10.0, 3.0)
+    })
+    let tab_idle_st = v.style(ui.Style {
+        bg: .Some(panel_bg)
+        hover_bg: .Some(btn_hover_bg)
+        pressed_bg: .Some(btn_active_bg)
+        border: .Some(grid_line)
+        hover_border: .Some(strong_border)
+        border_w: 1.0
+        radius: 5.0
+        corners: .Squircle
+        color: .Some(fg_muted)
+        hover_color: .Some(fg_text)
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        text_trim: .Cap
+        pad: ui.Insets.xy(10.0, 3.0)
+    })
+    let scroll_stretch_st = v.style(ui.Style { overscroll: .Stretch })
+    let stats_st = v.style(ui.Style {
+        color: .Some(fg_success)
+        font: ui.Font.aligned(11.0, ui.FACE_MONO, .Right)
+    })
+    let bottom_rule_st = v.style(ui.Style { bg: .Some(strong_border) })
+    let freeze_rule_st = v.style(ui.Style { bg: .Some(accent) })
+    let note_dot_st = v.style(ui.Style { bg: .Some(accent), radius: 2.0 })
+
+    let sel_style = state.session.selected_style()
+    let sel_fmt = state.session.selected_number_format()
+    let sel_rng = state.session.selection_bounds()
+    let show_grid = state.session.show_grid_lines()
+    let (frozen_r, frozen_c) = state.session.frozen_panes()
+    let cells = state.session.visible_cells()
+    let col_labels = state.session.column_labels()
+    let row_labels = state.session.row_labels()
+    let sheet_names = state.session.sheet_names()
+    let a1_label: str = state.session.selection_label()
+    let wb_name: str = state.session.workbook_name()
+    let mode_tag: str = if state.session.readonly {
+        "READ-ONLY"
+    } else if state.session.is_browsing() {
+        "XLSX · ENGINE"
+    } else if state.session.is_native_durable() {
+        "NATIVE STORE"
+    } else {
+        "DRAFT WORKBOOK"
+    }
+    let banner_text: str = if !state.status_message.is_empty() {
+        state.status_message.clone()
+    } else {
+        state.session.summary()
+    }
+    let stats = state.session.selection_stats()
+    let stats_text: str = if stats.numeric_count > 1 {
+        let s_txt = format_number_with_code(stats.sum, "#,##0.##")
+        let a_txt = format_number_with_code(stats.average, "#,##0.##")
+        let cnt = stats.count
+        "Sum $s_txt · Avg $a_txt · Count $cnt"
+    } else if stats.count > 1 {
+        let cnt = stats.count
+        "Count $cnt"
+    } else {
+        ""
+    }
+    let page_rows: i64 = state.session.fit_rows.to_i64()
+    let readonly = state.session.readonly
+    let vp_w: f32 = v.width()
+    let compact: bool = vp_w > 0.0 && vp_w < 600.0
+    let medium: bool = vp_w >= 600.0 && vp_w < 960.0
+    let narrow_bar: bool = compact || medium
+
+    // Build root container inside stack so overlays float cleanly on top.
+    v.stack("omasheets-stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("omasheets-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+            // Window-level shortcuts ONLY active when not typing in formula bar or overlay.
+            if !state.editing && state.overlay == .None {
+                bind_grid_shortcuts(mut v, readonly, page_rows)
+            } else if state.overlay != .None {
+                v.key(.Escape, ui.Mods {}, .CloseOverlay)
+            }
+
+            // 1. Top title / workbook header bar (adapts for folded Duo / narrow / desktop widths)
+            let top_h: f32 = if narrow_bar { 38.0 } else { TOP_BAR_PX }
+            let btn_h: f32 = if narrow_bar { 28.0 } else { 22.0 }
+            v.row("top-bar", ui.Box { w: .Fill, h: .Fixed { pt: top_h }, gap: if compact { 6.0 } else { 10.0 }, align: .Center, style: top_bar_st }) { mut v =>
+                v.text_box("brand", if compact { "OMA" } else { "OMA / SHEETS" }, .Hug, .Fixed { pt: 18.0 }, brand_st)
+                v.rect("brand-sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: sep_st })
+                if narrow_bar {
+                    v.text_box("wb-name", wb_name, .Fill, .Fixed { pt: 18.0 }, doc_title_st)
+                    v.describe_heading()
+                    icon_label_btn(mut v, "cmd-btn", "command", if compact { "Cmds" } else { "Commands" }, btn_h, 11.5, tb_btn_st, tb_btn_txt_st, .OpenOverlay { overlay: .Commands })
+                    icon_btn(mut v, "help-btn", "questionmark.circle", "Keyboard Shortcuts", btn_h, btn_h, 13.0, tb_icon_st, .OpenOverlay { overlay: .Help })
+                } else {
+                    v.text_box("wb-name", wb_name, .Hug, .Fixed { pt: 18.0 }, doc_title_st)
+                    v.describe_heading()
+                    v.text_box("mode-tag", mode_tag, .Fill, .Fixed { pt: 16.0 }, meta_st)
+                    icon_label_btn(mut v, "open-btn", "folder", "Open", btn_h, 11.5, tb_btn_st, tb_btn_txt_st, .OpenFileDialog)
+                    icon_label_btn(mut v, "export-btn", "square.and.arrow.down", "Export", btn_h, 11.5, tb_btn_st, tb_btn_txt_st, .ExportXlsxDialog)
+                    icon_label_btn(mut v, "cmd-btn", "command", "Commands", btn_h, 11.5, tb_btn_st, tb_btn_txt_st, .OpenOverlay { overlay: .Commands })
+                    icon_btn(mut v, "help-btn", "questionmark.circle", "Keyboard Shortcuts (F1)", 26.0, btn_h, 12.5, tb_icon_st, .OpenOverlay { overlay: .Help })
+                }
+            }
+
+            // 2. Formatting & action toolbar (2 touch-friendly rows on folded/medium screens, 1 row on desktop)
+            let is_gen: bool = sel_fmt.is_empty() || omasheets.calc.eq_ascii_ci(sel_fmt, "General")
+            let sw_pt: f32 = if narrow_bar { 24.0 } else { 20.0 }
+            let sw_clear_st = v.style(ui.Style { bg: .Some(canvas_bg), border: .Some(strong_border), border_w: 1.0, radius: 4.0, color: .Some(fg_muted), font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center), pad: ui.Insets.all(0.0) })
+            let sw_navy_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1E3A5Fu32, 1.0)), border: .Some(grid_line), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(0.0) })
+            let sw_green_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1B4332u32, 1.0)), border: .Some(grid_line), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(0.0) })
+            let sw_amber_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x5C4018u32, 1.0)), border: .Some(grid_line), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(0.0) })
+            let sw_red_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x5C1F2Au32, 1.0)), border: .Some(grid_line), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(0.0) })
+            let border_lbl: str = if compact {
+                match sel_style.border {
+                    .None => "Bdr"
+                    .All => "All"
+                    .Bottom => "Bot"
+                }
+            } else {
+                match sel_style.border {
+                    .None => "Border"
+                    .All => "Border:All"
+                    .Bottom => "Border:Bot"
+                }
+            }
+            let tb_sq: f32 = if compact { 24.0 } else if medium { 28.0 } else { 24.0 }
+            if narrow_bar {
+                v.col("format-toolbar", ui.Box { w: .Fill, h: .Fixed { pt: 68.0 }, gap: 4.0, style: toolbar_st }) { mut v =>
+                    v.row("tb-row-1", ui.Box { w: .Fill, h: .Fixed { pt: 29.0 }, gap: if compact { 3.0 } else { 5.0 }, align: .Center }) { mut v =>
+                        icon_btn(mut v, "tb-undo", "arrow.uturn.backward", "Undo", tb_sq + 4.0, btn_h, 12.0, if state.session.can_undo() { tb_icon_st } else { tb_icon_dim_st }, .Undo)
+                        icon_btn(mut v, "tb-redo", "arrow.uturn.forward", "Redo", tb_sq + 4.0, btn_h, 12.0, if state.session.can_redo() { tb_icon_st } else { tb_icon_dim_st }, .Redo)
+                        v.rect("sep-1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep_st })
+                        v.button_box("tb-bold", "B", .Fixed { pt: tb_sq }, .Fixed { pt: btn_h }, if sel_style.bold { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .ToggleBold })
+                        v.button_box("tb-italic", "I", .Fixed { pt: tb_sq }, .Fixed { pt: btn_h }, if sel_style.italic { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .ToggleItalic })
+                        v.button_box("tb-underline", "U", .Fixed { pt: tb_sq }, .Fixed { pt: btn_h }, if sel_style.underline { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .ToggleUnderline })
+                        v.rect("sep-2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep_st })
+                        icon_btn(mut v, "tb-align-l", "text.alignleft", "Align Left", tb_sq, btn_h, 12.0, if sel_style.alignment == .Left { tb_icon_active_st } else { tb_icon_st }, .ApplyStyle { patch: .SetAlignment(.Left) })
+                        icon_btn(mut v, "tb-align-c", "text.aligncenter", "Align Center", tb_sq, btn_h, 12.0, if sel_style.alignment == .Center { tb_icon_active_st } else { tb_icon_st }, .ApplyStyle { patch: .SetAlignment(.Center) })
+                        icon_btn(mut v, "tb-align-r", "text.alignright", "Align Right", tb_sq, btn_h, 12.0, if sel_style.alignment == .Right { tb_icon_active_st } else { tb_icon_st }, .ApplyStyle { patch: .SetAlignment(.Right) })
+                        v.rect("sep-3", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep_st })
+                        v.button_box("tb-fmt-cur", "$", .Fixed { pt: tb_sq }, .Fixed { pt: btn_h }, if sel_fmt == "$#,##0.00" { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("$#,##0.00") })
+                        v.button_box("tb-fmt-pct", "%", .Fixed { pt: tb_sq }, .Fixed { pt: btn_h }, if sel_fmt == "0.0%" { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("0.0%") })
+                        if !compact {
+                            v.button_box("tb-fmt-num", "#,##0", .Hug, .Fixed { pt: btn_h }, if sel_fmt == "#,##0.00" { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("#,##0.00") })
+                            v.button_box("tb-fmt-gen", "Gen", .Hug, .Fixed { pt: btn_h }, if is_gen { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("") })
+                            v.button_box("tb-fmt-date", "Date", .Hug, .Fixed { pt: btn_h }, if sel_fmt == "yyyy-mm-dd" { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("yyyy-mm-dd") })
+                            v.button_box("tb-fmt-sci", "Sci", .Hug, .Fixed { pt: btn_h }, if sel_fmt == "0.00E+00" { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("0.00E+00") })
+                        }
+                    }
+                    v.row("tb-row-2", ui.Box { w: .Fill, h: .Fixed { pt: 29.0 }, gap: if compact { 3.0 } else { 5.0 }, align: .Center }) { mut v =>
+                        icon_btn(mut v, "tb-fill-none", "xmark", "Clear Fill", sw_pt, sw_pt, 10.5, sw_clear_st, .ApplyStyle { patch: .SetFill(.None) })
+                        v.button_box("tb-fill-navy", "", .Fixed { pt: sw_pt }, .Fixed { pt: sw_pt }, sw_navy_st, .ApplyStyle { patch: .SetFill(.Some(0x1E3A5Fu32)) })
+                        v.button_box("tb-fill-green", "", .Fixed { pt: sw_pt }, .Fixed { pt: sw_pt }, sw_green_st, .ApplyStyle { patch: .SetFill(.Some(0x1B4332u32)) })
+                        v.button_box("tb-fill-amber", "", .Fixed { pt: sw_pt }, .Fixed { pt: sw_pt }, sw_amber_st, .ApplyStyle { patch: .SetFill(.Some(0x5C4018u32)) })
+                        v.button_box("tb-fill-red", "", .Fixed { pt: sw_pt }, .Fixed { pt: sw_pt }, sw_red_st, .ApplyStyle { patch: .SetFill(.Some(0x5C1F2Au32)) })
+                        v.rect("sep-5", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep_st })
+                        v.button_box("tb-border", border_lbl, .Hug, .Fixed { pt: btn_h }, if sel_style.border != .None { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .CycleBorder })
+                        v.button_box("tb-merge", if compact { "Mrg" } else { "Merge" }, .Hug, .Fixed { pt: btn_h }, tb_btn_st, .ToggleMerge)
+                        v.button_box("tb-freeze", if frozen_r > 0 || frozen_c > 0 { if compact { "Unfrz" } else { "Unfreeze" } } else { if compact { "Frz" } else { "Freeze" } }, .Hug, .Fixed { pt: btn_h }, if frozen_r > 0 || frozen_c > 0 { tb_btn_active_st } else { tb_btn_st }, .ToggleFreeze)
+                        v.button_box("tb-grid", "Grid", .Hug, .Fixed { pt: btn_h }, if show_grid { tb_btn_active_st } else { tb_btn_st }, .ToggleGridLines)
+                        if !compact {
+                            v.button_box("tb-clear-fmt", "Clear Fmt", .Hug, .Fixed { pt: btn_h }, tb_btn_st, .ApplyStyle { patch: .ClearFormatting })
+                        }
+                        v.rect("sep-6", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep_st })
+                        icon_btn(mut v, "tb-find", "magnifyingglass", "Find", btn_h, btn_h, 12.0, if state.overlay == .Find { tb_icon_active_st } else { tb_icon_st }, .OpenOverlay { overlay: .Find })
+                        v.button_box("tb-goto", if compact { "Go" } else { "Go To" }, .Hug, .Fixed { pt: btn_h }, if state.overlay == .GoTo { tb_btn_active_st } else { tb_btn_st }, .OpenOverlay { overlay: .GoTo })
+                    }
+                }
+            } else {
+                v.row("format-toolbar", ui.Box { w: .Fill, h: .Fixed { pt: TOOLBAR_PX }, gap: 4.0, align: .Center, style: toolbar_st }) { mut v =>
+                    // Undo / Redo
+                    icon_btn(mut v, "tb-undo", "arrow.uturn.backward", "Undo", 26.0, 22.0, 11.5, if state.session.can_undo() { tb_icon_st } else { tb_icon_dim_st }, .Undo)
+                    icon_btn(mut v, "tb-redo", "arrow.uturn.forward", "Redo", 26.0, 22.0, 11.5, if state.session.can_redo() { tb_icon_st } else { tb_icon_dim_st }, .Redo)
+                    v.rect("sep-1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: sep_st })
+
+                    // Text weight / style toggles
+                    v.button_box("tb-bold", "B", .Fixed { pt: 24.0 }, .Fixed { pt: 22.0 }, if sel_style.bold { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .ToggleBold })
+                    v.button_box("tb-italic", "I", .Fixed { pt: 24.0 }, .Fixed { pt: 22.0 }, if sel_style.italic { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .ToggleItalic })
+                    v.button_box("tb-underline", "U", .Fixed { pt: 24.0 }, .Fixed { pt: 22.0 }, if sel_style.underline { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .ToggleUnderline })
+                    v.rect("sep-2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: sep_st })
+
+                    // Alignment
+                    icon_btn(mut v, "tb-align-l", "text.alignleft", "Align Left", 26.0, 22.0, 11.5, if sel_style.alignment == .Left { tb_icon_active_st } else { tb_icon_st }, .ApplyStyle { patch: .SetAlignment(.Left) })
+                    icon_btn(mut v, "tb-align-c", "text.aligncenter", "Align Center", 26.0, 22.0, 11.5, if sel_style.alignment == .Center { tb_icon_active_st } else { tb_icon_st }, .ApplyStyle { patch: .SetAlignment(.Center) })
+                    icon_btn(mut v, "tb-align-r", "text.alignright", "Align Right", 26.0, 22.0, 11.5, if sel_style.alignment == .Right { tb_icon_active_st } else { tb_icon_st }, .ApplyStyle { patch: .SetAlignment(.Right) })
+                    v.rect("sep-3", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: sep_st })
+
+                    // Number format presets
+                    v.button_box("tb-fmt-gen", "Gen", .Hug, .Fixed { pt: 22.0 }, if is_gen { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("") })
+                    v.button_box("tb-fmt-num", "#,##0", .Hug, .Fixed { pt: 22.0 }, if sel_fmt == "#,##0.00" { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("#,##0.00") })
+                    v.button_box("tb-fmt-cur", "$", .Fixed { pt: 24.0 }, .Fixed { pt: 22.0 }, if sel_fmt == "$#,##0.00" { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("$#,##0.00") })
+                    v.button_box("tb-fmt-pct", "%", .Fixed { pt: 24.0 }, .Fixed { pt: 22.0 }, if sel_fmt == "0.0%" { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("0.0%") })
+                    v.button_box("tb-fmt-date", "Date", .Hug, .Fixed { pt: 22.0 }, if sel_fmt == "yyyy-mm-dd" { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("yyyy-mm-dd") })
+                    v.button_box("tb-fmt-sci", "Sci", .Hug, .Fixed { pt: 22.0 }, if sel_fmt == "0.00E+00" { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .SetNumberFormat("0.00E+00") })
+                    v.rect("sep-4", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: sep_st })
+
+                    // Fill color quick swatches
+                    icon_btn(mut v, "tb-fill-none", "xmark", "Clear Fill", sw_pt, sw_pt, 9.5, sw_clear_st, .ApplyStyle { patch: .SetFill(.None) })
+                    v.button_box("tb-fill-navy", "", .Fixed { pt: sw_pt }, .Fixed { pt: sw_pt }, sw_navy_st, .ApplyStyle { patch: .SetFill(.Some(0x1E3A5Fu32)) })
+                    v.button_box("tb-fill-green", "", .Fixed { pt: sw_pt }, .Fixed { pt: sw_pt }, sw_green_st, .ApplyStyle { patch: .SetFill(.Some(0x1B4332u32)) })
+                    v.button_box("tb-fill-amber", "", .Fixed { pt: sw_pt }, .Fixed { pt: sw_pt }, sw_amber_st, .ApplyStyle { patch: .SetFill(.Some(0x5C4018u32)) })
+                    v.button_box("tb-fill-red", "", .Fixed { pt: sw_pt }, .Fixed { pt: sw_pt }, sw_red_st, .ApplyStyle { patch: .SetFill(.Some(0x5C1F2Au32)) })
+                    v.rect("sep-5", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: sep_st })
+
+                    // Borders, Merge, Freeze, Gridlines, Clear Fmt, Find, Go To
+                    v.button_box("tb-border", border_lbl, .Hug, .Fixed { pt: 22.0 }, if sel_style.border != .None { tb_btn_active_st } else { tb_btn_st }, .ApplyStyle { patch: .CycleBorder })
+                    v.button_box("tb-merge", "Merge", .Hug, .Fixed { pt: 22.0 }, tb_btn_st, .ToggleMerge)
+                    v.button_box("tb-freeze", if frozen_r > 0 || frozen_c > 0 { "Unfreeze" } else { "Freeze" }, .Hug, .Fixed { pt: 22.0 }, if frozen_r > 0 || frozen_c > 0 { tb_btn_active_st } else { tb_btn_st }, .ToggleFreeze)
+                    v.button_box("tb-grid", "Grid", .Hug, .Fixed { pt: 22.0 }, if show_grid { tb_btn_active_st } else { tb_btn_st }, .ToggleGridLines)
+                    v.button_box("tb-clear-fmt", "Clear Fmt", .Hug, .Fixed { pt: 22.0 }, tb_btn_st, .ApplyStyle { patch: .ClearFormatting })
+                    v.rect("sep-6", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: sep_st })
+                    icon_label_btn(mut v, "tb-find", "magnifyingglass", "Find", 22.0, 11.0, if state.overlay == .Find { tb_btn_active_st } else { tb_btn_st }, if state.overlay == .Find { tb_btn_active_txt_st } else { tb_btn_txt_st }, .OpenOverlay { overlay: .Find })
+                    v.button_box("tb-goto", "Go To", .Hug, .Fixed { pt: 22.0 }, if state.overlay == .GoTo { tb_btn_active_st } else { tb_btn_st }, .OpenOverlay { overlay: .GoTo })
+                }
+            }
+
+            // 3. Formula bar
+            let fbar_h: f32 = if narrow_bar { 38.0 } else { FORMULA_BAR_PX }
+            let fctrl_h: f32 = if narrow_bar { 28.0 } else { 24.0 }
+            v.row("formula-bar", ui.Box { w: .Fill, h: .Fixed { pt: fbar_h }, gap: if compact { 4.0 } else { 6.0 }, align: .Center, style: bar_st }) { mut v =>
+                v.button_box("address-badge", a1_label, .Fixed { pt: if compact { 56.0 } else { 82.0 } }, .Fixed { pt: fctrl_h }, badge_st, .OpenOverlay { overlay: .GoTo })
+                v.text_box("fx-label", "fx", .Fixed { pt: 22.0 }, .Fixed { pt: fctrl_h }, fx_st)
+                v.field(
+                    "formula-input",
+                    "Enter value or =formula",
+                    state.session.formula_draft,
+                    ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: fctrl_h }
+                        style: field_st
+                    },
+                    set_formula_draft_msg,
+                )
+                v.on_key(.Enter, ui.Mods {}, .CommitFormulaAndAdvance { drow: 1, dcol: 0 })
+                v.on_key(.Enter, ui.Mods { shift: true }, .CommitFormulaAndAdvance { drow: -1, dcol: 0 })
+                v.on_key(.Tab, ui.Mods {}, .CommitFormulaAndAdvance { drow: 0, dcol: 1 })
+                v.on_key(.Tab, ui.Mods { shift: true }, .CommitFormulaAndAdvance { drow: 0, dcol: -1 })
+                v.on_key(.Escape, ui.Mods {}, .CancelEdit)
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Focus => .Send(.SetEditing { active: true })
+                        .Blur => .Send(.SetEditing { active: false })
+                        _ => .Pass
+                    }
+                }
+                icon_btn(mut v, "formula-commit", "checkmark", "Commit Formula", if narrow_bar { 32.0 } else { 28.0 }, fctrl_h, 12.0, commit_st, .CommitFormula)
+                icon_btn(mut v, "formula-cancel", "xmark", "Cancel Edit", if narrow_bar { 32.0 } else { 28.0 }, fctrl_h, 11.5, tb_icon_st, .CancelEdit)
+            }
+
+            // Optional inline Find bar
+            if state.overlay == .Find {
+                let match_summary: str = if state.find_matches.is_empty() {
+                    if state.find_query.trim().is_empty() { "Type to search" } else { "0 matches" }
+                } else {
+                    let cur_i = state.find_index + 1
+                    let tot = state.find_matches.len()
+                    "$cur_i / $tot"
+                }
+                v.row("find-bar", ui.Box { w: .Fill, h: .Fixed { pt: AUX_BAR_PX }, gap: 6.0, align: .Center, style: bar_st }) { mut v =>
+                    v.text_box("find-lbl", "Find:", .Hug, .Fixed { pt: 20.0 }, meta_st)
+                    v.field(
+                        "find-input",
+                        "Search values or formulas…",
+                        state.find_query,
+                        ui.FieldSpec { w: if compact { .Fill } else { .Fixed { pt: 280.0 } }, h: .Fixed { pt: 24.0 }, style: field_st },
+                        set_find_query_msg,
+                    )
+                    v.on_key(.Enter, ui.Mods {}, .FindStep { delta: 1 })
+                    v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { delta: -1 })
+                    v.on_key(.Escape, ui.Mods {}, .CloseOverlay)
+                    icon_btn(mut v, "find-prev", "chevron.left", "Previous Match", 26.0, 22.0, 11.5, tb_icon_st, .FindStep { delta: -1 })
+                    icon_btn(mut v, "find-next", "chevron.right", "Next Match", 26.0, 22.0, 11.5, tb_icon_st, .FindStep { delta: 1 })
+                    if !compact {
+                        v.text_box("find-count", match_summary, .Fill, .Fixed { pt: 18.0 }, meta_st)
+                    }
+                    icon_btn(mut v, "find-close", "xmark", "Close Find", 26.0, 22.0, 11.0, tb_icon_st, .CloseOverlay)
+                }
+            }
+
+            // Optional inline Go-To bar
+            if state.overlay == .GoTo {
+                v.row("goto-bar", ui.Box { w: .Fill, h: .Fixed { pt: AUX_BAR_PX }, gap: 6.0, align: .Center, style: bar_st }) { mut v =>
+                    v.text_box("goto-lbl", if compact { "Go:" } else { "Go to cell or range:" }, .Hug, .Fixed { pt: 20.0 }, meta_st)
+                    v.field(
+                        "goto-input",
+                        "A1 or A1:D20",
+                        state.goto_query,
+                        ui.FieldSpec { w: if compact { .Fill } else { .Fixed { pt: 200.0 } }, h: .Fixed { pt: 24.0 }, style: field_st },
+                        set_goto_query_msg,
+                    )
+                    v.on_key(.Enter, ui.Mods {}, .SubmitGoTo)
+                    v.on_key(.Escape, ui.Mods {}, .CloseOverlay)
+                    v.button_box("goto-go", "Go", .Fixed { pt: 44.0 }, .Fixed { pt: 22.0 }, commit_st, .SubmitGoTo)
+                    if !compact {
+                        v.spacer("goto-fill", .Fill, .Fixed { pt: 1.0 })
+                    }
+                    icon_btn(mut v, "goto-close", "xmark", "Close Go To", 26.0, 22.0, 11.0, tb_icon_st, .CloseOverlay)
+                }
+            }
+
+            // 4. Status / error banner
+            v.row("status-bar", ui.Box { w: .Fill, h: .Fixed { pt: STATUS_BAR_PX }, align: .Center, style: status_st }) { mut v =>
+                v.text_box("status-text", banner_text, .Fill, .Fixed { pt: 18.0 }, status_txt_st)
+            }
+
+            // 5. Virtualized spreadsheet grid with raw keyboard, text (type-to-edit), and wheel input
+            v.col("grid", ui.Box { w: .Fill, h: .Fill, style: grid_st }) { mut v =>
+                // Column headers
+                v.row("col-headers", ui.Box { w: .Fill, h: .Fixed { pt: COL_HEADER_PX }, style: grid_st }) { mut v =>
+                    v.row("corner", ui.Box { w: .Fixed { pt: ROW_HEADER_PX }, h: .Fixed { pt: COL_HEADER_PX }, align: .Center, style: hdr_st }) { mut v =>
+                        v.text_box("corner-lbl", "#", .Fill, .Fill, hdr_txt_st)
+                    }
+                    for c_off in 0..VISIBLE_COLUMNS.to_u64() {
+                        let col: u64 = state.session.origin_col + c_off
+                        let w: f32 = state.session.col_width_px(col)
+                        let lbl: str = col_labels[c_off]
+                        let col_active: bool = match sel_rng {
+                            .Some(rng) => col >= rng.start_col && col <= rng.end_col
+                            .None => false
+                        }
+                        let ch_st = if col_active { hdr_active_st } else { hdr_st }
+                        let ch_txt_st = if col_active { hdr_active_txt_st } else { hdr_txt_st }
+                        v.row("col-hdr-$col", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: COL_HEADER_PX }, align: .Center, style: ch_st }) { mut v =>
+                            v.text_box("lbl", lbl, .Fill, .Fill, ch_txt_st)
+                            v.rect("col-resize-$col", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fill, style: handle_st })
+                            v.on_drag { ev => .Some(Msg.ColumnDrag { col, ev }) }
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Down { clicks, .. } => {
+                                        if clicks >= 2u32 { .Send(.AutofitColumn { col }) } else { .Pass }
+                                    }
+                                    _ => .Pass
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Visible rows
+                let cols_n: u64 = VISIBLE_COLUMNS.to_u64()
+                for r_off in 0..VISIBLE_ROWS.to_u64() {
+                    let row: u64 = state.session.origin_row + r_off
+                    let h: f32 = state.session.row_height_px(row)
+                    let rlbl: str = row_labels[r_off]
+                    let row_active: bool = match sel_rng {
+                        .Some(rng) => row >= rng.start_row && row <= rng.end_row
+                        .None => false
+                    }
+                    let rh_st = if row_active { hdr_active_st } else { hdr_st }
+                    let rh_txt_st = if row_active { hdr_active_txt_st } else { hdr_txt_st }
+                    v.row("grid-row-$row", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+                        v.col("row-hdr-$row", ui.Box { w: .Fixed { pt: ROW_HEADER_PX }, h: .Fixed { pt: h }, style: rh_st }) { mut v =>
+                            v.text_box("lbl", rlbl, .Fill, .Fill, rh_txt_st)
+                            v.rect("row-resize-$row", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: handle_st })
+                            v.on_drag { ev => .Some(Msg.RowDrag { row, ev }) }
+                            v.on_input { move ev =>
+                                match ev.kind {
+                                    .Down { clicks, .. } => {
+                                        if clicks >= 2u32 { .Send(.AutofitRow { row }) } else { .Pass }
+                                    }
+                                    _ => .Pass
+                                }
+                            }
+                        }
+                        for c_off in 0..cols_n {
+                            let cell = cells[r_off * cols_n + c_off]
+                            let col: u64 = cell.col
+                            if cell.covered {
+                                continue
+                            }
+                            let w: f32 = state.session.col_width_px(col)
+                            if cell.merge_col_span > 1 {
+                                for span_i in 1..cell.merge_col_span {
+                                    if c_off + span_i < cols_n {
+                                        w += state.session.col_width_px(col + span_i)
+                                    }
+                                }
+                            }
+
+                            // Resolve cell background: explicit fill -> selection -> alternating row zebra
+                            let bg_color: ui.Color = if cell.selected {
+                                match cell.fill {
+                                    .Some(rgb_fill) => ui.Color.mix_srgb(ui.Color.from_rgb(rgb_fill, 1.0), accent, 0.25)
+                                    .None => selected_cell_bg
+                                }
+                            } else if cell.in_selection {
+                                match cell.fill {
+                                    .Some(rgb_fill) => ui.Color.mix_srgb(ui.Color.from_rgb(rgb_fill, 1.0), accent, 0.16)
+                                    .None => selected_cell_bg
+                                }
+                            } else if cell.fill is .Some(rgb_fill) {
+                                ui.Color.from_rgb(rgb_fill, 1.0)
+                            } else if row % 2 == 1 {
+                                alt_row_bg
+                            } else {
+                                canvas_bg
+                            }
+
+                            // Resolve cell border
+                            let (b_color, b_w): (Option<ui.Color>, f32) = if cell.selected {
+                                (.Some(accent), 2.0)
+                            } else if cell.in_selection {
+                                (.Some(accent), 1.0)
+                            } else if cell.border == .All {
+                                (.Some(strong_border), 1.0)
+                            } else if show_grid {
+                                (.Some(grid_line), 1.0)
+                            } else {
+                                (.None, 0.0)
+                            }
+
+                            // Resolve text alignment
+                            let t_align: ui.TextAlign = match cell.alignment {
+                                .Left => .Left
+                                .Center => .Center
+                                .Right => .Right
+                                .General => if cell.numeric { .Right } else { .Left }
+                            }
+
+                            // Resolve text face & size
+                            let t_face: u8 = if cell.bold {
+                                ui.FACE_BOLD
+                            } else if cell.numeric {
+                                ui.FACE_TABULAR_MONO
+                            } else if cell.italic {
+                                ui.FACE_MEDIUM
+                            } else {
+                                ui.FACE_REGULAR
+                            }
+                            let t_size: f32 = cell.font_size ?? 12.0
+
+                            // Resolve text ink color (format color / explicit font / formula magenta / contrast-safe text)
+                            let ink_color: ui.Color = match cell.font {
+                                .Some(rgb_font) => ui.Color.from_rgb(rgb_font, 1.0)
+                                .None => if cell.fill is .Some(rgb_fill) {
+                                    // Ensure readable contrast on light XLSX fills (e.g. yellow/white/pastel backgrounds!)
+                                    if is_light_rgb(rgb_fill) {
+                                        ui.Color.from_rgb(0x111318u32, 1.0)
+                                    } else {
+                                        fg_text
+                                    }
+                                } else if cell.is_formula {
+                                    formula_ink
+                                } else {
+                                    fg_text
+                                }
+                            }
+
+                            let cst = v.style(ui.Style {
+                                bg: .Some(bg_color)
+                                border: b_color
+                                border_w: b_w
+                                pad: ui.Insets.xy(5.0, 1.0)
+                                clip_children: true
+                            })
+                            let tst = v.style(ui.Style {
+                                color: .Some(ink_color)
+                                font: ui.Font.aligned(t_size, t_face, t_align)
+                            })
+                            let a11y_flags: u8 = ui.SELECTABLE | (if cell.selected { ui.SELECTED } else { 0u8 })
+                            let is_freeze_row: bool = frozen_r > 0 && row + 1 == frozen_r
+                            let is_freeze_col: bool = frozen_c > 0 && col + 1 == frozen_c
+                            let has_bottom_rule: bool = cell.border == .Bottom || cell.underline || is_freeze_row
+                            let has_note: bool = !cell.note.is_empty()
+
+                            v.col("cell-$row-$col", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: cst }) { mut v =>
+                                v.on_click(.SelectCell { row, col })
+                                v.on_input { move ev =>
+                                    match ev.kind {
+                                        .Down { clicks, .. } => {
+                                            if clicks >= 2u32 {
+                                                .Send(.CellDoubleClick { row, col })
+                                            } else if ev.mods.shift {
+                                                .Send(.SelectCellExt { row, col, extend: true })
+                                            } else {
+                                                .Pass
+                                            }
+                                        }
+                                        _ => .Pass
+                                    }
+                                }
+                                v.describe(a11y_flags, cell.text)
+                                v.row("inner", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                                    v.text_box("val", cell.text, .Fill, .Fill, tst)
+                                    if has_note {
+                                        v.rect("note-mark", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: note_dot_st })
+                                    }
+                                    if is_freeze_col {
+                                        v.rect("freeze-col", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: freeze_rule_st })
+                                    }
+                                }
+                                if has_bottom_rule {
+                                    v.rect(
+                                        "bot-rule",
+                                        ui.Box {
+                                            w: .Fill
+                                            h: .Fixed { pt: if is_freeze_row { 2.0 } else { 1.0 } }
+                                            style: if is_freeze_row { freeze_rule_st } else { bottom_rule_st }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Attach raw keyboard, type-to-edit text, and scroll wheel handler to the grid container!
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Wheel { dx, dy, precise } => .Send(.GridWheel { dx, dy, precise, shift: ev.mods.shift })
+                    .Key { key, .. } => map_grid_key(key, ev.mods, readonly, page_rows)
+                    .Text { text } => {
+                        if !readonly && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.opt && is_printable_text(text) {
+                            .Send(.BeginEditWith { text })
+                        } else {
+                            .Pass
+                        }
+                    }
+                    _ => .Pass
+                }
+            }
+
+            // 6. Sheet tab bar + selection statistics (+ compact column scroll nudges)
+            let tab_bar_h: f32 = if narrow_bar { 36.0 } else { SHEET_TABS_PX }
+            v.row("sheet-tabs", ui.Box { w: .Fill, h: .Fixed { pt: tab_bar_h }, gap: 5.0, align: .Center, style: tab_bar_st }) { mut v =>
+                for idx in 0..sheet_names.len() {
+                    let name = sheet_names[idx]
+                    let active = idx == state.session.active
+                    let tst = if active { tab_active_st } else { tab_idle_st }
+                    v.button_box("sheet-tab-$idx", name, .Hug, .Fixed { pt: btn_h }, tst, .ActivateSheet { idx })
+                    if active {
+                        v.describe(ui.SELECTED, name)
+                    }
+                }
+                if !state.session.is_browsing() && !readonly {
+                    icon_btn(mut v, "add-sheet-btn", "plus", "Add Sheet", if narrow_bar { 28.0 } else { 24.0 }, btn_h, 11.5, tb_icon_st, .AddSheet)
+                }
+                v.text_box("sel-stats", stats_text, .Fill, .Fixed { pt: 18.0 }, stats_st)
+                if narrow_bar {
+                    icon_btn(mut v, "scroll-col-left", "chevron.left", "Scroll Columns Left", 30.0, btn_h, 12.0, tb_icon_st, .ScrollBy { drow: 0, dcol: -1 })
+                    icon_btn(mut v, "scroll-col-right", "chevron.right", "Scroll Columns Right", 30.0, btn_h, 12.0, tb_icon_st, .ScrollBy { drow: 0, dcol: 1 })
+                }
+            }
+        }
+
+        // 7. Command Palette overlay (`Cmd+Space` / `Cmd+Shift+P`)
+        if state.overlay == .Commands {
+            let cmd_pad_x: f32 = if compact { 12.0 } else if medium { 48.0 } else { 220.0 }
+            let cmd_pad_y: f32 = if compact { 32.0 } else { 72.0 }
+            let cmd_box_w: f32 = if compact {
+                let avail = vp_w - 24.0
+                if avail > 260.0 { avail } else { 260.0 }
+            } else if medium {
+                500.0
+            } else {
+                520.0
+            }
+            let ov_st = v.style(ui.Style {
+                bg: .Some(overlay_backdrop)
+                overlay: true
+                blocks_input: true
+                pad: ui.Insets.xy(cmd_pad_x, cmd_pad_y)
+            })
+            let modal_st = v.style(ui.Style {
+                bg: .Some(panel_bg)
+                border: .Some(accent)
+                border_w: 1.5
+                radius: 10.0
+                corners: .Squircle
+                pad: ui.Insets.all(12.0)
+                shadow_blur: 24.0
+                shadow_dy: 8.0
+                shadow_alpha: 0.45
+            })
+            let item_st = v.style(ui.Style {
+                bg: .Some(header_bg)
+                hover_bg: .Some(btn_active_bg)
+                pressed_bg: .Some(btn_active_bg)
+                border: .Some(grid_line)
+                hover_border: .Some(accent)
+                border_w: 1.0
+                radius: 5.0
+                corners: .Squircle
+                color: .Some(fg_text)
+                font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Left)
+                pad: ui.Insets.xy(10.0, 5.0)
+            })
+            let items = palette_entries(state.command_query)
+            v.col("command-overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, style: ov_st }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .CloseOverlay)
+                v.key(.Space, ui.Mods { cmd: true }, .CloseOverlay)
+                v.key(.Space, ui.Mods { ctrl: true }, .CloseOverlay)
+                v.col("command-box", ui.Box { w: .Fixed { pt: cmd_box_w }, h: .Fixed { pt: 460.0 }, gap: 8.0, style: modal_st }) { mut v =>
+                    v.row("cmd-hdr", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+                        v.text_box("cmd-title", "Spreadsheet Commands", .Fill, .Fixed { pt: 20.0 }, doc_title_st)
+                        v.describe_heading()
+                        v.button_box("cmd-close", "Esc", .Hug, .Fixed { pt: 20.0 }, tb_btn_st, .CloseOverlay)
+                    }
+                    v.field(
+                        "command-input",
+                        "Type to filter commands…",
+                        state.command_query,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field_st },
+                        set_command_query_msg,
+                    )
+                    v.on_key(.Escape, ui.Mods {}, .CloseOverlay)
+                    if !items.is_empty() {
+                        let first_id = items[0].id.clone()
+                        v.on_key(.Enter, ui.Mods {}, .RunPaletteCommand { id: first_id })
+                    }
+                    v.scroll("cmd-list", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: scroll_stretch_st }) { mut v =>
+                        for idx in 0..items.len() {
+                            let item = items[idx]
+                            let caption: str = if item.shortcut.is_empty() {
+                                item.label.clone()
+                            } else {
+                                "${item.label}    [${item.shortcut}]"
+                            }
+                            v.button_box("cmd-item-$idx", caption, .Fill, .Fixed { pt: 28.0 }, item_st, .RunPaletteCommand { id: item.id.clone() })
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. Keyboard Help overlay (`F1`)
+        if state.overlay == .Help {
+            let help_pad_x: f32 = if compact { 12.0 } else if medium { 36.0 } else { 180.0 }
+            let help_pad_y: f32 = if compact { 28.0 } else { 60.0 }
+            let help_box_w: f32 = if compact {
+                let avail = vp_w - 24.0
+                if avail > 260.0 { avail } else { 260.0 }
+            } else if medium {
+                540.0
+            } else {
+                580.0
+            }
+            let help_key_w: f32 = if compact { 128.0 } else { 210.0 }
+            let ov_st = v.style(ui.Style {
+                bg: .Some(overlay_backdrop)
+                overlay: true
+                blocks_input: true
+                pad: ui.Insets.xy(help_pad_x, help_pad_y)
+            })
+            let modal_st = v.style(ui.Style {
+                bg: .Some(panel_bg)
+                border: .Some(accent)
+                border_w: 1.5
+                radius: 10.0
+                corners: .Squircle
+                pad: ui.Insets.all(14.0)
+                shadow_blur: 24.0
+                shadow_dy: 8.0
+                shadow_alpha: 0.45
+            })
+            let key_st = v.style(ui.Style {
+                color: .Some(accent)
+                font: ui.Font.sized(11.5, ui.FACE_MONO)
+            })
+            let desc_st = v.style(ui.Style {
+                color: .Some(fg_text)
+                font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+            })
+            let rows_help: Vec<(str, str)> = [
+                ("Arrows / Shift+Arrows", "Move one cell / extend rectangular selection")
+                ("Cmd+Arrows / Home / End", "Jump to data edge / row edge / Cmd+Home,End sheet edge")
+                ("PageUp / PageDown", "Scroll a screen; Cmd+PageUp/Down switches sheet")
+                ("Scroll wheel / Shift+Wheel", "Scroll rows / horizontal columns")
+                ("Type any character", "Replace selected cell and start editing")
+                ("Enter / F2 / Double-click", "Edit selected cell in formula bar")
+                ("Enter / Shift+Enter (editing)", "Commit draft and move down / up")
+                ("Tab / Shift+Tab (editing)", "Commit draft and move right / left")
+                ("Escape", "Cancel edit or close active bar / overlay")
+                ("Delete / Backspace", "Clear selected cells")
+                ("Cmd+B / Cmd+I / Cmd+U", "Toggle Bold / Italic / Underline")
+                ("Cmd+Z / Cmd+Shift+Z", "Undo / Redo cell edits")
+                ("Cmd+C / Cmd+X / Cmd+V", "Copy / Cut / Paste TSV range")
+                ("Cmd+D / Cmd+R", "Fill down / Fill right")
+                ("Cmd+F / Cmd+G", "Find in sheet / Go to cell or range")
+                ("Cmd+Space / Cmd+Shift+P", "Open command palette")
+                ("Header edge drag / dbl-click", "Resize column or row / autofit size")
+            ]
+            v.col("help-overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, style: ov_st }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .CloseOverlay)
+                v.key(.F { n: 1u8 }, ui.Mods {}, .CloseOverlay)
+                v.col("help-box", ui.Box { w: .Fixed { pt: help_box_w }, h: .Fixed { pt: 480.0 }, gap: 6.0, style: modal_st }) { mut v =>
+                    v.row("help-hdr", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
+                        v.text_box("help-title", "Keyboard Shortcuts", .Fill, .Fixed { pt: 20.0 }, doc_title_st)
+                        v.describe_heading()
+                        v.button_box("help-close", "Close (Esc)", .Hug, .Fixed { pt: 22.0 }, tb_btn_st, .CloseOverlay)
+                    }
+                    v.scroll("help-list", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: scroll_stretch_st }) { mut v =>
+                        for idx in 0..rows_help.len() {
+                            let (k, d) = rows_help[idx]
+                            v.row("help-row-$idx", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, gap: 10.0, align: .Center }) { mut v =>
+                                v.text_box("k", k, .Fixed { pt: help_key_w }, .Fixed { pt: 18.0 }, key_st)
+                                v.text_box("d", d, .Fill, .Fixed { pt: 18.0 }, desc_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_printable_text(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() == 0 { return false }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_light_rgb(rgb: u32) -> bool {
+    let r: u32 = (rgb >> 16u32) & 0xFFu32
+    let g: u32 = (rgb >> 8u32) & 0xFFu32
+    let b: u32 = rgb & 0xFFu32
+    // Perceived luminance > 140/255
+    (r * 299u32 + g * 587u32 + b * 114u32) > 140000u32
+}
+
+/// Pure update function processing every UI message synchronously.
+pub fn on(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .SelectCell { row, col } => {
+            state.editing = false
+            let ev = state.session.select_ext(row, col, false)
+            record_event(mut state, move ev)
+            cmds.focus(grid_id())
+        }
+        .SelectCellExt { row, col, extend } => {
+            state.editing = false
+            let ev = state.session.select_ext(row, col, extend)
+            record_event(mut state, move ev)
+            cmds.focus(grid_id())
+        }
+        .CellDoubleClick { row, col } => {
+            let ev = state.session.select_ext(row, col, false)
+            record_event(mut state, move ev)
+            if !state.session.readonly {
+                state.editing = true
+                cmds.focus(formula_input_id())
+            }
+        }
+        .Navigate { drow, dcol } => {
+            let ev = state.session.navigate_ext(drow, dcol, false)
+            record_event(mut state, move ev)
+        }
+        .NavigateExt { drow, dcol, extend } => {
+            let ev = state.session.navigate_ext(drow, dcol, extend)
+            record_event(mut state, move ev)
+        }
+        .JumpNavigate { drow, dcol, extend } => {
+            let ev = state.session.jump_navigate(drow, dcol, extend)
+            record_event(mut state, move ev)
+        }
+        .NavigateEdge { target, extend } => {
+            let ev = state.session.navigate_edge(target, extend)
+            record_event(mut state, move ev)
+        }
+        .ActivateSheet { idx } => {
+            state.editing = false
+            if state.session.activate_sheet(idx) {
+                state.status_message = ""
+                state.status_is_error = false
+                state.scroll_rows_accum = 0.0
+                state.scroll_cols_accum = 0.0
+                if state.session.selected_a1() is .Some(a1) {
+                    let sheet = state.session.active_sheet_name() ?? "Sheet"
+                    record_event(mut state, UiEvent.SelectionChanged { sheet, a1 })
+                }
+                cmds.focus(grid_id())
+            }
+        }
+        .SwitchSheetDelta { delta } => {
+            let total = state.session.sheet_names().len()
+            if total > 1 {
+                let cur = state.session.active.to_i64()
+                let next = cur + delta
+                if next >= 0 && next < total.to_i64() {
+                    let _ = state.session.activate_sheet(next.to_u64())
+                    state.editing = false
+                    state.status_message = ""
+                    state.status_is_error = false
+                    if state.session.selected_a1() is .Some(a1) {
+                        let sheet = state.session.active_sheet_name() ?? "Sheet"
+                        record_event(mut state, UiEvent.SelectionChanged { sheet, a1 })
+                    }
+                }
+            }
+        }
+        .AddSheet => {
+            if state.session.add_new_sheet() is .Some(err) {
+                record_event(mut state, move err)
+            } else {
+                let name = state.session.active_sheet_name() ?? "Sheet"
+                state.status_message = "Added sheet $name"
+                state.status_is_error = false
+            }
+        }
+        .InsertRows => {
+            if state.session.insert_rows_at_selection() is .Some(err) {
+                record_event(mut state, move err)
+            } else {
+                state.status_message = "Inserted rows"
+                state.status_is_error = false
+            }
+        }
+        .InsertCols => {
+            if state.session.insert_cols_at_selection() is .Some(err) {
+                record_event(mut state, move err)
+            } else {
+                state.status_message = "Inserted columns"
+                state.status_is_error = false
+            }
+        }
+        .SetFormulaDraft { text } => {
+            state.session.set_formula_draft(text)
+        }
+        .FocusFormula => {
+            if !state.session.readonly {
+                state.editing = true
+                cmds.focus(formula_input_id())
+            }
+        }
+        .SetEditing { active } => {
+            if active && state.session.readonly {
+                state.editing = false
+                cmds.focus(grid_id())
+            } else {
+                state.editing = active
+            }
+        }
+        .BeginEdit => {
+            if !state.session.readonly && state.session.selection is .Some(_) {
+                state.editing = true
+                cmds.focus(formula_input_id())
+            }
+        }
+        .BeginEditWith { text } => {
+            if !state.session.readonly && state.session.selection is .Some(_) {
+                state.session.set_formula_draft(text)
+                state.editing = true
+                cmds.focus(formula_input_id())
+            }
+        }
+        .CommitFormula => {
+            let ev = state.session.commit_formula()
+            let ok = !(ev is .CommandFailed { .. })
+            record_event(mut state, move ev)
+            if ok {
+                state.editing = false
+                cmds.focus(grid_id())
+            }
+        }
+        .CommitFormulaAndAdvance { drow, dcol } => {
+            let ev = state.session.commit_formula()
+            let ok = !(ev is .CommandFailed { .. })
+            record_event(mut state, move ev)
+            if ok {
+                state.editing = false
+                if drow != 0 || dcol != 0 {
+                    let nav_ev = state.session.navigate_ext(drow, dcol, false)
+                    record_event(mut state, move nav_ev)
+                }
+                cmds.focus(grid_id())
+            }
+        }
+        .CancelEdit => {
+            if state.overlay != .None {
+                state.overlay = .None
+                cmds.focus(grid_id())
+                return
+            }
+            state.editing = false
+            if state.session.selection is .Some(addr) {
+                let _ = state.session.select_ext(addr.row, addr.col, false)
+            }
+            if state.status_is_error {
+                state.status_message = ""
+                state.status_is_error = false
+            }
+            cmds.focus(grid_id())
+        }
+        .ClearSelection => {
+            let ev = state.session.clear_selection()
+            record_event(mut state, move ev)
+        }
+        .Undo => {
+            if state.session.undo() {
+                state.status_message = "Undone"
+                state.status_is_error = false
+            } else {
+                state.status_message = "Nothing to undo"
+                state.status_is_error = false
+            }
+        }
+        .Redo => {
+            if state.session.redo() {
+                state.status_message = "Redone"
+                state.status_is_error = false
+            } else {
+                state.status_message = "Nothing to redo"
+                state.status_is_error = false
+            }
+        }
+        .CopySelection => {
+            if state.session.copy_selection() is .Some(_) {
+                let lbl = state.session.selection_label()
+                state.status_message = "Copied $lbl"
+                state.status_is_error = false
+            }
+        }
+        .CutSelection => {
+            if state.session.cut_selection() is .Some(_) {
+                let lbl = state.session.selection_label()
+                state.status_message = "Cut $lbl"
+                state.status_is_error = false
+            }
+        }
+        .PasteSelection => {
+            let ev = state.session.paste_tsv("")
+            record_event(mut state, move ev)
+        }
+        .FillDown => {
+            let ev = state.session.fill_down()
+            record_event(mut state, move ev)
+        }
+        .FillRight => {
+            let ev = state.session.fill_right()
+            record_event(mut state, move ev)
+        }
+        .ApplyStyle { patch } => {
+            if state.session.apply_style_patch(patch) is .Some(err) {
+                record_event(mut state, move err)
+            } else if state.status_is_error {
+                state.status_message = ""
+                state.status_is_error = false
+            }
+        }
+        .ToggleMerge => {
+            if state.session.toggle_merge_selection() is .Some(err) {
+                record_event(mut state, move err)
+            } else {
+                state.status_message = "Updated merged range"
+                state.status_is_error = false
+            }
+        }
+        .ToggleFreeze => {
+            if state.session.toggle_freeze_panes() is .Some(err) {
+                record_event(mut state, move err)
+            } else {
+                let (fr, fc) = state.session.frozen_panes()
+                state.status_message = if fr == 0 && fc == 0 {
+                    "Unfroze panes"
+                } else {
+                    "Frozen $fr row(s), $fc column(s)"
+                }
+                state.status_is_error = false
+            }
+        }
+        .ToggleGridLines => {
+            if state.session.toggle_grid_lines() is .Some(err) {
+                record_event(mut state, move err)
+            } else {
+                state.status_message = if state.session.show_grid_lines() {
+                    "Gridlines shown"
+                } else {
+                    "Gridlines hidden"
+                }
+                state.status_is_error = false
+            }
+        }
+        .ApplyCommand { command } => {
+            if state.session.apply_command(command) is .Some(fail_ev) {
+                record_event(mut state, move fail_ev)
+            } else if state.status_is_error {
+                state.status_message = ""
+                state.status_is_error = false
+            }
+        }
+        .ResizeColumn { col, width_px } => {
+            state.session.set_col_width_px(col, width_px)
+        }
+        .ResizeRow { row, height_px } => {
+            state.session.set_row_height_px(row, height_px)
+        }
+        .AutofitColumn { col } => {
+            state.session.autofit_column(col)
+        }
+        .AutofitRow { row } => {
+            state.session.autofit_row(row)
+        }
+        .ColumnDrag { col, ev } => {
+            match ev.kind {
+                .Start => {
+                    state.drag_col_start = state.session.col_width_px(col)
+                }
+                .Move => {
+                    state.session.set_col_width_px(col, state.drag_col_start + ev.dx)
+                }
+                .End => {
+                    state.session.set_col_width_px(col, state.drag_col_start + ev.dx)
+                }
+                .Cancel => ()
+            }
+        }
+        .RowDrag { row, ev } => {
+            match ev.kind {
+                .Start => {
+                    state.drag_row_start = state.session.row_height_px(row)
+                }
+                .Move => {
+                    state.session.set_row_height_px(row, state.drag_row_start + ev.dy)
+                }
+                .End => {
+                    state.session.set_row_height_px(row, state.drag_row_start + ev.dy)
+                }
+                .Cancel => ()
+            }
+        }
+        .ScrollBy { drow, dcol } => {
+            state.session.scroll_by(drow, dcol)
+        }
+        .GridWheel { dx, dy, precise, shift } => {
+            let row_scale: f32 = if precise { 24.0 } else { 1.0 }
+            let col_scale: f32 = if precise { 72.0 } else { 1.0 }
+            let r_delta: f32 = if shift { dx / col_scale } else { dy / row_scale }
+            let c_delta: f32 = if shift { dy / row_scale } else { dx / col_scale }
+            state.scroll_rows_accum += r_delta
+            state.scroll_cols_accum += c_delta
+            let dr: i64 = state.scroll_rows_accum.to_i64()
+            let dc: i64 = state.scroll_cols_accum.to_i64()
+            if dr != 0 || dc != 0 {
+                state.scroll_rows_accum -= dr.to_f32()
+                state.scroll_cols_accum -= dc.to_f32()
+                state.session.scroll_by(dr, dc)
+            }
+        }
+        .OpenOverlay { overlay } => {
+            if state.overlay == overlay {
+                state.overlay = .None
+                cmds.focus(grid_id())
+                return
+            }
+            state.editing = false
+            state.overlay = overlay
+            match overlay {
+                .Find => {
+                    state.find_matches = state.session.find_matches(state.find_query)
+                    state.find_index = 0
+                    cmds.focus(find_input_id())
+                }
+                .GoTo => {
+                    state.goto_query = state.session.selection_label()
+                    cmds.focus(goto_input_id())
+                }
+                .Commands => {
+                    state.command_query = ""
+                    cmds.focus(command_input_id())
+                }
+                .Help => ()
+                .None => { cmds.focus(grid_id()) }
+            }
+        }
+        .CloseOverlay => {
+            state.overlay = .None
+            cmds.focus(grid_id())
+        }
+        .SetFindQuery { text } => {
+            state.find_query = text.clone()
+            state.find_matches = state.session.find_matches(text)
+            state.find_index = 0
+            if !state.find_matches.is_empty() {
+                let m = state.find_matches[0]
+                let _ = state.session.go_to_ref(m.a1)
+            }
+        }
+        .FindStep { delta } => {
+            let n = state.find_matches.len()
+            if n > 0 {
+                let next_i: u64 = if delta >= 0 {
+                    (state.find_index + 1) % n
+                } else if state.find_index == 0 {
+                    n - 1
+                } else {
+                    state.find_index - 1
+                }
+                state.find_index = next_i
+                let m = state.find_matches[next_i]
+                let _ = state.session.go_to_ref(m.a1)
+            }
+        }
+        .SetGoToQuery { text } => {
+            state.goto_query = text.clone()
+        }
+        .SubmitGoTo => {
+            match state.session.go_to_ref(state.goto_query) {
+                .Ok(lbl) => {
+                    state.overlay = .None
+                    state.status_message = "Selected $lbl"
+                    state.status_is_error = false
+                    cmds.focus(grid_id())
+                }
+                .Err(err_msg) => {
+                    state.status_message = err_msg
+                    state.status_is_error = true
+                }
+            }
+        }
+        .SetCommandQuery { text } => {
+            state.command_query = text.clone()
+        }
+        .RunPaletteCommand { id } => {
+            state.overlay = .None
+            let next: Msg = if id == "format.bold" { .ApplyStyle { patch: .ToggleBold } }
+            else if id == "format.italic" { .ApplyStyle { patch: .ToggleItalic } }
+            else if id == "format.underline" { .ApplyStyle { patch: .ToggleUnderline } }
+            else if id == "format.align.left" { .ApplyStyle { patch: .SetAlignment(.Left) } }
+            else if id == "format.align.center" { .ApplyStyle { patch: .SetAlignment(.Center) } }
+            else if id == "format.align.right" { .ApplyStyle { patch: .SetAlignment(.Right) } }
+            else if id == "format.num.general" { .ApplyStyle { patch: .SetNumberFormat("") } }
+            else if id == "format.num.decimal" { .ApplyStyle { patch: .SetNumberFormat("#,##0.00") } }
+            else if id == "format.num.currency" { .ApplyStyle { patch: .SetNumberFormat("$#,##0.00") } }
+            else if id == "format.num.percent" { .ApplyStyle { patch: .SetNumberFormat("0.0%") } }
+            else if id == "format.num.date" { .ApplyStyle { patch: .SetNumberFormat("yyyy-mm-dd") } }
+            else if id == "format.num.sci" { .ApplyStyle { patch: .SetNumberFormat("0.00E+00") } }
+            else if id == "format.border" { .ApplyStyle { patch: .CycleBorder } }
+            else if id == "format.merge" { .ToggleMerge }
+            else if id == "format.clear" { .ApplyStyle { patch: .ClearFormatting } }
+            else if id == "edit.undo" { .Undo }
+            else if id == "edit.redo" { .Redo }
+            else if id == "edit.copy" { .CopySelection }
+            else if id == "edit.cut" { .CutSelection }
+            else if id == "edit.paste" { .PasteSelection }
+            else if id == "edit.clear" { .ClearSelection }
+            else if id == "edit.fill_down" { .FillDown }
+            else if id == "edit.fill_right" { .FillRight }
+            else if id == "edit.find" { .OpenOverlay { overlay: .Find } }
+            else if id == "edit.goto" { .OpenOverlay { overlay: .GoTo } }
+            else if id == "view.freeze" { .ToggleFreeze }
+            else if id == "view.gridlines" { .ToggleGridLines }
+            else if id == "sheet.add" { .AddSheet }
+            else if id == "sheet.insert_rows" { .InsertRows }
+            else if id == "sheet.insert_cols" { .InsertCols }
+            else if id == "file.open" { .OpenFileDialog }
+            else if id == "file.export_xlsx" { .ExportXlsxDialog }
+            else if id == "help.keyboard" { .OpenOverlay { overlay: .Help } }
+            else { .Noop }
+            cmds.send(move next)
+            cmds.focus(grid_id())
+        }
+        .OpenFileDialog | .ExportXlsxDialog => {
+            state.status_message = "File dialogs require the desktop host"
+            state.status_is_error = false
+        }
+        .ClearStatus => {
+            state.status_message = ""
+            state.status_is_error = false
+        }
+        .Noop => ()
+    }
+}
+
+/// Desktop update handler extending `on` with native file open/export dialogs via `ui.desktop.Host`.
+pub fn on_desktop(
+    mut state: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { ui.desktop.Host, std.sys.Fs, omasheets.store.EventStoreBackend } {
+    match move msg {
+        .OpenFileDialog => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Open Spreadsheet")
+                prompt: .Some("Open")
+                allowed_extensions: ["xlsx", "omasheets"]
+            }
+            match (try ui.desktop.open_files(opts)) {
+                .Ok(.Some(paths)) => {
+                    if paths.is_empty() { return }
+                    let path: str = paths[0].clone()
+                    let loaded: Result<SpreadsheetSession, LoadError> = if path.ends_with(".omasheets") {
+                        try SpreadsheetSession.open_omasheets(path)
+                    } else {
+                        try SpreadsheetSession.open_xlsx(path)
+                    }
+                    match move loaded {
+                        .Ok(sess) => {
+                            state.session = move sess
+                            state.editing = false
+                            state.overlay = .None
+                            state.find_matches = []
+                            state.status_message = "Opened $path"
+                            state.status_is_error = false
+                            cmds.focus(grid_id())
+                        }
+                        .Err(err) => {
+                            state.status_message = "Could not open $path: ${err.message()}"
+                            state.status_is_error = true
+                        }
+                    }
+                }
+                .Ok(.None) => ()
+                .Err(err) => {
+                    state.status_message = "Open dialog failed: ${std.text.show(err)}"
+                    state.status_is_error = true
+                }
+            }
+        }
+        .ExportXlsxDialog => {
+            let default_file: str = "${state.session.workbook_name()}.xlsx"
+            let opts = ui.desktop.SaveFileOptions {
+                title: .Some("Export Workbook as XLSX")
+                prompt: .Some("Export")
+                default_name: .Some(move default_file)
+                allowed_extensions: ["xlsx"]
+            }
+            match (try ui.desktop.save_file(opts)) {
+                .Ok(.Some(path)) => {
+                    match (try state.session.export_xlsx_bytes()) {
+                        .Ok(raw) => {
+                            match (try std.sys.Fs.write(path, raw)) {
+                                .Ok(_) => {
+                                    state.status_message = "Exported $path"
+                                    state.status_is_error = false
+                                }
+                                .Err(io_err) => {
+                                    state.status_message = "Export write failed: ${std.text.show(io_err)}"
+                                    state.status_is_error = true
+                                }
+                            }
+                        }
+                        .Err(exp_err) => {
+                            state.status_message = "Export failed: ${std.text.show(exp_err)}"
+                            state.status_is_error = true
+                        }
+                    }
+                }
+                .Ok(.None) => ()
+                .Err(err) => {
+                    state.status_message = "Save dialog failed: ${std.text.show(err)}"
+                    state.status_is_error = true
+                }
+            }
+        }
+        other => on(mut state, move other, mut cmds)
+    }
+}
+
+impl ui.App<Msg> for AppState {
+    fn draw(s: AppState, mut v: ui.View<Msg>) {
+        draw(s, mut v)
+    }
+    fn on(mut s: AppState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        let owned = msg.clone()
+        on(mut s, move owned, mut cmds)
+    }
+}
+
+priv fn blank_with_error(message: str) -> AppState {
+    let state = AppState.open_blank("Workbook") catch {
+        open_err => return empty_error_state("$message (${open_err.message()})")
+    }
+    state.status_message = message.clone()
+    state.status_is_error = true
+    move state
+}
+
+priv fn open_initial_state() -> AppState needs { std.sys.Env, std.sys.Fs, omasheets.store.EventStoreBackend } {
+    let args = std.os.args()
+    let readonly: bool = false
+    let target_path: Option<str> = .None
+    for arg in args {
+        if arg == "--readonly" {
+            readonly = true
+        } else if target_path is .None {
+            target_path = .Some(arg.clone())
+        }
+    }
+    let state = if target_path is .Some(path) {
+        if path.ends_with(".omasheets") {
+            match (try SpreadsheetSession.open_omasheets(path)) {
+                .Ok(sess) => AppState.new(move sess)
+                .Err(err) => blank_with_error("Could not open $path: ${err.message()}")
+            }
+        } else if path.ends_with(".xlsx") {
+            match (try SpreadsheetSession.open_xlsx(path)) {
+                .Ok(sess) => AppState.new(move sess)
+                .Err(err) => blank_with_error("Could not open $path: ${err.message()}")
+            }
+        } else {
+            match (try std.sys.Fs.read(path)) {
+                .Ok(raw) => {
+                    if raw.len() >= 15 && raw[0] == 'S' && raw[1] == 'Q' && raw[2] == 'L' {
+                        match (try SpreadsheetSession.open_omasheets(path)) {
+                            .Ok(sess) => AppState.new(move sess)
+                            .Err(err) => blank_with_error("Could not open $path: ${err.message()}")
+                        }
+                    } else if raw.len() >= 2 && raw[0] == 'P' && raw[1] == 'K' {
+                        match (try SpreadsheetSession.open_xlsx_bytes(raw.view_of(), path)) {
+                            .Ok(sess) => AppState.new(move sess)
+                            .Err(err) => blank_with_error("Could not open $path: ${err.message()}")
+                        }
+                    } else {
+                        blank_with_error("Unsupported file format: $path")
+                    }
+                }
+                .Err(io_err) => blank_with_error("Could not read $path: ${std.text.show(io_err)}")
+            }
+        }
+    } else {
+        AppState.open_blank("Workbook") catch { err => empty_error_state(err.message()) }
+    }
+    if readonly {
+        state.session.set_readonly(true)
+    }
+    move state
+}
+
+priv fn empty_error_state(message: str) -> AppState {
+    let doc = omasheets.core.Document.empty(omasheets.core.DocumentId.from_seed("Workbook"))
+    let sess = SpreadsheetSession {
+        document: move doc
+        actor: omasheets.core.Actor.new(.Human, "host")
+        clock: 1
+        active: 0
+        selection: .None
+        anchor: .None
+        origin_row: 0
+        origin_col: 0
+        fit_rows: VISIBLE_ROWS
+        fit_columns: VISIBLE_COLUMNS
+        formula_draft: ""
+        readonly: false
+        browse: .None
+        native: .None
+        col_px: Map.new()
+        row_px: Map.new()
+        undo_stack: []
+        redo_stack: []
+        clipboard_tsv: ""
+        events: []
+    }
+    let st = AppState.new(move sess)
+    st.status_message = message.clone()
+    st.status_is_error = true
+    move st
+}
+
+/// Standalone `omasheets-view` desktop binary entrypoint.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.desktop.DesktopSys } {
+        provide { omasheets.store.EventStoreBackend.Bsqlite, ui.desktop.Host.Live } {
+            let state = open_initial_state()
+            provide { ui.WindowHost } {
+                ui.app.run("OmaSheets", 1280.0, 820.0, move state, draw, on_desktop)
+            }
+        }
+    }
+}

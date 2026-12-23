@@ -1,0 +1,578 @@
+/// Lexical XML scanning, OPC relationship helpers, and SpreadsheetML part parsers.
+namespace omasheets.xlsx
+
+pub const MAX_WORKBOOK_PART_BYTES: u64 = 4 * 1024 * 1024
+
+pub struct PackageRelationship {
+    pub id: str
+    pub kind: str
+    pub target: str
+}
+
+priv fn is_xml_tag_delim(b: u8) -> bool {
+    b == ' ' || b == '>' || b == '/' || b == '\n' || b == '\r' || b == '\t'
+}
+
+priv fn parse_hex_u32(s: view str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8 { return .None }
+    let acc: u32 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+pub fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+pub fn opt_parse_u32(s: str) -> Option<u32> { try std.num.parse_u32(s) }
+pub fn opt_parse_u64(s: str) -> Option<u64> { try std.num.parse_u64(s) }
+pub fn opt_parse_i64(s: str) -> Option<i64> { try std.num.parse_i64(s) }
+
+priv fn write_utf8_cp_buf(mut buf: [u8], pos: u64, cp: u32) -> u64 {
+    if cp <= 0x7F {
+        buf[pos] = cp.to_u8()
+        pos + 1
+    } else if cp <= 0x7FF {
+        buf[pos] = (0xC0 | (cp >> 6)).to_u8()
+        buf[pos + 1] = (0x80 | (cp & 0x3F)).to_u8()
+        pos + 2
+    } else if cp <= 0xFFFF {
+        buf[pos] = (0xE0 | (cp >> 12)).to_u8()
+        buf[pos + 1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
+        buf[pos + 2] = (0x80 | (cp & 0x3F)).to_u8()
+        pos + 3
+    } else if cp <= 0x10FFFF {
+        buf[pos] = (0xF0 | (cp >> 18)).to_u8()
+        buf[pos + 1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8()
+        buf[pos + 2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
+        buf[pos + 3] = (0x80 | (cp & 0x3F)).to_u8()
+        pos + 4
+    } else {
+        pos
+    }
+}
+
+/// Decodes XML character/entity references using a scoped `std.mem.Arena` scratch buffer.
+pub fn unescape_xml(text: str) -> str {
+    if !text.contains("&") {
+        return text.clone()
+    }
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    provide { std.mem.Arena } {
+        let scratch: [u8] = std.slice.new<u8>(n, 0u8)
+        let w: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            if bytes[i] != '&' {
+                scratch[w] = bytes[i]
+                w += 1
+                i += 1
+                continue
+            }
+            let lim: u64 = if i + 12 < n { i + 12 } else { n }
+            let semi: Option<u64> = for j in (i + 1)..lim {
+                if bytes[j] == ';' { break .Some(j) }
+            } else { .None }
+            let .Some(end) = semi else {
+                scratch[w] = '&'
+                w += 1
+                i += 1
+                continue
+            }
+            let entity: view str = text[i + 1..end]
+            let decoded: Option<u32> = if entity == "amp" {
+                .Some(38u32)
+            } else if entity == "lt" {
+                .Some(60u32)
+            } else if entity == "gt" {
+                .Some(62u32)
+            } else if entity == "quot" {
+                .Some(34u32)
+            } else if entity == "apos" {
+                .Some(39u32)
+            } else if entity.len() >= 2 && entity.byte(0) == '#' {
+                if entity.len() >= 3 && (entity.byte(1) == 'x' || entity.byte(1) == 'X') {
+                    parse_hex_u32(entity[2..entity.len()])
+                } else {
+                    let sub: str = entity[1..entity.len()].clone()
+                    opt_parse_u32(sub)
+                }
+            } else {
+                .None
+            }
+            match decoded {
+                .Some(cp) => {
+                    if cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) {
+                        w = write_utf8_cp_buf(mut scratch, w, cp)
+                        i = end + 1
+                    } else {
+                        scratch[w] = '&'
+                        w += 1
+                        i += 1
+                    }
+                }
+                .None => {
+                    scratch[w] = '&'
+                    w += 1
+                    i += 1
+                }
+            }
+        }
+        (try std.text.from_utf8_slice(scratch[0..w])).ok() ?? text.clone()
+    }
+}
+
+pub fn xml_escape(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\'' { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn attribute(tag: str, name: str) -> Option<str> {
+    let needle: str = " $name=\""
+    let pos: u64 = (try tag.find(needle)).ok() ?? {
+        // Also allow attribute at position 0 (after scan_elements stripped `<tag`)
+        let alt: str = "$name=\""
+        if tag.starts_with(alt) {
+            let s: u64 = alt.len()
+            let e: u64 = (try tag.find_from("\"", s)).ok() ?? return .None
+            return .Some(unescape_xml(tag[s..e].clone()))
+        }
+        return .None
+    }
+    let start: u64 = pos + needle.len()
+    let end: u64 = (try tag.find_from("\"", start)).ok() ?? return .None
+    .Some(unescape_xml(tag[start..end].clone()))
+}
+
+pub fn attribute_values(xml_text: str, name: str) -> Vec<str> {
+    let needle: str = "$name=\""
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < xml_text.len() {
+        let .Ok(found) = (try xml_text.find_from(needle, pos)) else { break }
+        let start: u64 = found + needle.len()
+        let .Ok(end) = (try xml_text.find_from("\"", start)) else { break }
+        out.push(xml_text[start..end].clone())
+        pos = end + 1
+    }
+    move out
+}
+
+pub fn xml_text_element(xml_text: str, tag: str) -> Option<str> {
+    let open: str = "<$tag"
+    let close: str = "</$tag>"
+    let pos: u64 = 0
+    while pos < xml_text.len() {
+        let .Ok(start) = (try xml_text.find_from(open, pos)) else { return .None }
+        let after_idx: u64 = start + open.len()
+        if after_idx >= xml_text.len() || !is_xml_tag_delim(xml_text.byte(after_idx)) {
+            pos = after_idx
+            continue
+        }
+        let .Ok(tag_end) = (try xml_text.find_from(">", after_idx)) else { return .None }
+        let tag_body: view str = xml_text[after_idx..tag_end]
+        let trimmed_end: str = tag_body.to_owned().trim()
+        if trimmed_end.ends_with("/") {
+            return .Some("")
+        }
+        let content_start: u64 = tag_end + 1
+        let .Ok(close_pos) = (try xml_text.find_from(close, content_start)) else { return .None }
+        return .Some(unescape_xml(xml_text[content_start..close_pos].clone()))
+    }
+    .None
+}
+
+pub fn scan_elements(xml_text: str, tag: str, visit: (str, str) -> ()) {
+    let open: str = "<$tag"
+    let close: str = "</$tag>"
+    let pos: u64 = 0
+    while pos < xml_text.len() {
+        let .Ok(start) = (try xml_text.find_from(open, pos)) else { break }
+        let after_idx: u64 = start + open.len()
+        if after_idx >= xml_text.len() || !is_xml_tag_delim(xml_text.byte(after_idx)) {
+            pos = after_idx
+            continue
+        }
+        let .Ok(tag_end) = (try xml_text.find_from(">", after_idx)) else { break }
+        let start_tag: str = xml_text[after_idx..tag_end].clone()
+        let trimmed: str = start_tag.trim()
+        if trimmed.ends_with("/") {
+            visit(start_tag, "")
+            pos = tag_end + 1
+            continue
+        }
+        let content_start: u64 = tag_end + 1
+        let .Ok(close_pos) = (try xml_text.find_from(close, content_start)) else { break }
+        let body: str = xml_text[content_start..close_pos].clone()
+        visit(start_tag, body)
+        pos = close_pos + close.len()
+    }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+pub fn scan_top_level(xml_text: str, visit: (str, str, str) -> ()) {
+    let pos: u64 = 0
+    while pos < xml_text.len() {
+        let .Ok(start) = (try xml_text.find_from("<", pos)) else { break }
+        let after_idx: u64 = start + 1
+        if after_idx >= xml_text.len() { break }
+        let first: u8 = xml_text.byte(after_idx)
+        if first == '/' || first == '!' || first == '?' {
+            pos = after_idx
+            continue
+        }
+        let name_end: u64 = after_idx
+        while name_end < xml_text.len() && is_ascii_alnum(xml_text.byte(name_end)) {
+            name_end += 1
+        }
+        if name_end == after_idx {
+            pos = after_idx
+            continue
+        }
+        let name: str = xml_text[after_idx..name_end].clone()
+        if name_end < xml_text.len() && xml_text.byte(name_end) == ':' {
+            let .Ok(tag_end) = (try xml_text.find_from(">", name_end)) else { break }
+            pos = tag_end + 1
+            continue
+        }
+        if name_end < xml_text.len() && !is_xml_tag_delim(xml_text.byte(name_end)) {
+            pos = after_idx
+            continue
+        }
+        let .Ok(tag_end) = (try xml_text.find_from(">", name_end)) else { break }
+        let start_tag: str = xml_text[name_end..tag_end].clone()
+        if start_tag.trim().ends_with("/") {
+            visit(name, start_tag, "")
+            pos = tag_end + 1
+            continue
+        }
+        let content_start: u64 = tag_end + 1
+        let close: str = "</$name>"
+        let .Ok(close_pos) = (try xml_text.find_from(close, content_start)) else { break }
+        let body: str = xml_text[content_start..close_pos].clone()
+        visit(name, start_tag, body)
+        pos = close_pos + close.len()
+    }
+}
+
+pub fn parse_relationships(xml_text: str) -> Vec<PackageRelationship> {
+    let out: Vec<PackageRelationship> = []
+    scan_elements(xml_text, "Relationship") { tag, _ =>
+        let .Some(id) = attribute(tag, "Id") else { return }
+        let .Some(target) = attribute(tag, "Target") else { return }
+        let kind: str = attribute(tag, "Type") ?? ""
+        out.push(PackageRelationship { id, kind, target })
+    }
+    move out
+}
+
+pub fn resolve_package_part(source_part: str, target_in: str) -> str {
+    let target: str = target_in.replace("\\", "/")
+    if target.starts_with("/") {
+        let i: u64 = 0
+        while i < target.len() && target.byte(i) == '/' { i += 1 }
+        return target[i..target.len()].clone()
+    }
+    let dir: str = ""
+    let last_slash: Option<u64> = .None
+    for i in 0..source_part.len() {
+        if source_part.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    if last_slash is .Some(idx) { dir = source_part[0..idx].clone() }
+    let parts: Vec<str> = []
+    if !dir.is_empty() {
+        for seg in dir.split("/") {
+            if !seg.is_empty() { parts.push(seg.clone()) }
+        }
+    }
+    for seg in target.split("/") {
+        if seg.is_empty() || seg == "." {
+            // skip
+        } else if seg == ".." {
+            if !parts.is_empty() {
+                if (try parts.pop()) is .Err(_) {}
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+pub fn package_rels_path(part: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..part.len() {
+        if part.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(idx) => {
+            let dir: view str = part[0..idx]
+            let name: view str = part[idx + 1..part.len()]
+            "$dir/_rels/$name.rels"
+        }
+        .None => "_rels/$part.rels"
+    }
+}
+
+pub fn parse_cell_reference(reference: str) -> Option<(u32, u32)> {
+    let clean: str = omasheets.calc.ascii_upper(reference.replace("$", ""))
+    let split: Option<u64> = .None
+    for i in 0..clean.len() {
+        let b: u8 = clean.byte(i)
+        if b >= '0' && b <= '9' {
+            split = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = split else { return .None }
+    if pos == 0 || pos >= clean.len() { return .None }
+    let col_part: view str = clean[0..pos]
+    let row_part: view str = clean[pos..clean.len()]
+    let col: u64 = 0
+    for i in 0..col_part.len() {
+        let b: u8 = col_part.byte(i)
+        if b < 'A' || b > 'Z' { return .None }
+        col = col * 26 + (b - 'A').to_u64() + 1
+        if col > 16_384 { return .None }
+    }
+    for i in 0..row_part.len() {
+        let b: u8 = row_part.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let row: u32 = opt_parse_u32(row_part.to_owned()) ?? return .None
+    if row == 0 || row > 1_048_576 { return .None }
+    .Some((row - 1, (col - 1).to_u32()))
+}
+
+pub fn parse_area(reference: str) -> Option<(u32, u32, u32, u32)> {
+    let parts = reference.split(":")
+    let start_s: str = if parts.len() >= 1 { parts[0].clone() } else { return .None }
+    let end_s: str = if parts.len() >= 2 { parts[1].clone() } else { start_s.clone() }
+    let .Some(p0) = parse_cell_reference(start_s) else { return .None }
+    let .Some(p1) = parse_cell_reference(end_s) else { return .None }
+    let r0: u32 = if p0.0 < p1.0 { p0.0 } else { p1.0 }
+    let c0: u32 = if p0.1 < p1.1 { p0.1 } else { p1.1 }
+    let r1: u32 = if p0.0 > p1.0 { p0.0 } else { p1.0 }
+    let c1: u32 = if p0.1 > p1.1 { p0.1 } else { p1.1 }
+    .Some((r0, c0, r1, c1))
+}
+
+pub fn sheet_relationship_ids(workbook_xml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    scan_elements(workbook_xml, "sheet") { tag, _ =>
+        if attribute(tag, "r:id") is .Some(id) {
+            out.push(move id)
+        } else if attribute(tag, "id") is .Some(id) {
+            out.push(move id)
+        }
+    }
+    move out
+}
+
+pub fn drop_dangling_sheets(workbook_xml: str, known_ids: Set<str>) -> (str, Vec<str>) {
+    let out = std.bytes.Bytes.with_capacity(workbook_xml.len())
+    let skipped: Vec<str> = []
+    let pos: u64 = 0
+    while pos < workbook_xml.len() {
+        let .Ok(start) = (try workbook_xml.find_from("<sheet ", pos)) else { break }
+        let .Ok(end_rel) = (try workbook_xml.find_from("/>", start)) else { break }
+        let elem_end: u64 = end_rel + 2
+        let element: str = workbook_xml[start..elem_end]
+        let ids = attribute_values(element, "r:id")
+        let dangling: bool = if ids.len() == 0 {
+            true
+        } else {
+            ids[0].is_empty() || !known_ids.contains(ids[0])
+        }
+        out.push_str(workbook_xml[pos..start])
+        if dangling {
+            let names = attribute_values(element, "name")
+            skipped.push(if names.len() > 0 { unescape_xml(names[0].clone()) } else { "" })
+        } else {
+            out.push_str(element)
+        }
+        pos = elem_end
+    }
+    out.push_str(workbook_xml[pos..workbook_xml.len()])
+    (out.to_str() ?? workbook_xml.clone(), move skipped)
+}
+
+pub fn parse_defined_names(workbook_xml: str) -> Vec<DefinedName> {
+    let sheets: Vec<str> = []
+    let pos: u64 = 0
+    while pos < workbook_xml.len() {
+        let .Ok(start) = (try workbook_xml.find_from("<sheet ", pos)) else { break }
+        let .Ok(end) = (try workbook_xml.find_from(">", start)) else { break }
+        let elem: str = workbook_xml[start..end]
+        if attribute(elem, "name") is .Some(n) { sheets.push(move n) }
+        pos = end + 1
+    }
+    let names: Vec<DefinedName> = []
+    pos = 0
+    while pos < workbook_xml.len() {
+        let .Ok(start) = (try workbook_xml.find_from("<definedName ", pos)) else { break }
+        let .Ok(tag_end) = (try workbook_xml.find_from(">", start)) else { break }
+        let tag: str = workbook_xml[start..tag_end]
+        let self_closing: bool = tag.ends_with("/")
+        let body_start: u64 = tag_end + 1
+        let def_str: str = ""
+        let next_pos: u64 = body_start
+        if !self_closing {
+            let .Ok(close_pos) = (try workbook_xml.find_from("</definedName>", body_start)) else { break }
+            def_str = unescape_xml(workbook_xml[body_start..close_pos].clone())
+            next_pos = close_pos + 14
+        }
+        pos = next_pos
+        let .Some(name) = attribute(tag, "name") else { continue }
+        let scope: Option<str> = match attribute(tag, "localSheetId") {
+            .None => .None
+            .Some(idx_s) => match opt_parse_u64(idx_s) {
+                .Some(idx) => if idx < sheets.len() { .Some(sheets[idx].clone()) } else { continue }
+                .None => continue
+            }
+        }
+        names.push(DefinedName { sheet: move scope, name: move name, definition: move def_str })
+    }
+    move names
+}
+
+pub fn parse_table(xml_text: str, sheet: u32) -> Option<omasheets.calc.StructuredTable> {
+    let parsed: Option<omasheets.calc.StructuredTable> = .None
+    scan_elements(xml_text, "table") { tag, body =>
+        let name_opt: Option<str> = match attribute(tag, "name") {
+            .Some(n) => .Some(move n)
+            .None => attribute(tag, "displayName")
+        }
+        let .Some(name) = move name_opt else { return }
+        let .Some(ref_s) = attribute(tag, "ref") else { return }
+        let .Some(area) = parse_area(ref_s) else { return }
+        let row0: u32 = area.0
+        let col0: u32 = area.1
+        let row1: u32 = area.2
+        let header_count: u32 = match attribute(tag, "headerRowCount") {
+            .Some(s) => opt_parse_u32(s) ?? 1
+            .None => 1
+        }
+        let totals_count: u32 = match attribute(tag, "totalsRowCount") {
+            .Some(s) => opt_parse_u32(s) ?? 0
+            .None => 0
+        }
+        let columns: Vec<omasheets.calc.StructuredColumn> = []
+        scan_elements(body, "tableColumn") { col_tag, _ =>
+            if attribute(col_tag, "name") is .Some(col_name) {
+                let col: u32 = col0 + columns.len().to_u32()
+                columns.push(omasheets.calc.StructuredColumn { name: move col_name, column: col })
+            }
+        }
+        if columns.len() == 0 { return }
+        let header_row: Option<u32> = if header_count > 0 { .Some(row0) } else { .None }
+        let totals_row: Option<u32> = if totals_count > 0 { .Some(row1) } else { .None }
+        let first_data: u32 = row0 + header_count
+        let last_data: u32 = if row1 >= totals_count { row1 - totals_count } else { 0 }
+        let rows: Vec<u32> = []
+        if first_data <= last_data && row1 >= totals_count {
+            for r in first_data..=last_data { rows.push(r) }
+        }
+        parsed = .Some(omasheets.calc.StructuredTable {
+            name: move name
+            sheet
+            header_row
+            totals_row
+            rows: move rows
+            columns: move columns
+        })
+    }
+    move parsed
+}
+
+@derive(Copy)
+pub struct ArrayAnchor {
+    pub row: u32
+    pub column: u32
+    pub rows: u64
+    pub columns: u64
+}
+
+pub fn array_anchors(xml_text: str) -> Vec<ArrayAnchor> {
+    let out: Vec<ArrayAnchor> = []
+    scan_elements(xml_text, "c") { tag, body =>
+        let .Some(ref_s) = attribute(tag, "r") else { return }
+        let .Some(pos) = parse_cell_reference(ref_s) else { return }
+        scan_elements(body, "f") { ftag, _ =>
+            let .Some(ty) = attribute(ftag, "t") else { return }
+            if ty != "array" { return }
+            let .Some(span) = attribute(ftag, "ref") else { return }
+            let .Some(area) = parse_area(span) else { return }
+            if area.0 != pos.0 || area.1 != pos.1 || area.2 < area.0 || area.3 < area.1 { return }
+            out.push(ArrayAnchor {
+                row: pos.0
+                column: pos.1
+                rows: (area.2 - area.0 + 1).to_u64()
+                columns: (area.3 - area.1 + 1).to_u64()
+            })
+        }
+    }
+    move out
+}
+
+pub fn read_zip_text(archive: zip.Archive, opts: zip.Options, name: str) -> Option<str> {
+    let idx: u64 = find_archive_part(archive, name) ?? return .None
+    let entries = archive.entries()
+    if entries[idx].uncompressed_size > MAX_WORKBOOK_PART_BYTES { return .None }
+    let bytes: Vec<u8> = (try archive.bytes_at(idx, opts)).ok() ?? return .None
+    if bytes.len() > MAX_WORKBOOK_PART_BYTES { return .None }
+    let utf8: Vec<u8> = calamine.normalize_xml_utf8(bytes.view_of())
+    (try std.text.from_utf8(utf8)).ok()
+}
+
+pub fn find_archive_part(archive: zip.Archive, name: str) -> Option<u64> {
+    if archive.find(name) is .Some(idx) { return .Some(idx) }
+    let norm: str = name.replace("\\", "/")
+    if norm.starts_with("/") { norm = norm[1..norm.len()].clone() }
+    if archive.find(norm) is .Some(idx) { return .Some(idx) }
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let ep: str = entries[i].path.replace("\\", "/")
+        if omasheets.calc.eq_ascii_ci(ep, norm) { return .Some(i) }
+    }
+    .None
+}

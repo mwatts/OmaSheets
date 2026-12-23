@@ -9,3 +9,4 @@ dist-native/
 target/
 .cargo/config.toml
 .agent-fleet/
+.blood/

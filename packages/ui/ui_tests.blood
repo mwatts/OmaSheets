@@ -1,0 +1,873 @@
+/// Unit and headless `pkg/ui` integration tests for `packages/ui`.
+namespace omasheets.ui.tests
+
+// ---------------------------------------------------------------------------
+// Headless pkg/ui test helpers
+// ---------------------------------------------------------------------------
+
+priv fn cell_id(row: u64, col: u64) -> ui.Id {
+    omasheets.ui.workspace_root_id()
+        .child("grid")
+        .child("grid-row-$row")
+        .child("cell-$row-$col")
+}
+
+priv fn sheet_tab_id(idx: u64) -> ui.Id {
+    omasheets.ui.workspace_root_id()
+        .child("sheet-tabs")
+        .child("sheet-tab-$idx")
+}
+
+priv fn col_resize_id(col: u64) -> ui.Id {
+    omasheets.ui.workspace_root_id()
+        .child("grid")
+        .child("col-headers")
+        .child("col-hdr-$col")
+        .child("col-resize-$col")
+}
+
+priv fn toolbar_id(name: str) -> ui.Id {
+    omasheets.ui.workspace_root_id()
+        .child("format-toolbar")
+        .child(name)
+}
+
+priv fn on_step(
+    mut state: omasheets.ui.AppState,
+    move msg: omasheets.ui.Msg,
+    move cmds: ui.Cmds<omasheets.ui.Msg>,
+) -> ui.Cmds<omasheets.ui.Msg> {
+    omasheets.ui.on(mut state, move msg, mut cmds)
+    cmds
+}
+
+priv fn step_headless(
+    mut w: ui.Scene<omasheets.ui.Msg>,
+    app: omasheets.ui.AppState,
+    mut sh: ui.Window,
+) {
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, omasheets.ui.draw)
+}
+
+priv fn rect_of(w: ui.Scene<omasheets.ui.Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(ix) = w.slab.shown.find(id) else {
+        assert false
+        return ui.Rect.zero()
+    }
+    w.slab.shown.presented[ix]
+}
+
+priv fn click_id(
+    mut w: ui.Scene<omasheets.ui.Msg>,
+    mut app: omasheets.ui.AppState,
+    id: ui.Id,
+) {
+    let r = rect_of(w, id)
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut app, .Move { x, y }, omasheets.ui.draw, on_step)
+    w.input_with(mut app, .Down { x, y }, omasheets.ui.draw, on_step)
+    w.input_with(mut app, .Up { x, y }, omasheets.ui.draw, on_step)
+}
+
+priv fn type_formula_and_enter(
+    mut w: ui.Scene<omasheets.ui.Msg>,
+    mut app: omasheets.ui.AppState,
+    mut sh: ui.Window,
+    text: str,
+) {
+    let fid = omasheets.ui.formula_input_id()
+    w.input_with(mut app, .Focus { id: fid }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    let cur_len = app.session.formula_draft.len()
+    let change = ui.FieldChange {
+        operation: .Paste
+        selection: ui.FieldSelection { anchor: 0u64, caret: cur_len }
+        text: text.clone()
+    }
+    let edited = w.edit_field_with(mut app, fid, change, omasheets.ui.draw, on_step)
+    assert edited
+    step_headless(mut w, app, mut sh)
+    w.input_with(
+        mut app,
+        .Key { key: .Enter, mods: ui.Mods {} },
+        omasheets.ui.draw,
+        on_step,
+    )
+    step_headless(mut w, app, mut sh)
+}
+
+priv fn visible_cell(session: omasheets.ui.SpreadsheetSession, row: u64, col: u64) -> Option<omasheets.ui.VisibleCell> {
+    for c in session.visible_cells() {
+        if c.row == row && c.col == col {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn visible_text(session: omasheets.ui.SpreadsheetSession, row: u64, col: u64) -> str {
+    match visible_cell(session, row, col) {
+        .Some(c) => c.text.clone()
+        .None => ""
+    }
+}
+
+priv fn build_styled_xlsx_bytes() -> Vec<u8> {
+    let w = zip.Archive.new()
+    let ct = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+          <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+          <Default Extension="xml" ContentType="application/xml"/>
+          <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+          <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+          <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+        </Types>
+        """
+    let root_rels = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+        </Relationships>
+        """
+    let wb = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <sheets><sheet name="Styled" sheetId="1" r:id="rId1"/></sheets>
+        </workbook>
+        """
+    let wb_rels = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+          <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+        </Relationships>
+        """
+    let styles = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <numFmts count="2">
+            <numFmt numFmtId="164" formatCode="$#,##0.00_);[Red]($#,##0.00)"/>
+            <numFmt numFmtId="165" formatCode="0.0%"/>
+          </numFmts>
+          <fonts count="2">
+            <font><sz val="11"/><name val="Calibri"/></font>
+            <font><b/><i/><u/><sz val="14"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
+          </fonts>
+          <fills count="3">
+            <fill><patternFill patternType="none"/></fill>
+            <fill><patternFill patternType="gray125"/></fill>
+            <fill><patternFill patternType="solid"><fgColor rgb="FF1E3A5F"/></patternFill></fill>
+          </fills>
+          <borders count="2">
+            <border><left/><right/><top/><bottom/></border>
+            <border><left style="thin"/><right style="thin"/><top style="thin"/><bottom style="thin"/></border>
+          </borders>
+          <cellXfs count="4">
+            <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+            <xf numFmtId="0" fontId="1" fillId="2" borderId="1"><alignment horizontal="center"/></xf>
+            <xf numFmtId="164" fontId="0" fillId="0" borderId="0"/>
+            <xf numFmtId="165" fontId="0" fillId="0" borderId="0"/>
+          </cellXfs>
+        </styleSheet>
+        """
+    let sheet1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" xSplit="0" topLeftCell="A2" state="frozen"/></sheetView></sheetViews>
+          <cols><col min="1" max="1" width="20" customWidth="1"/></cols>
+          <sheetData>
+            <row r="1" ht="30" customHeight="1">
+              <c r="A1" t="inlineStr" s="1"><is><t>Header</t></is></c>
+            </row>
+            <row r="2">
+              <c r="A2" s="2"><v>-1234.5</v></c>
+              <c r="B2" s="3"><v>0.065</v></c>
+            </row>
+          </sheetData>
+          <mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>
+        </worksheet>
+        """
+    let _ = try w.put("[Content_Types].xml", std.bytes.of_str(ct).view_of(), .Deflated)
+    let _ = try w.put("_rels/.rels", std.bytes.of_str(root_rels).view_of(), .Deflated)
+    let _ = try w.put("xl/workbook.xml", std.bytes.of_str(wb).view_of(), .Deflated)
+    let _ = try w.put("xl/_rels/workbook.xml.rels", std.bytes.of_str(wb_rels).view_of(), .Deflated)
+    let _ = try w.put("xl/styles.xml", std.bytes.of_str(styles).view_of(), .Deflated)
+    let _ = try w.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet1).view_of(), .Deflated)
+    w.to_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// 1. format.blood & appearance.blood tests (numbers, dates, scientific, styles)
+// ---------------------------------------------------------------------------
+
+test "format: general numbers, thousands, fixed decimals, percent, and scientific notation" {
+    assert omasheets.ui.general_number(42.0) == "42"
+    assert omasheets.ui.general_number(-7.0) == "-7"
+    assert omasheets.ui.format_number_with_code(0.065, "0.0%") == "6.5%"
+    assert omasheets.ui.format_number_with_code(12345.678, "#,##0.00") == "12,345.68"
+    assert omasheets.ui.format_number_with_code(-12.5, "#,##0.00;(#,##0.00)") == "(12.50)"
+    assert omasheets.ui.format_number_with_code(0.0, "0.00;-0.00;\"-\"") == "-"
+    // Scientific notation parity with `crates/omasheets-gpui/src/format.rs`
+    assert omasheets.ui.format_number_with_code(1234.0, "0.00E+00") == "1.23E+03"
+    assert omasheets.ui.format_number_with_code(0.00123, "0.00E+00") == "1.23E-03"
+    assert omasheets.ui.format_number_with_code(0.0, "0.00E+00") == "0.00E+00"
+    assert omasheets.ui.format_number_with_code(1234.0, "0.00E-00") == "1.23E03"
+    assert omasheets.ui.format_number_with_code(12345.0, "00.00E+00") == "12.35E+03"
+    assert omasheets.ui.format_number_with_code(999.5, "0.00E+00") == "1.00E+03"
+}
+
+test "format: colors and Excel serial dates" {
+    let red = omasheets.ui.paint_number(-5.0, "0.00;[Red](0.00)")
+    assert red.text == "(5.00)"
+    assert red.color == .Some(0xFF0000u32)
+
+    let sci_red = omasheets.ui.paint_number(1234.0, "[Red]0.00E+00")
+    assert sci_red.text == "1.23E+03"
+    assert sci_red.color == .Some(0xFF0000u32)
+
+    let c3 = omasheets.ui.paint_number(10.0, "[Color 3]0")
+    assert c3.text == "10"
+    assert c3.color == .Some(0xFF0000u32)
+
+    let serial = (try omasheets.calc.serial_date.serial_from_civil(2024, 1, 15)).ok() ?? 0
+    assert omasheets.ui.format_number_with_code(serial.to_f64(), "yyyy-mm-dd") == "2024-01-15"
+    assert omasheets.ui.format_number_with_code(serial.to_f64(), "dd-mmm-yy") == "15-Jan-24"
+}
+
+test "appearance: styled XLSX loads fills, fonts, bold/italic/underline, merges, widths, heights, and formats" {
+    let raw = build_styled_xlsx_bytes()
+    assert !raw.is_empty()
+    let .Ok(sess) = (try omasheets.ui.SpreadsheetSession.open_xlsx_bytes(raw.view_of(), "styled.xlsx")) else {
+        assert false
+        return
+    }
+    assert sess.active_sheet_name() == .Some("Styled")
+    assert sess.frozen_panes() == (1, 0)
+    // Column 0 custom width 20 chars -> 160 px; Row 0 height 30 pt -> 48 px
+    assert sess.col_width_px(0) == 160.0
+    assert sess.row_height_px(0) == 48.0
+
+    let .Some(a1) = visible_cell(sess, 0, 0) else { assert false; return }
+    assert a1.text == "Header"
+    assert a1.bold
+    assert a1.italic
+    assert a1.underline
+    assert a1.alignment == .Center
+    assert a1.border == .All
+    assert a1.fill == .Some(0x1E3A5Fu32)
+    assert a1.font == .Some(0xFFFFFFu32)
+    assert a1.merged
+    assert !a1.covered
+    assert a1.merge_col_span == 2
+
+    // B1 is covered by merge A1:B1
+    let .Some(b1) = visible_cell(sess, 0, 1) else { assert false; return }
+    assert b1.merged
+    assert b1.covered
+
+    // A2 formatted with custom accounting red negative format
+    let .Some(a2) = visible_cell(sess, 1, 0) else { assert false; return }
+    assert a2.text == "($1,234.50)"
+    assert a2.font == .Some(0xFF0000u32)
+
+    // B2 formatted with custom percent format
+    let .Some(b2) = visible_cell(sess, 1, 1) else { assert false; return }
+    assert b2.text == "6.5%"
+}
+
+// ---------------------------------------------------------------------------
+// 2. SpreadsheetSession unit tests (editing, undo/redo, clipboard, ranges, formatting, find)
+// ---------------------------------------------------------------------------
+
+test "session: blank workbook, formula commit, dependency recalc, and sheet switching" {
+    let .Ok(sess) = (try omasheets.ui.SpreadsheetSession.open("Budget")) else {
+        assert false
+        return
+    }
+    assert sess.active_sheet_name() == .Some("Sheet")
+    assert sess.selected_a1() == .Some("A1")
+    assert sess.col_width_px(0) == omasheets.ui.DEFAULT_COL_WIDTH_PX
+    assert sess.row_height_px(0) == omasheets.ui.DEFAULT_ROW_HEIGHT_PX
+
+    sess.set_formula_draft("10")
+    let ev1 = sess.commit_formula()
+    assert ev1 == .EditCommitted { sheet: "Sheet", a1: "A1", source: "10" }
+    assert visible_text(sess, 0, 0) == "10"
+
+    let sel_ev = sess.select(0, 1)
+    assert sel_ev == .SelectionChanged { sheet: "Sheet", a1: "B1" }
+    sess.set_formula_draft("=A1*3")
+    let ev2 = sess.commit_formula()
+    assert ev2 == .EditCommitted { sheet: "Sheet", a1: "B1", source: "=A1*3" }
+    assert visible_text(sess, 0, 1) == "30"
+
+    let _ = sess.select(0, 0)
+    sess.set_formula_draft("25")
+    let _ = sess.commit_formula()
+    assert visible_text(sess, 0, 0) == "25"
+    assert visible_text(sess, 0, 1) == "75"
+
+    assert sess.apply_command(.AddSheet { name: "Summary" }) is .None
+    assert sess.sheet_names() == ["Sheet", "Summary"]
+    assert sess.activate_sheet(1)
+    assert sess.active_sheet_name() == .Some("Summary")
+    assert sess.activate_sheet(0)
+    assert visible_text(sess, 0, 1) == "75"
+
+    sess.set_col_width_px(0, 150.0)
+    assert sess.col_width_px(0) == 150.0
+    sess.set_col_width_px(1, 2.0)
+    assert sess.col_width_px(1) == 24.0
+    sess.set_row_height_px(0, 40.0)
+    assert sess.row_height_px(0) == 40.0
+    sess.set_row_height_px(1, 1.0)
+    assert sess.row_height_px(1) == 12.0
+}
+
+test "session: undo/redo, copy/paste, fill down/right, ranges, stats, find, go-to, and formatting" {
+    let .Ok(sess) = (try omasheets.ui.SpreadsheetSession.open("Features")) else {
+        assert false
+        return
+    }
+    // Populate A1=10, B1=20
+    sess.set_formula_draft("10")
+    let _ = sess.commit_formula()
+    let _ = sess.select(0, 1)
+    sess.set_formula_draft("20")
+    let _ = sess.commit_formula()
+
+    // Select range A1:B1 and check stats
+    let _ = sess.select(0, 0)
+    let _ = sess.navigate_ext(0, 1, true)
+    assert sess.selection_label() == "A1:B1"
+    let stats = sess.selection_stats()
+    assert stats.count == 2
+    assert stats.numeric_count == 2
+    assert stats.sum == 30.0
+    assert stats.average == 15.0
+
+    // Copy A1:B1 and paste at A2
+    let copied = sess.copy_selection()
+    assert copied == .Some("10\t20")
+    let _ = sess.select(1, 0)
+    let _ = sess.paste_tsv("")
+    assert visible_text(sess, 1, 0) == "10"
+    assert visible_text(sess, 1, 1) == "20"
+
+    // Undo paste -> A2 & B2 cleared; Redo -> restored
+    assert sess.undo()
+    assert visible_text(sess, 1, 0) == ""
+    assert visible_text(sess, 1, 1) == ""
+    assert sess.redo()
+    assert visible_text(sess, 1, 0) == "10"
+    assert visible_text(sess, 1, 1) == "20"
+
+    // Fill down A1:A3
+    assert sess.go_to_ref("A1:A3").is_ok()
+    assert sess.selection_label() == "A1:A3"
+    let _ = sess.fill_down()
+    assert visible_text(sess, 2, 0) == "10"
+
+    // Format A1: bold, center, currency, green fill, bottom border
+    let _ = sess.select(0, 0)
+    assert sess.apply_style_patch(.ToggleBold) is .None
+    assert sess.apply_style_patch(.SetAlignment(.Center)) is .None
+    assert sess.apply_style_patch(.SetNumberFormat("$#,##0.00")) is .None
+    assert sess.apply_style_patch(.SetFill(.Some(0x1B4332u32))) is .None
+    assert sess.apply_style_patch(.CycleBorder) is .None
+    let .Some(a1) = visible_cell(sess, 0, 0) else { assert false; return }
+    assert a1.bold
+    assert a1.alignment == .Center
+    assert a1.text == "$10.00"
+    assert a1.fill == .Some(0x1B4332u32)
+    assert a1.border == .All
+
+    // Find "20" locates B1 and B2
+    let matches = sess.find_matches("20")
+    assert matches.len() == 2
+    assert matches[0].a1 == "B1"
+
+    // Toggle gridlines and freeze panes
+    assert sess.show_grid_lines()
+    assert sess.toggle_grid_lines() is .None
+    assert !sess.show_grid_lines()
+    assert sess.toggle_freeze_panes() is .None
+    assert sess.frozen_panes() == (1, 0)
+
+    // Autofit widens column for long text
+    let _ = sess.select(0, 3)
+    sess.set_formula_draft("Very Long Column Header Text")
+    let _ = sess.commit_formula()
+    sess.autofit_column(3)
+    assert sess.col_width_px(3) > 200.0
+}
+
+test "session: open_xlsx_bytes imports formulas and recalculates on edit" {
+    let sheet = omasheets.xlsx.ExportSheet {
+        name: "Data"
+        cells: [
+            omasheets.xlsx.ExportCell { row: 0, column: 0, value: .Number(4.0), formula: .None }
+            omasheets.xlsx.ExportCell { row: 0, column: 1, value: .Number(9.0), formula: .Some("=A1+5") }
+        ]
+    }
+    let .Ok(raw) = (try omasheets.xlsx.export_xlsx_bytes([sheet])) else {
+        assert false
+        return
+    }
+    let .Ok(sess) = (try omasheets.ui.SpreadsheetSession.open_xlsx_bytes(raw.view_of(), "sample.xlsx")) else {
+        assert false
+        return
+    }
+    assert sess.is_browsing()
+    assert sess.active_sheet_name() == .Some("Data")
+    assert visible_text(sess, 0, 0) == "4"
+    assert visible_text(sess, 0, 1) == "9"
+
+    // Edit A1 -> 20 and verify dependent B1 recalculates to 25
+    let _ = sess.select(0, 0)
+    sess.set_formula_draft("20")
+    let ev = sess.commit_formula()
+    assert ev == .EditCommitted { sheet: "Data", a1: "A1", source: "20" }
+    assert visible_text(sess, 0, 0) == "20"
+    assert visible_text(sess, 0, 1) == "25"
+
+    // Interactive formatting works on XLSX browse sessions too!
+    assert sess.apply_style_patch(.ToggleBold) is .None
+    assert sess.apply_style_patch(.SetNumberFormat("$#,##0.00")) is .None
+    let .Some(a1) = visible_cell(sess, 0, 0) else { assert false; return }
+    assert a1.bold
+    assert a1.text == "$20.00"
+}
+
+test "session: open_omasheets loads native EventStore and persists edits" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = (try std.r#test.TempDir.with_prefix("omasheets-ui-store")) else {
+            assert false
+            return
+        }
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "book.omasheets")
+        provide { omasheets.store.EventStoreBackend.Bsqlite } {
+            let actor = omasheets.core.Actor.new(.Human, "host")
+            let doc_id = omasheets.core.DocumentId.from_seed("native-ui-test")
+            let .Ok(store) = (try omasheets.store.EventStore.create(path, doc_id, "NativeBook", actor, 1)) else {
+                assert false
+                return
+            }
+            let .Ok(branch) = (try store.branch_id("main")) else {
+                assert false
+                return
+            }
+            let .Ok(ev_sh) = (try store.append(branch, actor, 2, .AddSheet { name: "Sheet" })) else {
+                assert false
+                return
+            }
+            let sheet_id = match ev_sh.operation {
+                .AddSheet { sheet, .. } => sheet
+                _ => { assert false; return }
+            }
+            let _ = (try store.append(branch, actor, 3, .AddColumns { sheet: sheet_id, count: 8, at: 0 }))
+            let _ = (try store.append(branch, actor, 4, .AddRows { sheet: sheet_id, count: 8, at: 0, table: .None }))
+            let _ = (try store.append(branch, actor, 5, .SetValue { sheet: sheet_id, a1: "A1", value: .Number(42.0) }))
+            let _ = (try omasheets.store.EventStore.close(move store))
+
+            let .Ok(sess) = (try omasheets.ui.SpreadsheetSession.open_omasheets(path)) else {
+                assert false
+                return
+            }
+            assert sess.is_native_durable()
+            assert sess.active_sheet_name() == .Some("Sheet")
+            assert visible_text(sess, 0, 0) == "42"
+
+            assert sess.apply_command(.SetFormula { sheet: sheet_id, a1: "B1", source: "=A1*2" }) is .None
+            assert visible_text(sess, 0, 1) == "84"
+        }
+    }
+}
+
+test "session: readonly mode rejects formula commits and commands" {
+    let .Ok(sess) = (try omasheets.ui.SpreadsheetSession.open("ReadOnly")) else {
+        assert false
+        return
+    }
+    let before = sess.document_digest()
+    sess.set_readonly(true)
+    sess.set_formula_draft("=1+2")
+    let ev = sess.commit_formula()
+    assert ev is .CommandFailed { .. }
+    assert sess.document_digest() == before
+    assert sess.apply_command(.AddSheet { name: "Two" }) is .Some(.CommandFailed { .. })
+    assert sess.document_digest() == before
+}
+
+// ---------------------------------------------------------------------------
+// 3. Headless pkg/ui view tests verifying all 4 gaps from ISSUES.md + rich UX
+// ---------------------------------------------------------------------------
+
+test "ui gap 1: clicking cell-0-0, entering =1+2, pressing Enter commits EditCommitted and displays 3" {
+    let .Ok(app) = (try omasheets.ui.AppState.open_blank("Gap1")) else {
+        assert false
+        return
+    }
+    let w = ui.Scene.open<omasheets.ui.Msg>(2048u64, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    step_headless(mut w, app, mut sh)
+
+    let c00 = cell_id(0, 0)
+    assert w.slab.shown.find(c00) is .Some(_)
+    assert w.a11y.node(c00) is .Some(_)
+
+    click_id(mut w, mut app, c00)
+    step_headless(mut w, app, mut sh)
+    type_formula_and_enter(mut w, mut app, mut sh, "=1+2")
+
+    let committed = false
+    let expected_commit = omasheets.ui.UiEvent.EditCommitted { sheet: "Sheet", a1: "A1", source: "=1+2" }
+    for ev in app.events {
+        if ev == expected_commit {
+            committed = true
+        }
+    }
+    assert committed
+    // Enter in formula bar advances selection down one row (to A2), matching spreadsheet UX
+    assert app.session.selected_a1() == .Some("A2")
+    assert !app.editing
+
+    // Verify cell A1 displays "3" both in session projection AND in accessibility value
+    assert visible_text(app.session, 0, 0) == "3"
+    let spoken = w.a11y.speak(c00)
+    assert spoken.contains("3")
+}
+
+test "ui gap 2: clicking cell-0-1 moves selection to B1 and updates formula bar" {
+    let .Ok(app) = (try omasheets.ui.AppState.open_blank("Gap2")) else {
+        assert false
+        return
+    }
+    let w = ui.Scene.open<omasheets.ui.Msg>(2048u64, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    step_headless(mut w, app, mut sh)
+
+    let c00 = cell_id(0, 0)
+    let c01 = cell_id(0, 1)
+    click_id(mut w, mut app, c00)
+    step_headless(mut w, app, mut sh)
+    type_formula_and_enter(mut w, mut app, mut sh, "=1+2")
+
+    // Clicking A1 shows the stored formula "=1+2" in the formula bar
+    click_id(mut w, mut app, c00)
+    step_headless(mut w, app, mut sh)
+    assert app.session.formula_draft == "=1+2"
+
+    // Click cell-0-1 (B1)
+    click_id(mut w, mut app, c01)
+    step_headless(mut w, app, mut sh)
+
+    let moved_b1 = false
+    let expected_sel = omasheets.ui.UiEvent.SelectionChanged { sheet: "Sheet", a1: "B1" }
+    for ev in app.events {
+        if ev == expected_sel {
+            moved_b1 = true
+        }
+    }
+    assert moved_b1
+    assert app.session.selected_a1() == .Some("B1")
+    assert app.session.formula_draft == ""
+    let fid = omasheets.ui.formula_input_id()
+    let .Some(fnode) = w.a11y.node(fid) else { assert false; return }
+    assert fnode.value_len == 0u32
+}
+
+test "ui gap 3: rejected AddSheet duplicate emits CommandFailed synchronously without changing digest" {
+    let .Ok(app) = (try omasheets.ui.AppState.open_blank("Gap3")) else {
+        assert false
+        return
+    }
+    let w = ui.Scene.open<omasheets.ui.Msg>(2048u64, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    step_headless(mut w, app, mut sh)
+
+    let before_digest = app.session.document_digest()
+    ui.dispatch(mut w, mut app, .ApplyCommand { command: .AddSheet { name: "Sheet" } })
+    step_headless(mut w, app, mut sh)
+
+    let got_dup = false
+    for ev in app.events {
+        if ev is .CommandFailed { message } && message.contains("DuplicateName") {
+            got_dup = true
+        }
+    }
+    assert got_dup
+    assert app.status_is_error
+    assert app.status_message.contains("DuplicateName")
+    assert app.session.document_digest() == before_digest
+}
+
+test "ui gap 4: committing formula with no selection emits CommandFailed and leaves digest unchanged" {
+    let .Ok(app) = (try omasheets.ui.AppState.open_blank("Gap4")) else {
+        assert false
+        return
+    }
+    let w = ui.Scene.open<omasheets.ui.Msg>(2048u64, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    step_headless(mut w, app, mut sh)
+
+    let .Some(sheet) = app.session.active_sheet_id() else {
+        assert false
+        return
+    }
+    ui.dispatch(mut w, mut app, .ApplyCommand { command: .DeleteSheet { sheet } })
+    step_headless(mut w, app, mut sh)
+    assert app.session.selection is .None
+
+    app.events.clear()
+    let before_digest = app.session.document_digest()
+    type_formula_and_enter(mut w, mut app, mut sh, "=1+2")
+
+    let got_no_sel = false
+    let got_commit = false
+    for ev in app.events {
+        match ev {
+            .CommandFailed { message } => {
+                if message.contains("no cell is selected") {
+                    got_no_sel = true
+                }
+            }
+            .EditCommitted { .. } => {
+                got_commit = true
+            }
+            .SelectionChanged { .. } => ()
+        }
+    }
+    assert got_no_sel
+    assert !got_commit
+    assert app.status_is_error
+    assert app.status_message.contains("no cell is selected")
+    assert app.session.document_digest() == before_digest
+}
+
+test "ui: type-to-edit, keyboard shortcuts, toolbar formatting, wheel scroll, overlays, and drag resize" {
+    let .Ok(app) = (try omasheets.ui.AppState.open_blank("Interact")) else {
+        assert false
+        return
+    }
+    let w = ui.Scene.open<omasheets.ui.Msg>(2048u64, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    step_headless(mut w, app, mut sh)
+
+    // Click A1 so grid takes focus, then type '9' to immediately start editing!
+    click_id(mut w, mut app, cell_id(0, 0))
+    step_headless(mut w, app, mut sh)
+    w.input_with(mut app, .Key { key: .Char { ch: '9' }, mods: ui.Mods {} }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    assert app.editing
+    assert app.session.formula_draft == "9"
+
+    // Press Enter -> commits 9 into A1 and advances to A2!
+    w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods {} }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    assert !app.editing
+    assert visible_text(app.session, 0, 0) == "9"
+    assert app.session.selected_a1() == .Some("A2")
+
+    // Arrow navigation + Shift+Right range selection
+    w.input_with(mut app, .Key { key: .Right, mods: ui.Mods { shift: true } }, omasheets.ui.draw, on_step)
+    assert app.session.selection_label() == "A2:B2"
+
+    // Cmd+B toggles bold via keyboard shortcut, toolbar button toggles currency format
+    w.input_with(mut app, .Key { key: .Up, mods: ui.Mods {} }, omasheets.ui.draw, on_step)
+    w.input_with(mut app, .Key { key: .Left, mods: ui.Mods {} }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    assert app.session.selected_a1() == .Some("A1")
+    w.input_with(mut app, .Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true } }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    assert app.session.selected_style().bold
+
+    click_id(mut w, mut app, toolbar_id("tb-fmt-cur"))
+    step_headless(mut w, app, mut sh)
+    assert visible_text(app.session, 0, 0) == "$9.00"
+
+    // Delete clears A1; Cmd+Z restores it!
+    w.input_with(mut app, .Key { key: .Delete, mods: ui.Mods {} }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    assert visible_text(app.session, 0, 0) == ""
+    w.input_with(mut app, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    assert visible_text(app.session, 0, 0) == "$9.00"
+
+    // Wheel scroll over grid scrolls origin_row down
+    let gr = rect_of(w, omasheets.ui.grid_id())
+    w.input_with(
+        mut app,
+        .Wheel { x: gr.x + 120.0, y: gr.y + 120.0, dy: 3.0, dx: 0.0, precise: false },
+        omasheets.ui.draw,
+        on_step,
+    )
+    step_headless(mut w, app, mut sh)
+    assert app.session.origin_row == 3
+
+    // F1 opens Keyboard Help overlay, Escape closes it
+    w.input_with(mut app, .Key { key: .F { n: 1u8 }, mods: ui.Mods {} }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    assert app.overlay == .Help
+    w.input_with(mut app, .Key { key: .Escape, mods: ui.Mods {} }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    assert app.overlay == .None
+
+    // Cmd+Space opens Command Palette
+    w.input_with(mut app, .Key { key: .Space, mods: ui.Mods { cmd: true } }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    assert app.overlay == .Commands
+    w.input_with(mut app, .Key { key: .Escape, mods: ui.Mods {} }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    assert app.overlay == .None
+
+    // Add second sheet and click its tab
+    ui.dispatch(mut w, mut app, .ApplyCommand { command: .AddSheet { name: "Tab2" } })
+    step_headless(mut w, app, mut sh)
+    click_id(mut w, mut app, sheet_tab_id(1))
+    step_headless(mut w, app, mut sh)
+    assert app.session.active_sheet_name() == .Some("Tab2")
+
+    // Column drag resize widens column 0
+    let before_w = app.session.col_width_px(0)
+    let hr = rect_of(w, col_resize_id(0))
+    let _ = w.input_serial_with(
+        mut app,
+        .Down { x: hr.x + hr.w * 0.5, y: hr.y + hr.h * 0.5 },
+        1u64,
+        omasheets.ui.draw,
+        on_step,
+    )
+    w.input_with(
+        mut app,
+        .Move { x: hr.x + hr.w * 0.5 + 40.0, y: hr.y + hr.h * 0.5 },
+        omasheets.ui.draw,
+        on_step,
+    )
+    let _ = w.input_serial_with(
+        mut app,
+        .Up { x: hr.x + hr.w * 0.5 + 40.0, y: hr.y + hr.h * 0.5 },
+        1u64,
+        omasheets.ui.draw,
+        on_step,
+    )
+    assert app.session.col_width_px(0) > before_w + 35.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_ui_hot_paths() -> bool {
+    let ok_a1: bool = omasheets.ui.parse_a1_u32("AA12") == .Some((11u32, 26u32))
+        && omasheets.ui.parse_a1_u32("$$C$$4") == .Some((3u32, 2u32))
+        && omasheets.ui.parse_a1_u32("not-a-cell") is .None
+    ok_a1
+}
+
+test "ui: zero-alloc budget and zero-disk MemFs + EventStoreBackend.Memory sessions" {
+    assert zero_alloc_ui_hot_paths()
+
+    // Open styled XLSX directly from MemFs (zero disk I/O)
+    provide { std.sys.MemFs } {
+        let raw = build_styled_xlsx_bytes()
+        std.sys.Fs.make_dir_all("/mem")?
+        std.sys.Fs.write("/mem/styled.xlsx", raw)?
+        let sess = omasheets.ui.SpreadsheetSession.open_xlsx("/mem/styled.xlsx")?
+        assert sess.active_sheet_name() == .Some("Styled")
+        assert visible_text(sess, 1, 0) == "($1,234.50)"
+        assert visible_text(sess, 1, 1) == "6.5%"
+    }
+
+    // Open native .omasheets directly from EventStoreBackend.Memory (zero disk I/O)
+    provide { omasheets.store.EventStoreBackend.Memory } {
+        let path: str = "mem://ui-native.omasheets"
+        let actor = omasheets.core.Actor.new(.Human, "host")
+        let doc_id = omasheets.core.DocumentId.from_seed("mem-ui")
+        {
+            let store = omasheets.store.EventStore.create(path, doc_id, "MemBook", actor, 1)?
+            defer omasheets.store.EventStore.close(move store)?
+            let main = store.branch_id("main")?
+            let ev_sh = store.append(main, actor, 2, .AddSheet { name: "Sheet" })?
+            let .AddSheet { sheet: sid, .. } = ev_sh.operation else { assert false; return }
+            let _ = store.append(main, actor, 3, .AddColumns { sheet: sid, count: 4, at: 0 })?
+            let _ = store.append(main, actor, 4, .AddRows { sheet: sid, count: 4, at: 0, table: .None })?
+            let _ = store.append(main, actor, 5, .SetValue { sheet: sid, a1: "A1", value: .Number(99.0) })?
+        }
+        let sess = omasheets.ui.SpreadsheetSession.open_omasheets(path)?
+        assert sess.is_native_durable()
+        assert visible_text(sess, 0, 0) == "99"
+    }
+}
+
+test "ui: responsive folded/unfolded Duo layout and 2D precise touch scroll" {
+    let sess = omasheets.ui.SpreadsheetSession.open_xlsx_bytes(build_styled_xlsx_bytes(), "DuoDemo")?
+    let app = omasheets.ui.AppState.new(move sess)
+    // Folded iPhone Duo usable cover width (~385 x 678 pt)
+    let w = ui.Scene.open<omasheets.ui.Msg>(2048, 385.0, 678.0)
+    let sh = ui.Window.headless(.Dark)
+    step_headless(mut w, app, mut sh)
+
+    // Compact 2-row toolbar keeps Merge/Find/Go inside viewport width
+    let go_id = omasheets.ui.workspace_root_id().child("format-toolbar").child("tb-row-2").child("tb-goto")
+    let go_r = rect_of(w, go_id)
+    assert go_r.w > 0.0 && go_r.x + go_r.w <= 385.0
+
+    // Compact horizontal scroll nudge button in sheet tabs advances origin_col
+    let right_id = omasheets.ui.workspace_root_id().child("sheet-tabs").child("scroll-col-right")
+    click_id(mut w, mut app, right_id)
+    step_headless(mut w, app, mut sh)
+    assert app.session.origin_col == 1
+
+    // 2D precise touch wheel scrolls horizontally & vertically smoothly
+    ui.dispatch(mut w, mut app, .GridWheel { dx: 80.0, dy: 50.0, precise: true, shift: false })
+    assert app.session.origin_col == 2
+    assert app.session.origin_row == 2
+
+    // Command overlay fits cleanly inside folded width
+    ui.dispatch(mut w, mut app, .OpenOverlay { overlay: .Commands })
+    step_headless(mut w, app, mut sh)
+    let cmd_r = rect_of(w, ui.key("omasheets-stack").child("command-overlay").child("command-box"))
+    assert cmd_r.w <= 385.0 && cmd_r.x >= 0.0
+    ui.dispatch(mut w, mut app, .CloseOverlay)
+
+    // Unfolded iPhone Duo inner width (~669 x 951 pt) keeps full labels & fits cleanly
+    w.input_with(mut app, .Resize { width: 669.0, height: 951.0 }, omasheets.ui.draw, on_step)
+    step_headless(mut w, app, mut sh)
+    let go_unfolded = rect_of(w, go_id)
+    assert go_unfolded.w > 0.0 && go_unfolded.x + go_unfolded.w <= 669.0
+}
+
+test "ui: desktop Host.Memory open_files and save_file roundtrip via MemFs" {
+    provide { std.sys.MemFs, omasheets.store.EventStoreBackend.Memory, ui.desktop.Host.Memory } {
+        std.sys.Fs.make_dir_all("/mem")?
+        std.sys.Fs.write("/mem/input.xlsx", build_styled_xlsx_bytes())?
+
+        let app = omasheets.ui.AppState.open_blank("Draft")?
+        let cmds = ui.Cmds.new<omasheets.ui.Msg>()
+
+        // Queue open_files reply and trigger OpenFileDialog
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/mem/input.xlsx"]))
+        omasheets.ui.on_desktop(mut app, .OpenFileDialog, mut cmds)
+        assert ui.desktop.MemoryDesktopCtrl.open_calls().len() == 1
+        assert app.session.active_sheet_name() == .Some("Styled")
+        assert visible_text(app.session, 1, 0) == "($1,234.50)"
+        assert !app.status_is_error
+
+        // Queue save_file reply and trigger ExportXlsxDialog
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/mem/exported.xlsx"))
+        omasheets.ui.on_desktop(mut app, .ExportXlsxDialog, mut cmds)
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().len() == 1
+        assert !app.status_is_error
+
+        // Re-open the exported .xlsx from MemFs and verify values survived roundtrip
+        let exported = omasheets.ui.SpreadsheetSession.open_xlsx("/mem/exported.xlsx")?
+        assert exported.active_sheet_name() == .Some("Styled")
+        assert visible_text(exported, 0, 0) == "Header"
+    }
+}

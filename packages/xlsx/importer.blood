@@ -1,0 +1,748 @@
+/// Bounded `.xlsx` byte-stream importer, dangling-sheet repair, volatile clock inference,
+/// and bulk loading into `omasheets.calc.Workbook`.
+namespace omasheets.xlsx
+
+pub const MAX_EXTERNAL_WORKBOOKS: u64 = 8
+
+priv struct OccupiedSheet {
+    name: str
+    values: Vec<calamine.Cell<calamine.Data>>
+    formulas: Vec<calamine.Cell<str>>
+}
+
+priv struct SharedAnchor {
+    pos: calamine.CellPos
+    formula: str
+}
+
+@derive(Copy)
+priv struct PendingShared {
+    pos: calamine.CellPos
+    shared_index: u64
+}
+
+priv fn source_error(e: calamine.CellErrorType) -> omasheets.calc.CalcError {
+    match e {
+        .Div0 => .DivisionByZero
+        .NA => .NotAvailable
+        .Name => .InvalidName
+        .Null => .NullIntersection
+        .Num => .InvalidNumber
+        .Ref => .InvalidReference
+        .Value | .GettingData => .InvalidValue
+    }
+}
+
+priv fn source_value(v: calamine.Data) -> omasheets.calc.Value {
+    match v {
+        .Int(n) => .Number(n.to_f64())
+        .Float(n) => .Number(n)
+        .Bool(b) => .Boolean(b)
+        .String(s) | .DateTimeIso(s) | .DurationIso(s) => .Text(s.clone())
+        .DateTime(dt) => .Number(dt.as_f64())
+        .Error(e) => .Error(source_error(e))
+        .Empty => .Blank
+    }
+}
+
+priv fn set_source_value(mut wb: omasheets.calc.Workbook, cell: omasheets.calc.CellId, v: calamine.Data) {
+    match v {
+        .Int(n) => { let _ = wb.set_number(cell, n.to_f64()) }
+        .Float(n) => { let _ = wb.set_number(cell, n) }
+        .Bool(b) => { let _ = wb.set_boolean(cell, b) }
+        .String(s) | .DateTimeIso(s) | .DurationIso(s) => { let _ = wb.set_text(cell, s) }
+        .DateTime(dt) => { let _ = wb.set_number(cell, dt.as_f64()) }
+        .Error(e) => { let _ = wb.set_error(cell, source_error(e)) }
+        .Empty => { let _ = wb.clear(cell) }
+    }
+}
+
+priv fn bounded_formula_error(e: omasheets.calc.FormulaError) -> str {
+    truncate_chars(e.message(), 256)
+}
+
+priv fn xlsx_zip_options() -> zip.Options {
+    let opts = zip.Options.default()
+    opts.max_archive_bytes = 256 * 1024 * 1024
+    opts.max_entry_bytes = 128 * 1024 * 1024
+    opts.max_inflated_bytes = 512 * 1024 * 1024
+    opts
+}
+
+priv fn repair_dangling_sheets_bytes(raw: [u8], opts: zip.Options) -> (Vec<u8>, Vec<str>) fails { ImportError } {
+    let archive = zip.Archive.from_bytes_with(raw, opts) catch {
+        e => fail ImportError.Open(std.text.show(e))
+    }
+    let .Some(rels_xml) = read_zip_text(archive, opts, "xl/_rels/workbook.xml.rels") else {
+        return ([], [])
+    }
+    let .Some(wb_xml) = read_zip_text(archive, opts, "xl/workbook.xml") else {
+        return ([], [])
+    }
+    let known: Set<str> = Set.new()
+    for id in attribute_values(rels_xml, "Id") { let _ = known.insert(id.clone()) }
+    let pair = drop_dangling_sheets(wb_xml, known)
+    let rewritten: str = move pair.0
+    let skipped: Vec<str> = move pair.1
+    if skipped.len() == 0 { return ([], []) }
+    let _ = archive.remove("xl/workbook.xml")
+    let wb_bytes: Vec<u8> = std.bytes.of_str(rewritten)
+    archive.put("xl/workbook.xml", wb_bytes.view_of(), .Deflated) catch {
+        e => fail ImportError.Open(std.text.show(e))
+    }
+    (archive.to_bytes(), move skipped)
+}
+
+priv fn open_repaired_bytes(raw: [u8], opts: zip.Options) -> (calamine.Xlsx, Vec<str>) fails { ImportError } {
+    let wb = calamine.Xlsx.from_bytes_with(raw, opts) catch {
+        calamine.XlsxError.RelationshipNotFound => {
+            let rep = repair_dangling_sheets_bytes(raw, opts)?
+            if rep.1.len() == 0 {
+                fail ImportError.Open("Relationship not found")
+            }
+            let rwb = calamine.Xlsx.from_bytes_with(rep.0.view_of(), opts) catch {
+                e => fail ImportError.Open(std.text.show(e))
+            }
+            return (move rwb, move rep.1)
+        }
+        e => fail ImportError.Open(std.text.show(e))
+    }
+    (move wb, [])
+}
+
+priv fn read_occupied_sheet(
+    source: calamine.Xlsx,
+    name: str,
+    limits: ImportLimits,
+    mut used_cells: u64,
+    mut observed_formulas: u64,
+) -> OccupiedSheet fails { ImportError } {
+    let records: Vec<calamine.CellRecord> = source.worksheet_cells(name) catch {
+        calamine.XlsxError.NotAWorksheet(_) => return OccupiedSheet { name: name.clone(), values: [], formulas: [] }
+        e => fail ImportError.Read(std.text.show(e))
+    }
+    let anchors: Map<u64, SharedAnchor> = Map.new()
+    let values: Vec<calamine.Cell<calamine.Data>> = []
+    let occupied: Set<calamine.CellPos> = Set.new()
+    let formulas: Vec<calamine.Cell<str>> = []
+    let pending: Vec<PendingShared> = []
+    for rec in records {
+        let has_val: bool = !rec.value.is_empty()
+        let has_f: bool = rec.formula.is_some()
+        if has_val || has_f {
+            if !occupied.insert(rec.pos) {
+                fail ImportError.Read("duplicate occupied worksheet cell")
+            }
+            charge_cells(mut used_cells, 1, limits.max_cells)?
+        }
+        if has_f {
+            observed_formulas += 1
+            if observed_formulas > limits.max_formulas {
+                fail ImportError.TooManyFormulas { observed: observed_formulas, maximum: limits.max_formulas }
+            }
+        }
+        if has_val {
+            values.push(calamine.Cell.new(rec.pos, rec.value.clone()))
+        }
+        match rec.formula {
+            .Some(.Normal(f)) => formulas.push(calamine.Cell.new(rec.pos, f.clone()))
+            .Some(.Shared { shared_index, formula, .. }) => {
+                anchors.insert(shared_index, SharedAnchor { pos: rec.pos, formula: formula.clone() })
+                formulas.push(calamine.Cell.new(rec.pos, formula.clone()))
+            }
+            .Some(.SharedDerived(si)) => pending.push(PendingShared { pos: rec.pos, shared_index: si })
+            .Some(.Array { formula, .. }) => formulas.push(calamine.Cell.new(rec.pos, formula.clone()))
+            .None => ()
+        }
+    }
+    for pend in pending {
+        let .Some(anc) = anchors.get_view(pend.shared_index) else { continue }
+        let expanded: str = calamine.expand_shared_formula(anc.formula, anc.pos, pend.pos) catch {
+            e => fail ImportError.Read(std.text.show(e))
+        }
+        if !expanded.is_empty() {
+            formulas.push(calamine.Cell.new(pend.pos, move expanded))
+        }
+    }
+    OccupiedSheet { name: name.clone(), values: move values, formulas: move formulas }
+}
+
+priv fn read_tables_from_archive(archive: zip.Archive, opts: zip.Options) -> Vec<omasheets.calc.StructuredTable> {
+    let .Some(wb_xml) = read_zip_text(archive, opts, "xl/workbook.xml") else { return [] }
+    let rels = parse_relationships(read_zip_text(archive, opts, "xl/_rels/workbook.xml.rels") ?? "")
+    let tables: Vec<omasheets.calc.StructuredTable> = []
+    let sheet_ids = sheet_relationship_ids(wb_xml)
+    for sheet_idx in 0..sheet_ids.len() {
+        let rel_id = sheet_ids[sheet_idx]
+        let target_opt: Option<str> = for r in rels {
+            if r.id == rel_id { break .Some(r.target.clone()) }
+        } else { .None }
+        let .Some(target) = move target_opt else { continue }
+        let sheet_part: str = resolve_package_part("xl/workbook.xml", target)
+        let srels = parse_relationships(read_zip_text(archive, opts, package_rels_path(sheet_part)) ?? "")
+        for sr in srels {
+            if !sr.kind.ends_with("/table") { continue }
+            let part: str = resolve_package_part(sheet_part, sr.target)
+            let .Some(txml) = read_zip_text(archive, opts, part) else { continue }
+            if parse_table(txml, sheet_idx.to_u32()) is .Some(t) { tables.push(move t) }
+        }
+    }
+    move tables
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CellCoord {
+    sheet: u32
+    row: u32
+    column: u32
+}
+
+priv fn read_array_formulas_from_archive(archive: zip.Archive, opts: zip.Options) -> Map<CellCoord, (u64, u64)> {
+    let out: Map<CellCoord, (u64, u64)> = Map.new()
+    let .Some(wb_xml) = read_zip_text(archive, opts, "xl/workbook.xml") else { return move out }
+    let rels = parse_relationships(read_zip_text(archive, opts, "xl/_rels/workbook.xml.rels") ?? "")
+    let sheet_ids = sheet_relationship_ids(wb_xml)
+    for sheet_idx in 0..sheet_ids.len() {
+        let rel_id = sheet_ids[sheet_idx]
+        let target_opt: Option<str> = for r in rels {
+            if r.id == rel_id { break .Some(r.target.clone()) }
+        } else { .None }
+        let .Some(target) = move target_opt else { continue }
+        let sheet_part: str = resolve_package_part("xl/workbook.xml", target)
+        let .Some(sxml) = read_zip_text(archive, opts, sheet_part) else { continue }
+        if !sxml.contains("t=\"array\"") { continue }
+        for anc in array_anchors(sxml) {
+            out.insert(
+                CellCoord { sheet: sheet_idx.to_u32(), row: anc.row, column: anc.column },
+                (anc.rows, anc.columns),
+            )
+        }
+    }
+    move out
+}
+
+// --- Volatile clock inference & cached random replay ---
+
+priv fn compact_formula(formula: str) -> Option<str> {
+    let t: str = formula.trim()
+    if t.starts_with("=") { t = t[1..t.len()].trim() }
+    while t.starts_with("+") { t = t[1..t.len()].trim() }
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { out.push_byte(b) }
+    }
+    let s: str = out.to_str() ?? ""
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+priv fn cached_clock_formula(formula: str) -> Option<bool> {
+    let c: str = compact_formula(formula) ?? return .None
+    if omasheets.calc.eq_ascii_ci(c, "NOW()") { .Some(true) }
+    else if omasheets.calc.eq_ascii_ci(c, "TODAY()") { .Some(false) }
+    else { .None }
+}
+
+priv fn tick_from_cached_volatile(cells: [ImportedCell], sys: omasheets.calc.serial_date.DateSystem) -> Option<i64> {
+    let today: Option<f64> = .None
+    let now: Option<f64> = .None
+    for c in cells {
+        let .Some(f) = c.formula else { continue }
+        let .Number(serial) = c.stored else { continue }
+        match cached_clock_formula(f) {
+            .Some(true) => if now is .None { now = .Some(serial) }
+            .Some(false) => if today is .None { today = .Some(serial) }
+            .None => ()
+        }
+    }
+    if now is .Some(s) {
+        if (try omasheets.calc.serial_date.unix_millis_from_serial_in(sys, s)) is .Ok(ms) { return .Some(ms) }
+    }
+    if today is .Some(s) {
+        if (try omasheets.calc.serial_date.unix_millis_from_serial_in(sys, s)) is .Ok(ms) { return .Some(ms) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct YearFracProbe {
+    end_serial: i64
+    basis: i64
+    has_rate: bool
+    rate: f64
+    stored: f64
+}
+
+priv fn yearfrac_probe(
+    sys: omasheets.calc.serial_date.DateSystem,
+    cell: ImportedCell,
+    numbers: Map<CellCoord, f64>,
+) -> Option<YearFracProbe> {
+    let .Number(stored) = cell.stored else { return .None }
+    let .Some(formula) = cell.formula else { return .None }
+    let t: str = formula.trim()
+    if t.starts_with("=") { t = t[1..t.len()].trim() }
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != '$' { out.push_byte(b) }
+    }
+    let compact: str = out.to_str() ?? ""
+    while compact.len() > 2 && compact.starts_with("(") && compact.ends_with(")") {
+        compact = compact[1..compact.len() - 1].clone()
+    }
+    let upper: str = omasheets.calc.ascii_upper(compact)
+    let has_rate: bool = false
+    let rate_ref: str = ""
+    let body: str = upper.clone()
+    if upper.starts_with("1/(1+") {
+        let rest: str = upper[5..upper.len()].clone()
+        let .Ok(pow_pos) = (try rest.find(")^")) else { return .None }
+        has_rate = true
+        rate_ref = rest[0..pow_pos].clone()
+        body = rest[pow_pos + 2..rest.len()].clone()
+    }
+    if !body.starts_with("YEARFRAC(") || !body.ends_with(")") { return .None }
+    let args_s: str = body[9..body.len() - 1].clone()
+    let parts = args_s.split(",")
+    if parts.len() != 3 { return .None }
+    let basis: i64 = opt_parse_i64(parts[2]) ?? return .None
+    let end_ref: str = if parts[0] == "TODAY()" {
+        parts[1].clone()
+    } else if parts[1] == "TODAY()" {
+        parts[0].clone()
+    } else {
+        return .None
+    }
+    let .Some(ep) = parse_cell_reference(end_ref) else { return .None }
+    let .Some(end_num) = numbers.lookup(CellCoord { sheet: cell.cell.sheet, row: ep.0, column: ep.1 }) else { return .None }
+    let .Ok(end_serial) = (try omasheets.calc.serial_date.serial_from_number_in(sys, end_num)) else { return .None }
+    let rate: f64 = 0.0
+    if has_rate {
+        let .Some(rp) = parse_cell_reference(rate_ref) else { return .None }
+        let .Some(rv) = numbers.lookup(CellCoord { sheet: cell.cell.sheet, row: rp.0, column: rp.1 }) else { return .None }
+        rate = rv
+    }
+    .Some(YearFracProbe { end_serial, basis, has_rate, rate, stored })
+}
+
+priv fn infer_yearfrac_today(cells: [ImportedCell], sys: omasheets.calc.serial_date.DateSystem) -> Option<i64> {
+    let numbers: Map<CellCoord, f64> = Map.new()
+    for c in cells {
+        if c.stored is .Number(n) && n.is_finite() {
+            numbers.insert(CellCoord { sheet: c.cell.sheet, row: c.cell.row, column: c.cell.column }, n)
+        }
+    }
+    let probes: Vec<YearFracProbe> = []
+    for c in cells {
+        if yearfrac_probe(sys, c, numbers) is .Some(p) { probes.push(move p) }
+    }
+    if probes.len() == 0 { return .None }
+    let cands: Vec<i64> = []
+    for p in probes {
+        let frac: Option<f64> = if p.has_rate {
+            let base: f64 = 1.0 + p.rate
+            if p.stored <= 0.0 || base <= 0.0 || base == 1.0 { .None }
+            else { .Some(-std.f64.ln(p.stored) / std.f64.ln(base)) }
+        } else {
+            .Some(p.stored)
+        }
+        let .Some(f) = frac else { continue }
+        let year_days: f64 = if p.basis == 0 || p.basis == 2 || p.basis == 4 { 360.0 }
+            else if p.basis == 3 { 365.0 }
+            else { 365.25 }
+        let guess: i64 = p.end_serial + (f * year_days).round().to_i64()
+        for delta in -20i64..=20i64 {
+            let s: i64 = guess + delta
+            if s >= 1 && s <= 60_000 { cands.push(s) }
+        }
+    }
+    cands.sort()
+    let best_serial: Option<i64> = .None
+    let best_err: f64 = 1.0e300
+    let prev: i64 = -1
+    for serial in cands {
+        if serial == prev { continue }
+        prev = serial
+        let err: f64 = 0.0
+        let ok: bool = for p in probes {
+            let .Ok(frac) = (try omasheets.calc.serial_date.year_fraction_in(sys, serial, p.end_serial, p.basis)) else {
+                break false
+            }
+            let pred: f64 = if p.has_rate { std.f64.pow(1.0 + p.rate, -frac) } else { frac }
+            err += (pred - p.stored).abs()
+        } else { true }
+        if ok && err < best_err {
+            best_err = err
+            best_serial = .Some(serial)
+        }
+    }
+    let .Some(chosen) = best_serial else { return .None }
+    for p in probes {
+        let .Ok(frac) = (try omasheets.calc.serial_date.year_fraction_in(sys, chosen, p.end_serial, p.basis)) else { return .None }
+        let pred: f64 = if p.has_rate { std.f64.pow(1.0 + p.rate, -frac) } else { frac }
+        let scale: f64 = if p.stored.abs() > 1.0 { p.stored.abs() } else { 1.0 }
+        if (pred - p.stored).abs() > 1.0e-9 * scale { return .None }
+    }
+    (try omasheets.calc.serial_date.unix_millis_from_serial_in(sys, chosen.to_f64())).ok()
+}
+
+priv fn top_level_commas(text: str) -> Option<u64> {
+    let commas: u64 = 0
+    let depth: i64 = 0
+    let quoted: bool = false
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if quoted {
+            if b == '"' { quoted = false }
+            continue
+        }
+        if b == '"' { quoted = true }
+        else if b == '(' { depth += 1 }
+        else if b == ')' {
+            depth -= 1
+            if depth < 0 { return .None }
+        } else if b == ',' && depth == 0 {
+            commas += 1
+        }
+    }
+    if quoted || depth != 0 { .None } else { .Some(commas) }
+}
+
+priv fn replay_cached_randoms(mut wb: omasheets.calc.Workbook, cells: [ImportedCell]) {
+    for c in cells {
+        let .Some(f) = c.formula else { continue }
+        let .Number(v) = c.stored else { continue }
+        let .Some(comp) = compact_formula(f) else { continue }
+        if omasheets.calc.eq_ascii_ci(comp, "RAND()") {
+            if v >= 0.0 && v < 1.0 { wb.replay_cached_random(c.cell, v) }
+        } else if comp.len() > 13 && omasheets.calc.eq_ascii_ci(comp[0..12], "RANDBETWEEN(") && comp.ends_with(")") {
+            let inner: str = comp[12..comp.len() - 1]
+            if top_level_commas(inner) is .Some(1) && (v - v.round()).abs() <= 1.0e-9 {
+                wb.replay_cached_random(c.cell, v)
+            }
+        }
+    }
+}
+
+priv fn cmp_cell_id(a: omasheets.calc.CellId, b: omasheets.calc.CellId) -> Ordering {
+    if a.sheet < b.sheet { return .Less }
+    if a.sheet > b.sheet { return .Greater }
+    if a.row < b.row { return .Less }
+    if a.row > b.row { return .Greater }
+    if a.column < b.column { .Less } else if a.column > b.column { .Greater } else { .Equal }
+}
+
+priv fn build_imported_workbook(
+    occupied_sheets: Vec<OccupiedSheet>,
+    defined_names: Vec<DefinedName>,
+    tables: [omasheets.calc.StructuredTable],
+    ext_cells: Vec<CachedExternalCell>,
+    ext_sheets: Vec<ExternalSheetNote>,
+    array_formulas: Map<CellCoord, (u64, u64)>,
+    pivots: PivotLoad,
+    source_sha256: str,
+    date_system: omasheets.calc.serial_date.DateSystem,
+    skipped_sheets: Vec<str>,
+    limits: ImportLimits,
+) -> ImportedWorkbook fails { ImportError } {
+    if occupied_sheets.len() > limits.max_sheets {
+        fail ImportError.TooManySheets { observed: occupied_sheets.len(), maximum: limits.max_sheets }
+    }
+    let observed_formulas: u64 = 0
+    let sheets: Vec<SheetInfo> = Vec.with_capacity(occupied_sheets.len())
+    for sidx in 0..occupied_sheets.len() {
+        let sh = occupied_sheets[sidx]
+        let max_r: u64 = 0
+        let max_c: u64 = 0
+        for vc in sh.values {
+            if !vc.value.is_empty() {
+                let r1: u64 = vc.pos.row.to_u64() + 1
+                let c1: u64 = vc.pos.col.to_u64() + 1
+                if r1 > max_r { max_r = r1 }
+                if c1 > max_c { max_c = c1 }
+            }
+        }
+        for fc in sh.formulas {
+            if !fc.value.is_empty() {
+                observed_formulas += 1
+                let r1: u64 = fc.pos.row.to_u64() + 1
+                let c1: u64 = fc.pos.col.to_u64() + 1
+                if r1 > max_r { max_r = r1 }
+                if c1 > max_c { max_c = c1 }
+            }
+        }
+        sheets.push(SheetInfo {
+            index: sidx.to_u32()
+            name: sh.name.clone()
+            rows: max_r
+            columns: max_c
+        })
+    }
+    if observed_formulas > limits.max_formulas {
+        fail ImportError.TooManyFormulas { observed: observed_formulas, maximum: limits.max_formulas }
+    }
+    let wb = omasheets.calc.Workbook.new()
+    wb.set_date_system(date_system)
+    wb.require_external_inputs()
+    wb.begin_bulk()
+    let sheet_indices: Map<str, u32> = Map.new()
+    for sh in sheets {
+        wb.define_sheet(sh.index, sh.name)
+        sheet_indices.insert(sh.name.clone(), sh.index)
+    }
+    for dn in defined_names {
+        match dn.sheet {
+            .None => wb.define_name(dn.name, dn.definition)
+            .Some(scope) => {
+                if sheet_indices.lookup(scope) is .Some(sidx) {
+                    wb.define_sheet_name(sidx, dn.name, dn.definition)
+                }
+            }
+        }
+    }
+    for es in ext_sheets {
+        if es.broken {
+            wb.note_broken_external_sheet(es.link_index, es.book_file, es.sheet)
+        } else {
+            wb.note_external_sheet(es.link_index, es.book_file, es.sheet)
+        }
+    }
+    for ec in ext_cells {
+        wb.cache_external_cell(ec.link_index, ec.book_file, ec.sheet, ec.row, ec.column, ec.value.clone())
+    }
+    for cache in pivots.caches { let _ = wb.add_pivot_cache(cache.clone()) }
+    for pt in pivots.tables { wb.add_pivot_table(pt.clone()) }
+
+    let cell_map: Map<omasheets.calc.CellId, ImportedCell> = Map.new()
+    for sidx in 0..occupied_sheets.len() {
+        let sh = occupied_sheets[sidx]
+        for vc in sh.values {
+            if vc.value.is_empty() { continue }
+            let id = omasheets.calc.CellId.new(sidx.to_u32(), vc.pos.row, vc.pos.col)
+            set_source_value(mut wb, id, vc.value)
+            cell_map.insert(id, ImportedCell { cell: id, stored: source_value(vc.value), formula: .None })
+        }
+        for fc in sh.formulas {
+            if fc.value.is_empty() { continue }
+            let id = omasheets.calc.CellId.new(sidx.to_u32(), fc.pos.row, fc.pos.col)
+            match cell_map.remove(id) {
+                .Some(existing) => {
+                    cell_map.insert(id, ImportedCell { cell: id, stored: move existing.stored, formula: .Some(fc.value.clone()) })
+                }
+                .None => {
+                    cell_map.insert(id, ImportedCell { cell: id, stored: .Blank, formula: .Some(fc.value.clone()) })
+                }
+            }
+        }
+    }
+    let source_cells: Vec<ImportedCell> = Vec.with_capacity(cell_map.len())
+    cell_map.for_each { _, ic => source_cells.push(ic.clone()) }
+    source_cells.sort_by { a, b => cmp_cell_id(a.cell, b.cell) }
+
+    let tick_opt: Option<i64> = match tick_from_cached_volatile(source_cells.view_of(), date_system) {
+        .Some(t) => .Some(t)
+        .None => infer_yearfrac_today(source_cells.view_of(), date_system)
+    }
+    if tick_opt is .Some(at) {
+        let _ = wb.set_tick(1, at)
+    }
+
+    let unsupported: Vec<UnsupportedFormula> = []
+    let compiled_cells: Vec<u64> = Vec.with_capacity(observed_formulas)
+    for idx in 0..source_cells.len() {
+        let src = source_cells[idx]
+        let .Some(formula) = src.formula else { continue }
+        let cid = src.cell
+        if array_formulas.lookup(CellCoord { sheet: cid.sheet, row: cid.row, column: cid.column }) is .Some(dims) {
+            wb.note_array_formula(cid, dims.0, dims.1)
+        }
+        match (try wb.set_formula_with_tables(cid, formula, tables)) {
+            .Ok(_) => compiled_cells.push(idx)
+            .Err(err) => {
+                let reason: str = bounded_formula_error(err)
+                unsupported.push(UnsupportedFormula { cell: cid, error: move err, reason: move reason })
+            }
+        }
+    }
+    replay_cached_randoms(mut wb, source_cells.view_of())
+    let loaded: u64 = compiled_cells.len()
+    let _ = wb.end_bulk()
+    ImportedWorkbook {
+        workbook: move wb
+        sheets: move sheets
+        source_sha256: source_sha256.clone()
+        date_system: date_system.as_str()
+        unsupported: move unsupported
+        skipped_sheets: skipped_sheets.clone()
+        source_cells: move source_cells
+        compiled_cells: move compiled_cells
+        formula_cells_observed: observed_formulas
+        formula_cells_loaded: loaded
+    }
+}
+
+priv fn cells_from_imported(
+    imported: ImportedWorkbook,
+    link_index: u32,
+    book_file: Option<str>,
+) -> Vec<CachedExternalCell> {
+    let out: Vec<CachedExternalCell> = []
+    for src in imported.source_cells {
+        let sidx: u64 = src.cell.sheet.to_u64()
+        if sidx >= imported.sheets.len() { continue }
+        out.push(CachedExternalCell {
+            link_index
+            book_file: book_file.clone()
+            sheet: imported.sheets[sidx].name.clone()
+            row: src.cell.row
+            column: src.cell.column
+            value: imported.workbook.value(src.cell)
+        })
+    }
+    move out
+}
+
+priv fn import_xlsx_bytes_inner(
+    raw: [u8],
+    limits: ImportLimits,
+    depth: u64,
+    mut used_cells: u64,
+    externals: Map<str, Vec<u8>>,
+) -> ImportedWorkbook fails { ImportError } {
+    if depth >= MAX_EXTERNAL_WORKBOOKS {
+        fail ImportError.Open("external workbook chain is too deep")
+    }
+    let opts = xlsx_zip_options()
+    let sha: str = sha256_hex(raw)
+    let opened = open_repaired_bytes(raw, opts)?
+    let source: calamine.Xlsx = move opened.0
+    let skipped_sheets: Vec<str> = move opened.1
+    let date_system: omasheets.calc.serial_date.DateSystem = if source.is_1904() {
+        .Excel1904
+    } else {
+        .Excel1900
+    }
+    let sheet_names: Vec<str> = source.sheet_names()
+    if sheet_names.len() > limits.max_sheets {
+        fail ImportError.TooManySheets { observed: sheet_names.len(), maximum: limits.max_sheets }
+    }
+    let archive = zip.Archive.from_bytes_with(raw, opts) catch {
+        e => fail ImportError.Open(std.text.show(e))
+    }
+    let wb_xml: str = read_zip_text(archive, opts, "xl/workbook.xml") ?? ""
+    let defined_names: Vec<DefinedName> = parse_defined_names(wb_xml)
+    let tables: Vec<omasheets.calc.StructuredTable> = read_tables_from_archive(archive, opts)
+    let array_formulas: Map<CellCoord, (u64, u64)> = read_array_formulas_from_archive(archive, opts)
+    let pivots: PivotLoad = read_pivots_from_archive(archive, opts, limits)
+
+    // External links (either load pre-read sibling workbook, or use cached part)
+    let ext_links = read_external_links_from_archive(archive, opts)
+    let ext_cells: Vec<CachedExternalCell> = []
+    let ext_sheets: Vec<ExternalSheetNote> = []
+    for link in ext_links {
+        let cache_sheets = external_sheet_names(link.xml)
+        let keep_cache: bool = link.basename_only && external_cache_has_cell(link.xml)
+        let loaded_live: bool = false
+        if !keep_cache {
+            if link.relative_target is .Some(rel_path) {
+                if externals.get_view(rel_path) is .Some(ext_bytes) {
+                    let snap_used: u64 = used_cells
+                    match (try import_xlsx_bytes_inner(ext_bytes.view_of(), limits, depth + 1, mut used_cells, externals)) {
+                        .Ok(ext_imp) => {
+                            used_cells = snap_used
+                            for sh in ext_imp.sheets {
+                                ext_sheets.push(ExternalSheetNote {
+                                    link_index: link.index
+                                    book_file: link.book_file.clone()
+                                    sheet: sh.name.clone()
+                                    broken: false
+                                })
+                            }
+                            let vals = cells_from_imported(ext_imp, link.index, link.book_file)
+                            charge_cells(mut used_cells, vals.len(), limits.max_cells)?
+                            for v in vals { ext_cells.push(v.clone()) }
+                            loaded_live = true
+                        }
+                        .Err(e) => {
+                            if is_limit_error(e) { fail e }
+                            used_cells = snap_used
+                        }
+                    }
+                }
+            }
+        }
+        if !loaded_live {
+            let failed = refresh_failed_sheets(link.xml)
+            for sname in cache_sheets {
+                ext_sheets.push(ExternalSheetNote {
+                    link_index: link.index
+                    book_file: link.book_file.clone()
+                    sheet: sname.clone()
+                    broken: failed.contains(sname)
+                })
+            }
+            append_external_cache(
+                link.xml,
+                link.index,
+                link.book_file,
+                mut used_cells,
+                limits.max_cells,
+                mut ext_cells,
+            )?
+        }
+    }
+
+    let occupied_sheets: Vec<OccupiedSheet> = Vec.with_capacity(sheet_names.len())
+    let observed_formulas: u64 = 0
+    for sname in sheet_names {
+        occupied_sheets.push(read_occupied_sheet(source, sname, limits, mut used_cells, mut observed_formulas)?)
+    }
+    build_imported_workbook(
+        occupied_sheets,
+        defined_names,
+        tables.view_of(),
+        ext_cells,
+        ext_sheets,
+        array_formulas,
+        pivots,
+        sha,
+        date_system,
+        skipped_sheets,
+        limits,
+    )?
+}
+
+/// Returns safe local relative paths of external workbooks referenced by `raw`.
+pub fn external_link_targets(raw: [u8]) -> Vec<str> {
+    let opts = xlsx_zip_options()
+    let .Ok(archive) = (try zip.Archive.from_bytes_with(raw, opts)) else { return [] }
+    let links = read_external_links_from_archive(archive, opts)
+    let out: Vec<str> = []
+    for link in links {
+        let keep_cache: bool = link.basename_only && external_cache_has_cell(link.xml)
+        if !keep_cache {
+            if link.relative_target is .Some(rel) {
+                if !out.contains(rel) { out.push(rel.clone()) }
+            }
+        }
+    }
+    move out
+}
+
+/// Pure-Blood bounded `.xlsx` import from raw bytes (uses embedded external link caches).
+pub fn import_xlsx_bytes(raw: [u8], limits: ImportLimits) -> ImportedWorkbook fails { ImportError } {
+    let used: u64 = 0
+    let empty: Map<str, Vec<u8>> = Map.new()
+    import_xlsx_bytes_inner(raw, limits, 0, mut used, empty)?
+}
+
+/// Pure-Blood bounded `.xlsx` import from raw bytes with pre-loaded sibling workbooks.
+pub fn import_xlsx_bytes_with_externals(
+    raw: [u8],
+    limits: ImportLimits,
+    externals: Map<str, Vec<u8>>,
+) -> ImportedWorkbook fails { ImportError } {
+    let used: u64 = 0
+    import_xlsx_bytes_inner(raw, limits, 0, mut used, externals)?
+}

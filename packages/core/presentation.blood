@@ -1,0 +1,679 @@
+namespace omasheets.core
+
+// Replayable sheet presentation, attached to row/column identities.
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Alignment {
+    General
+    Left
+    Center
+    Right
+}
+
+impl std.Default for Alignment {
+    fn default() -> Alignment { .General }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Border {
+    None
+    All
+    Bottom
+}
+
+impl std.Default for Border {
+    fn default() -> Border { .None }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CellStyle {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub font_size: Option<f64> = .None
+    pub foreground: Option<str> = .None
+    pub background: Option<str> = .None
+    pub alignment: Alignment = .General
+    pub wrap: bool = false
+    pub border: Border = .None
+    pub number_format: str = ""
+}
+
+pub fn CellStyle.default() -> CellStyle {
+    CellStyle {
+        bold: false
+        italic: false
+        underline: false
+        font_size: .None
+        foreground: .None
+        background: .None
+        alignment: .General
+        wrap: false
+        border: .None
+        number_format: ""
+    }
+}
+
+impl std.Default for CellStyle {
+    fn default() -> CellStyle { CellStyle.default() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valid_hex_color(color: str) -> bool {
+    let b: [u8] = color
+    if b.len() != 7 || b[0] != '#' { return false }
+    for i in 1..7 {
+        if !is_ascii_hexdigit(b[i]) { return false }
+    }
+    true
+}
+
+pub fn CellStyle.validate(style: CellStyle) fails { ApplyError } {
+    if style.font_size is .Some(size) {
+        if !size.is_finite() || size < 6.0 || size > 72.0 {
+            fail ApplyError.InvalidPresentation("Invalid cell style")
+        }
+    }
+    if style.number_format.len() > 128 || has_control_char(style.number_format) {
+        fail ApplyError.InvalidPresentation("Invalid cell style")
+    }
+    if style.foreground is .Some(fg) {
+        if !valid_hex_color(fg) { fail ApplyError.InvalidPresentation("Invalid cell style") }
+    }
+    if style.background is .Some(bg) {
+        if !valid_hex_color(bg) { fail ApplyError.InvalidPresentation("Invalid cell style") }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PresentedCell {
+    pub row: RowId
+    pub column: ColumnId
+    pub style: CellStyle = CellStyle.default()
+    pub note: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Region {
+    pub rows: Vec<RowId>
+    pub columns: Vec<ColumnId>
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Region.contains(reg: Region, row: RowId, column: ColumnId) -> bool {
+    reg.rows.contains(row) && reg.columns.contains(column)
+}
+
+priv fn contiguous_rows(items: [RowId], order: [RowId]) -> bool {
+    if items.len() == 0 { return false }
+    let start: Option<u64> = .None
+    for i in 0..order.len() {
+        if order[i] == items[0] { start = .Some(i); break }
+    }
+    let .Some(s) = start else { return false }
+    if s + items.len() > order.len() { return false }
+    for i in 0..items.len() {
+        if order[s + i] != items[i] { return false }
+    }
+    true
+}
+
+priv fn contiguous_cols(items: [ColumnId], order: [ColumnId]) -> bool {
+    if items.len() == 0 { return false }
+    let start: Option<u64> = .None
+    for i in 0..order.len() {
+        if order[i] == items[0] { start = .Some(i); break }
+    }
+    let .Some(s) = start else { return false }
+    if s + items.len() > order.len() { return false }
+    for i in 0..items.len() {
+        if order[s + i] != items[i] { return false }
+    }
+    true
+}
+
+pub fn Region.validate(reg: Region, rows: [RowId], columns: [ColumnId], limit: u64) fails { ApplyError }
+    requires limit > 0
+{
+    let rlen: u64 = reg.rows.len()
+    let clen: u64 = reg.columns.len()
+    if rlen > limit || clen > limit || (rlen > 0 && clen > limit / rlen) {
+        fail ApplyError.InvalidPresentation("Presentation range must be a bounded rectangle in current view order")
+    }
+    if !contiguous_rows(reg.rows.view_of(), rows) || !contiguous_cols(reg.columns.view_of(), columns) {
+        fail ApplyError.InvalidPresentation("Presentation range must be a bounded rectangle in current view order")
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Filter {
+    pub range: Region
+    pub column: ColumnId
+    pub text: str
+    pub case_sensitive: bool
+    pub header: bool
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Comparison {
+    Greater
+    Less
+    Equal
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ConditionalRule {
+    pub range: Region
+    pub comparison: Comparison
+    pub value: f64
+    pub style: CellStyle
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ChartKind {
+    Bar
+    Line
+    Pie
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Chart {
+    pub id: str
+    pub title: str
+    pub kind: ChartKind
+    pub range: Region
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RowHeightEntry {
+    pub row: RowId
+    pub height: f64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ColumnWidthEntry {
+    pub column: ColumnId
+    pub width: f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_row(rows: [RowId], target: RowId) -> bool {
+    for r in rows { if r == target { return true } }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_col(cols: [ColumnId], target: ColumnId) -> bool {
+    for c in cols { if c == target { return true } }
+    false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SheetPresentation {
+    pub cells: Vec<PresentedCell> = []
+    pub row_heights: Vec<RowHeightEntry> = []
+    pub column_widths: Vec<ColumnWidthEntry> = []
+    pub merges: Vec<Region> = []
+    pub frozen_rows: u64 = 0
+    pub frozen_columns: u64 = 0
+    pub show_grid_lines: bool = true
+    pub hidden: bool = false
+    pub filter: Option<Filter> = .None
+    pub conditional: Vec<ConditionalRule> = []
+    pub charts: Vec<Chart> = []
+}
+
+pub fn SheetPresentation.default() -> SheetPresentation {
+    SheetPresentation {
+        cells: []
+        row_heights: []
+        column_widths: []
+        merges: []
+        frozen_rows: 0
+        frozen_columns: 0
+        show_grid_lines: true
+        hidden: false
+        filter: .None
+        conditional: []
+        charts: []
+    }
+}
+
+impl std.Default for SheetPresentation {
+    fn default() -> SheetPresentation { SheetPresentation.default() }
+}
+
+pub fn SheetPresentation.is_default(p: SheetPresentation) -> bool {
+    p == SheetPresentation.default()
+}
+
+pub fn SheetPresentation.set_row_height(mut p: SheetPresentation, row: RowId, height: f64)
+    requires height > 0.0 && height < 1_000_000.0
+{
+    for i in 0..p.row_heights.len() {
+        if p.row_heights[i].row == row {
+            p.row_heights[i] = RowHeightEntry { row, height }
+            return
+        }
+    }
+    p.row_heights.push(RowHeightEntry { row, height })
+}
+
+pub fn SheetPresentation.row_height(p: SheetPresentation, row: RowId) -> Option<f64> {
+    for entry in p.row_heights {
+        if entry.row == row { return .Some(entry.height) }
+    }
+    .None
+}
+
+pub fn SheetPresentation.set_column_width(mut p: SheetPresentation, column: ColumnId, width: f64)
+    requires width > 0.0 && width < 1_000_000.0
+{
+    for i in 0..p.column_widths.len() {
+        if p.column_widths[i].column == column {
+            p.column_widths[i] = ColumnWidthEntry { column, width }
+            return
+        }
+    }
+    p.column_widths.push(ColumnWidthEntry { column, width })
+}
+
+pub fn SheetPresentation.column_width(p: SheetPresentation, column: ColumnId) -> Option<f64> {
+    for entry in p.column_widths {
+        if entry.column == column { return .Some(entry.width) }
+    }
+    .None
+}
+
+pub fn SheetPresentation.cell(p: SheetPresentation, cell: CellRef) -> Option<PresentedCell> {
+    for entry in p.cells {
+        if entry.row == cell.row && entry.column == cell.column {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+pub fn SheetPresentation.set_cell_style(mut p: SheetPresentation, cell: CellRef, move style: CellStyle) {
+    for i in 0..p.cells.len() {
+        if p.cells[i].row == cell.row && p.cells[i].column == cell.column {
+            p.cells[i].style = move style
+            return
+        }
+    }
+    p.cells.push(PresentedCell { row: cell.row, column: cell.column, style: move style, note: "" })
+}
+
+pub fn SheetPresentation.set_cell_note(mut p: SheetPresentation, cell: CellRef, note: str) {
+    for i in 0..p.cells.len() {
+        if p.cells[i].row == cell.row && p.cells[i].column == cell.column {
+            p.cells[i].note = note.clone()
+            return
+        }
+    }
+    p.cells.push(PresentedCell { row: cell.row, column: cell.column, style: CellStyle.default(), note: note.clone() })
+}
+
+pub fn SheetPresentation.check_anchor(p: SheetPresentation, row: RowId, column: ColumnId) fails { ApplyError } {
+    for range in p.merges {
+        if range.contains(row, column) && (row != range.rows[0] || column != range.columns[0]) {
+            fail ApplyError.InvalidPresentation("Only the top-left cell of a merged range can hold a value")
+        }
+    }
+}
+
+pub fn SheetPresentation.validate_axes(p: SheetPresentation, rows: [RowId], columns: [ColumnId]) fails { ApplyError } {
+    if p.cells.len() > 10_000
+        || p.row_heights.len() > 10_000
+        || p.column_widths.len() > 1_000
+        || p.merges.len() > 1_000
+        || p.conditional.len() > 32
+        || p.charts.len() > 16
+        || p.frozen_rows > rows.len()
+        || p.frozen_columns > columns.len()
+        || std.json.encode(p).len() > 2 * 1024 * 1024
+    {
+        fail ApplyError.InvalidPresentation("Sheet presentation exceeds its bounds")
+    }
+    let seen_cells: Set<(RowId, ColumnId)> = Set.new()
+    for cell in p.cells {
+        cell.style.validate()?
+        if cell.note.len() > 8192
+            || !has_row(rows, cell.row)
+            || !has_col(columns, cell.column)
+            || !seen_cells.insert((cell.row, cell.column))
+        {
+            fail ApplyError.InvalidPresentation("Invalid or repeated presentation cell")
+        }
+    }
+    let seen_rh: Set<RowId> = Set.new()
+    for rh in p.row_heights {
+        if !has_row(rows, rh.row)
+            || !rh.height.is_finite()
+            || rh.height < 16.0
+            || rh.height > 600.0
+            || !seen_rh.insert(rh.row)
+        {
+            fail ApplyError.InvalidPresentation("Invalid row height or column width")
+        }
+    }
+    let seen_cw: Set<ColumnId> = Set.new()
+    for cw in p.column_widths {
+        if !has_col(columns, cw.column)
+            || !cw.width.is_finite()
+            || cw.width < 24.0
+            || cw.width > 1200.0
+            || !seen_cw.insert(cw.column)
+        {
+            fail ApplyError.InvalidPresentation("Invalid row height or column width")
+        }
+    }
+    for i in 0..p.merges.len() {
+        p.merges[i].validate(rows, columns, 10_000)?
+        for j in 0..i {
+            let row_overlap: bool = for r in p.merges[i].rows {
+                if p.merges[j].rows.contains(r) { break true }
+            } else { false }
+            if row_overlap {
+                for c in p.merges[i].columns {
+                    if p.merges[j].columns.contains(c) {
+                        fail ApplyError.InvalidPresentation("Merged ranges cannot overlap")
+                    }
+                }
+            }
+        }
+    }
+    if p.filter is .Some(f) {
+        f.range.validate(rows, columns, 100_000)?
+        if !f.range.columns.contains(f.column) || f.text.len() > 1024 {
+            fail ApplyError.InvalidPresentation("Invalid sheet filter")
+        }
+    }
+    for rule in p.conditional {
+        rule.range.validate(rows, columns, 100_000)?
+        rule.style.validate()?
+        if !rule.value.is_finite() {
+            fail ApplyError.InvalidPresentation("Conditional thresholds must be finite")
+        }
+    }
+    let seen_charts: Set<str> = Set.new()
+    for chart in p.charts {
+        chart.range.validate(rows, columns, 1_000)?
+        if chart.range.rows.len() < 2
+            || chart.range.columns.len() < 2
+            || chart.range.columns.len() > 9
+            || chart.id.is_empty()
+            || chart.id.len() > 128
+            || !seen_charts.insert(chart.id.clone())
+            || chart.title.trim().is_empty()
+            || chart.title.len() > 255
+        {
+            fail ApplyError.InvalidPresentation("A chart needs a unique name, header row, category column and 1-8 value columns")
+        }
+    }
+}
+
+pub fn SheetPresentation.validate(p: SheetPresentation, document: Document, sheet: SheetId) fails { ApplyError } {
+    let state: Sheet = document.get_sheet_cloned(sheet)?
+    if p.is_default() { return }
+    p.validate_axes(state.rows.view_of(), state.columns.view_of())?
+    let view_cells: Vec<CellRef> = document.cells_in_view(sheet)
+    for cell in view_cells {
+        if state.cells.get_view((cell.row, cell.column)) is .Some(cs) {
+            let is_blank: bool = match cs.input {
+                .Value { value } => value is .Blank
+                .Formula { .. } => false
+            }
+            if !is_blank {
+                p.check_anchor(cell.row, cell.column)?
+            }
+        }
+    }
+}
+
+pub fn SheetPresentation.canonicalize(mut p: SheetPresentation) {
+    let default_style: CellStyle = CellStyle.default()
+    let kept: Vec<PresentedCell> = []
+    for c in p.cells {
+        if c.style != default_style || !c.note.is_empty() {
+            kept.push(c.clone())
+        }
+    }
+    kept.sort_by { a, b =>
+        let r = a.row.cmp(b.row)
+        if r == .Equal { a.column.cmp(b.column) } else { r }
+    }
+    p.cells = move kept
+    p.row_heights.sort_by { a, b => a.row.cmp(b.row) }
+    p.column_widths.sort_by { a, b => a.column.cmp(b.column) }
+}
+
+pub fn SheetPresentation.remap(mut p: SheetPresentation, rows: Map<RowId, RowId>, columns: Map<ColumnId, ColumnId>) {
+    for i in 0..p.cells.len() {
+        if rows.lookup(p.cells[i].row) is .Some(nr) { p.cells[i].row = nr }
+        if columns.lookup(p.cells[i].column) is .Some(nc) { p.cells[i].column = nc }
+    }
+    for i in 0..p.row_heights.len() {
+        if rows.lookup(p.row_heights[i].row) is .Some(nr) { p.row_heights[i].row = nr }
+    }
+    for i in 0..p.column_widths.len() {
+        if columns.lookup(p.column_widths[i].column) is .Some(nc) { p.column_widths[i].column = nc }
+    }
+    for m in mut p.merges {
+        remap_region(mut m, rows, columns)
+    }
+    if p.filter is .Some(f) {
+        let nf: Filter = f.clone()
+        remap_region(mut nf.range, rows, columns)
+        if columns.lookup(nf.column) is .Some(nc) { nf.column = nc }
+        p.filter = .Some(move nf)
+    }
+    for rule in mut p.conditional {
+        remap_region(mut rule.range, rows, columns)
+    }
+    for chart in mut p.charts {
+        remap_region(mut chart.range, rows, columns)
+    }
+    p.canonicalize()
+}
+
+priv fn remap_region(mut reg: Region, rows: Map<RowId, RowId>, columns: Map<ColumnId, ColumnId>) {
+    for i in 0..reg.rows.len() {
+        if rows.lookup(reg.rows[i]) is .Some(nr) { reg.rows[i] = nr }
+    }
+    for i in 0..reg.columns.len() {
+        if columns.lookup(reg.columns[i]) is .Some(nc) { reg.columns[i] = nc }
+    }
+}
+
+priv fn expand_rows(mut items: Vec<RowId>, order: [RowId]) {
+    if items.len() == 0 { return }
+    let first: RowId = items[0]
+    let last: RowId = items[items.len() - 1]
+    let start: Option<u64> = .None
+    let end: Option<u64> = .None
+    for i in 0..order.len() {
+        if order[i] == first && start is .None { start = .Some(i) }
+        if order[i] == last { end = .Some(i) }
+    }
+    if start is .Some(s) && end is .Some(e) && s <= e {
+        let out: Vec<RowId> = Vec.with_capacity(e - s + 1)
+        for i in s..=e { out.push(order[i]) }
+        items = move out
+    }
+}
+
+priv fn expand_cols(mut items: Vec<ColumnId>, order: [ColumnId]) {
+    if items.len() == 0 { return }
+    let first: ColumnId = items[0]
+    let last: ColumnId = items[items.len() - 1]
+    let start: Option<u64> = .None
+    let end: Option<u64> = .None
+    for i in 0..order.len() {
+        if order[i] == first && start is .None { start = .Some(i) }
+        if order[i] == last { end = .Some(i) }
+    }
+    if start is .Some(s) && end is .Some(e) && s <= e {
+        let out: Vec<ColumnId> = Vec.with_capacity(e - s + 1)
+        for i in s..=e { out.push(order[i]) }
+        items = move out
+    }
+}
+
+priv fn retained_freeze_rows(count: u64, old: [RowId], current: [RowId]) -> u64 {
+    if count == 0 || count > old.len() { return 0 }
+    let last: RowId = old[count - 1]
+    for i in 0..current.len() {
+        if current[i] == last { return i + 1 }
+    }
+    0
+}
+
+priv fn retained_freeze_cols(count: u64, old: [ColumnId], current: [ColumnId]) -> u64 {
+    if count == 0 || count > old.len() { return 0 }
+    let last: ColumnId = old[count - 1]
+    for i in 0..current.len() {
+        if current[i] == last { return i + 1 }
+    }
+    0
+}
+
+pub fn SheetPresentation.inserted(
+    mut p: SheetPresentation,
+    old_rows: [RowId],
+    old_columns: [ColumnId],
+    rows: [RowId],
+    columns: [ColumnId],
+) fails { ApplyError } {
+    if p.is_default() { return }
+    p.frozen_rows = retained_freeze_rows(p.frozen_rows, old_rows, rows)
+    p.frozen_columns = retained_freeze_cols(p.frozen_columns, old_columns, columns)
+    for m in mut p.merges {
+        expand_rows(mut m.rows, rows)
+        expand_cols(mut m.columns, columns)
+    }
+    if p.filter is .Some(f) {
+        let nf: Filter = f.clone()
+        expand_rows(mut nf.range.rows, rows)
+        expand_cols(mut nf.range.columns, columns)
+        p.filter = .Some(move nf)
+    }
+    for rule in mut p.conditional {
+        expand_rows(mut rule.range.rows, rows)
+        expand_cols(mut rule.range.columns, columns)
+    }
+    for chart in mut p.charts {
+        expand_rows(mut chart.range.rows, rows)
+        expand_cols(mut chart.range.columns, columns)
+    }
+    p.validate_axes(rows, columns)?
+}
+
+priv fn region_intact(reg: Region, rows: [RowId], columns: [ColumnId]) -> bool {
+    for r in reg.rows {
+        if !has_row(rows, r) { return false }
+    }
+    for c in reg.columns {
+        if !has_col(columns, c) { return false }
+    }
+    true
+}
+
+pub fn SheetPresentation.deleted(
+    mut p: SheetPresentation,
+    old_rows: [RowId],
+    old_columns: [ColumnId],
+    rows: [RowId],
+    columns: [ColumnId],
+) {
+    if p.is_default() { return }
+    let fr: u64 = 0
+    let rlim: u64 = if p.frozen_rows < old_rows.len() { p.frozen_rows } else { old_rows.len() }
+    for i in 0..rlim {
+        if has_row(rows, old_rows[i]) { fr += 1 }
+    }
+    p.frozen_rows = fr
+    let fc: u64 = 0
+    let clim: u64 = if p.frozen_columns < old_columns.len() { p.frozen_columns } else { old_columns.len() }
+    for i in 0..clim {
+        if has_col(columns, old_columns[i]) { fc += 1 }
+    }
+    p.frozen_columns = fc
+    let kept_cells: Vec<PresentedCell> = []
+    for c in p.cells {
+        if has_row(rows, c.row) && has_col(columns, c.column) { kept_cells.push(c.clone()) }
+    }
+    p.cells = move kept_cells
+    let kept_rh: Vec<RowHeightEntry> = []
+    for rh in p.row_heights {
+        if has_row(rows, rh.row) { kept_rh.push(rh) }
+    }
+    p.row_heights = move kept_rh
+    let kept_cw: Vec<ColumnWidthEntry> = []
+    for cw in p.column_widths {
+        if has_col(columns, cw.column) { kept_cw.push(cw) }
+    }
+    p.column_widths = move kept_cw
+    let kept_merges: Vec<Region> = []
+    for m in p.merges {
+        if region_intact(m, rows, columns) { kept_merges.push(m.clone()) }
+    }
+    p.merges = move kept_merges
+    if p.filter is .Some(f) {
+        if !region_intact(f.range, rows, columns) {
+            p.filter = .None
+        }
+    }
+    let kept_cond: Vec<ConditionalRule> = []
+    for rule in p.conditional {
+        if region_intact(rule.range, rows, columns) { kept_cond.push(rule.clone()) }
+    }
+    p.conditional = move kept_cond
+    let kept_charts: Vec<Chart> = []
+    for chart in p.charts {
+        if region_intact(chart.range, rows, columns) { kept_charts.push(chart.clone()) }
+    }
+    p.charts = move kept_charts
+}
+
+priv fn sort_region_rows(mut reg: Region, rows: [RowId]) {
+    let pos: Map<RowId, u64> = Map.new()
+    for i in 0..rows.len() { pos.insert(rows[i], i) }
+    reg.rows.sort_by { a, b =>
+        let pa: u64 = pos.lookup(a) ?? std.u64.MAX
+        let pb: u64 = pos.lookup(b) ?? std.u64.MAX
+        pa.cmp(pb)
+    }
+}
+
+pub fn SheetPresentation.reordered(mut p: SheetPresentation, rows: [RowId], columns: [ColumnId]) fails { ApplyError } {
+    if p.is_default() { return }
+    for m in mut p.merges {
+        sort_region_rows(mut m, rows)
+    }
+    if p.filter is .Some(f) {
+        let nf: Filter = f.clone()
+        sort_region_rows(mut nf.range, rows)
+        p.filter = .Some(move nf)
+    }
+    for rule in mut p.conditional {
+        sort_region_rows(mut rule.range, rows)
+    }
+    for chart in mut p.charts {
+        sort_region_rows(mut chart.range, rows)
+    }
+    p.validate_axes(rows, columns)?
+}

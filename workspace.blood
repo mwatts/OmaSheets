@@ -1,0 +1,4 @@
+/// OmaSheets Blood workspace.
+Workspace {
+    members: ["packages/*"]
+}

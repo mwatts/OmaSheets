@@ -13,6 +13,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  blood:
+    name: Blood workspace and corpus calc parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood 0.0.23
+        run: |
+          ver=0.0.23
+          archive="blood-$ver-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          tmp=$(mktemp -d)
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          rm -rf "$tmp"
+      - name: Check, lint, and test all Blood packages
+        run: |
+          blood --version
+          blood pkg lock --offline || blood pkg lock
+          blood check
+          blood lint
+          blood test
+      - name: Build Blood binaries
+        run: |
+          mkdir -p target/blood
+          blood build omasheets.corpus.main -o target/blood/omasheets-corpus
+          blood build omasheets.service.main -o target/blood/omasheets-service
+          blood build omasheets.ui.main -o target/blood/omasheets-view
+          blood build omasheets.cli.main -o target/blood/omasheets
+          target/blood/omasheets --version
+          target/blood/omasheets doctor --json
+      - name: Verify sparse and M0 corpus calc parity against Rust oracle
+        run: |
+          pip install --disable-pip-version-check uv==0.12.20
+          cargo build --release -p omasheets-xlsx --bin omasheets-xlsx-score --no-default-features
+          uv run --no-project --with openpyxl==3.1.5 python -m scripts.check_import_corpus \
+            "$RUNNER_TEMP/blood-corpus" \
+            --corpus-bin target/blood/omasheets-corpus --independent-reader
+          target/blood/omasheets-corpus compare \
+            "$RUNNER_TEMP/blood-corpus/manifest.jsonl" \
+            "$RUNNER_TEMP/blood-corpus/workbooks" \
+            "$RUNNER_TEMP/blood-vs-rust-sparse.json" \
+            --rust-score-bin target/release/omasheets-xlsx-score
+          mkdir -p "$RUNNER_TEMP/blood-m0/workbooks"
+          uv run --no-project python scripts/generate_m0_xlsx.py --rows 250 --date-rows 20 --operator-rows 20 --date-system 1900 "$RUNNER_TEMP/blood-m0/workbooks/m0-1900.xlsx"
+          uv run --no-project python scripts/generate_m0_xlsx.py --rows 250 --date-rows 20 --operator-rows 20 --date-system 1904 "$RUNNER_TEMP/blood-m0/workbooks/m0-1904.xlsx"
+          target/blood/omasheets-corpus index "$RUNNER_TEMP/blood-m0/workbooks" "$RUNNER_TEMP/blood-m0/manifest.jsonl"
+          target/blood/omasheets-corpus compare \
+            "$RUNNER_TEMP/blood-m0/manifest.jsonl" \
+            "$RUNNER_TEMP/blood-m0/workbooks" \
+            "$RUNNER_TEMP/blood-vs-rust-m0.json" \
+            --rust-score-bin target/release/omasheets-xlsx-score
+
   setup:
     name: Desktop installer window
     runs-on: ubuntu-latest

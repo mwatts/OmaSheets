@@ -1,0 +1,403 @@
+namespace omasheets.core
+
+priv const ID_DOMAIN: str = "omasheets-core/id/v1"
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+// ---------------------------------------------------------------------------
+// Byte, hex, ASCII and A1 helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+pub fn is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+pub fn is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+pub fn is_ascii_alphabetic(b: u8) -> bool {
+    is_ascii_upper(b) || is_ascii_lower(b)
+}
+
+pub fn is_ascii_alphanumeric(b: u8) -> bool {
+    is_ascii_alphabetic(b) || is_ascii_digit(b)
+}
+
+pub fn is_ascii_hexdigit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+pub fn is_ascii_whitespace(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if is_ascii_upper(b) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if is_ascii_lower(b) {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if is_ascii_upper(ca) { ca + 32 } else { ca }
+        let lb: u8 = if is_ascii_upper(cb) { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+pub fn has_control_char(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return true }
+    }
+    false
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+pub fn encode_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(HEX_DIGITS.byte((b >> 4).to_u64()))
+        out.push_byte(HEX_DIGITS.byte((b & 15).to_u64()))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn decode_hex(text: str, length: u64) -> Option<Vec<u8>> {
+    if text.len() != length * 2 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(length)
+    for i in 0..length {
+        let .Some(hi) = hex_nibble(text.byte(i * 2)) else { return .None }
+        let .Some(lo) = hex_nibble(text.byte(i * 2 + 1)) else { return .None }
+        out.push((hi << 4) | lo)
+    }
+    .Some(move out)
+}
+
+priv fn read_u64_be(bytes: [u8], off: u64) -> u64 {
+    (bytes[off].to_u64() << 56)
+        | (bytes[off + 1].to_u64() << 48)
+        | (bytes[off + 2].to_u64() << 40)
+        | (bytes[off + 3].to_u64() << 32)
+        | (bytes[off + 4].to_u64() << 24)
+        | (bytes[off + 5].to_u64() << 16)
+        | (bytes[off + 6].to_u64() << 8)
+        | bytes[off + 7].to_u64()
+}
+
+priv fn write_u64_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 56) & 255).to_u8())
+    out.push(((v >> 48) & 255).to_u8())
+    out.push(((v >> 40) & 255).to_u8())
+    out.push(((v >> 32) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+// ---------------------------------------------------------------------------
+// ObjectId (128-bit stable identity) and EventId (256-bit content address)
+// ---------------------------------------------------------------------------
+
+/// A 128-bit stable identity, rendered as 32 lowercase hex characters.
+/// Stored as two big-endian `u64` words so `Ord` matches exact byte order.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ObjectId {
+    pub hi: u64
+    pub lo: u64
+}
+
+pub fn ObjectId.derive(seed: [u8], kind: str, ordinal: u64) -> ObjectId {
+    let h = std.crypto.Sha256.new()
+    let zero: [u8; 1] = [0]
+    h.update(std.bytes.of_str(ID_DOMAIN).view_of())
+    h.update(zero)
+    h.update(seed)
+    h.update(zero)
+    h.update(std.bytes.of_str(kind).view_of())
+    h.update(zero)
+    let ord_bytes = std.bytes.Bytes.with_capacity(8)
+    ord_bytes.push_u64_be(ordinal)
+    h.update(ord_bytes.view_of())
+    let digest: [u8; 32] = h.finish()
+    ObjectId {
+        hi: read_u64_be(digest, 0)
+        lo: read_u64_be(digest, 8)
+    }
+}
+
+pub fn ObjectId.from_seed(seed: str) -> ObjectId {
+    ObjectId.derive(std.bytes.of_str(seed).view_of(), "seed", 0)
+}
+
+pub fn ObjectId.to_bytes(id: ObjectId) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16)
+    write_u64_be(mut out, id.hi)
+    write_u64_be(mut out, id.lo)
+    move out
+}
+
+pub fn ObjectId.to_hex(id: ObjectId) -> str {
+    let bytes: Vec<u8> = id.to_bytes()
+    encode_hex(bytes.view_of())
+}
+
+pub fn ObjectId.parse(text: str) -> Option<ObjectId> {
+    let .Some(bytes) = decode_hex(text, 16) else { return .None }
+    .Some(ObjectId {
+        hi: read_u64_be(bytes.view_of(), 0)
+        lo: read_u64_be(bytes.view_of(), 8)
+    })
+}
+
+impl std.Json for ObjectId {
+    fn to_json(x: ObjectId, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.to_hex())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ObjectId fails { std.json.Bad } {
+        ObjectId.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ObjectId fails { std.json.Bad } {
+        let start: u64 = at
+        let s: str = std.json.get_str(bytes, mut at)?
+        match ObjectId.parse(s) {
+            .Some(id) => id
+            .None => fail std.json.Bad { at: start, field: .None, expected: "32 hex characters", found: .Str }
+        }
+    }
+    fn absent() -> ObjectId fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ObjectId", found: .Missing }
+    }
+}
+
+/// Content address of an event: SHA-256 over its canonical bytes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EventId {
+    pub b0: u64
+    pub b1: u64
+    pub b2: u64
+    pub b3: u64
+}
+
+pub fn EventId.from_digest(digest: [u8; 32]) -> EventId {
+    EventId {
+        b0: read_u64_be(digest, 0)
+        b1: read_u64_be(digest, 8)
+        b2: read_u64_be(digest, 16)
+        b3: read_u64_be(digest, 24)
+    }
+}
+
+pub fn EventId.to_bytes(id: EventId) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    write_u64_be(mut out, id.b0)
+    write_u64_be(mut out, id.b1)
+    write_u64_be(mut out, id.b2)
+    write_u64_be(mut out, id.b3)
+    move out
+}
+
+pub fn EventId.to_hex(id: EventId) -> str {
+    let bytes: Vec<u8> = id.to_bytes()
+    encode_hex(bytes.view_of())
+}
+
+pub fn EventId.parse(text: str) -> Option<EventId> {
+    let .Some(bytes) = decode_hex(text, 32) else { return .None }
+    .Some(EventId {
+        b0: read_u64_be(bytes.view_of(), 0)
+        b1: read_u64_be(bytes.view_of(), 8)
+        b2: read_u64_be(bytes.view_of(), 16)
+        b3: read_u64_be(bytes.view_of(), 24)
+    })
+}
+
+impl std.Json for EventId {
+    fn to_json(x: EventId, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.to_hex())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EventId fails { std.json.Bad } {
+        EventId.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EventId fails { std.json.Bad } {
+        let start: u64 = at
+        let s: str = std.json.get_str(bytes, mut at)?
+        match EventId.parse(s) {
+            .Some(id) => id
+            .None => fail std.json.Bad { at: start, field: .None, expected: "64 hex characters", found: .Str }
+        }
+    }
+    fn absent() -> EventId fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "EventId", found: .Missing }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed stable IDs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct DocumentId { pub id: ObjectId }
+pub fn DocumentId.derive(seed: [u8], ordinal: u64) -> DocumentId { DocumentId { id: ObjectId.derive(seed, "document", ordinal) } }
+pub fn DocumentId.from_seed(seed: str) -> DocumentId { DocumentId { id: ObjectId.from_seed(seed) } }
+pub fn DocumentId.to_hex(x: DocumentId) -> str { x.id.to_hex() }
+pub fn DocumentId.parse(text: str) -> Option<DocumentId> { ObjectId.parse(text).map { move id => DocumentId { id } } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct SheetId { pub id: ObjectId }
+pub fn SheetId.derive(seed: [u8], ordinal: u64) -> SheetId { SheetId { id: ObjectId.derive(seed, "sheet", ordinal) } }
+pub fn SheetId.from_seed(seed: str) -> SheetId { SheetId { id: ObjectId.from_seed(seed) } }
+pub fn SheetId.to_hex(x: SheetId) -> str { x.id.to_hex() }
+pub fn SheetId.parse(text: str) -> Option<SheetId> { ObjectId.parse(text).map { move id => SheetId { id } } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct RowId { pub id: ObjectId }
+pub fn RowId.derive(seed: [u8], ordinal: u64) -> RowId { RowId { id: ObjectId.derive(seed, "row", ordinal) } }
+pub fn RowId.from_seed(seed: str) -> RowId { RowId { id: ObjectId.from_seed(seed) } }
+pub fn RowId.to_hex(x: RowId) -> str { x.id.to_hex() }
+pub fn RowId.parse(text: str) -> Option<RowId> { ObjectId.parse(text).map { move id => RowId { id } } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct ColumnId { pub id: ObjectId }
+pub fn ColumnId.derive(seed: [u8], ordinal: u64) -> ColumnId { ColumnId { id: ObjectId.derive(seed, "column", ordinal) } }
+pub fn ColumnId.from_seed(seed: str) -> ColumnId { ColumnId { id: ObjectId.from_seed(seed) } }
+pub fn ColumnId.to_hex(x: ColumnId) -> str { x.id.to_hex() }
+pub fn ColumnId.parse(text: str) -> Option<ColumnId> { ObjectId.parse(text).map { move id => ColumnId { id } } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct TableId { pub id: ObjectId }
+pub fn TableId.derive(seed: [u8], ordinal: u64) -> TableId { TableId { id: ObjectId.derive(seed, "table", ordinal) } }
+pub fn TableId.from_seed(seed: str) -> TableId { TableId { id: ObjectId.from_seed(seed) } }
+pub fn TableId.to_hex(x: TableId) -> str { x.id.to_hex() }
+pub fn TableId.parse(text: str) -> Option<TableId> { ObjectId.parse(text).map { move id => TableId { id } } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct BranchId { pub id: ObjectId }
+pub fn BranchId.derive(seed: [u8], ordinal: u64) -> BranchId { BranchId { id: ObjectId.derive(seed, "branch", ordinal) } }
+pub fn BranchId.from_seed(seed: str) -> BranchId { BranchId { id: ObjectId.from_seed(seed) } }
+pub fn BranchId.to_hex(x: BranchId) -> str { x.id.to_hex() }
+pub fn BranchId.parse(text: str) -> Option<BranchId> { ObjectId.parse(text).map { move id => BranchId { id } } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct ProposalId { pub id: ObjectId }
+pub fn ProposalId.derive(seed: [u8], ordinal: u64) -> ProposalId { ProposalId { id: ObjectId.derive(seed, "proposal", ordinal) } }
+pub fn ProposalId.from_seed(seed: str) -> ProposalId { ProposalId { id: ObjectId.from_seed(seed) } }
+pub fn ProposalId.to_hex(x: ProposalId) -> str { x.id.to_hex() }
+pub fn ProposalId.parse(text: str) -> Option<ProposalId> { ObjectId.parse(text).map { move id => ProposalId { id } } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct ImportId { pub id: ObjectId }
+pub fn ImportId.derive(seed: [u8], ordinal: u64) -> ImportId { ImportId { id: ObjectId.derive(seed, "import", ordinal) } }
+pub fn ImportId.from_seed(seed: str) -> ImportId { ImportId { id: ObjectId.from_seed(seed) } }
+pub fn ImportId.to_hex(x: ImportId) -> str { x.id.to_hex() }
+pub fn ImportId.parse(text: str) -> Option<ImportId> { ObjectId.parse(text).map { move id => ImportId { id } } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct CheckId { pub id: ObjectId }
+pub fn CheckId.derive(seed: [u8], ordinal: u64) -> CheckId { CheckId { id: ObjectId.derive(seed, "check", ordinal) } }
+pub fn CheckId.from_seed(seed: str) -> CheckId { CheckId { id: ObjectId.from_seed(seed) } }
+pub fn CheckId.to_hex(x: CheckId) -> str { x.id.to_hex() }
+pub fn CheckId.parse(text: str) -> Option<CheckId> { ObjectId.parse(text).map { move id => CheckId { id } } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WatchId { pub id: ObjectId }
+pub fn WatchId.derive(seed: [u8], ordinal: u64) -> WatchId { WatchId { id: ObjectId.derive(seed, "watch", ordinal) } }
+pub fn WatchId.from_seed(seed: str) -> WatchId { WatchId { id: ObjectId.from_seed(seed) } }
+pub fn WatchId.to_hex(x: WatchId) -> str { x.id.to_hex() }
+pub fn WatchId.parse(text: str) -> Option<WatchId> { ObjectId.parse(text).map { move id => WatchId { id } } }
+
+// ---------------------------------------------------------------------------
+// A1 coordinate helpers
+// ---------------------------------------------------------------------------
+
+/// Parses a single A1 cell address into zero-based `(row, column)` view positions.
+pub fn parse_a1(address: str) -> Option<(u64, u64)> {
+    let trimmed: str = address.trim()
+    let cleaned: str = ascii_upper(trimmed.replace("$", ""))
+    let split: u64 = cleaned.len()
+    for i in 0..cleaned.len() {
+        if is_ascii_digit(cleaned.byte(i)) {
+            split = i
+            break
+        }
+    }
+    if split == 0 || split >= cleaned.len() { return .None }
+    let letters: view str = cleaned[0..split]
+    let digits: view str = cleaned[split..cleaned.len()]
+    let column: u64 = 0
+    for i in 0..letters.len() {
+        let b: u8 = letters.byte(i)
+        if !is_ascii_upper(b) { return .None }
+        if column > (std.u64.MAX - 27) / 26 { return .None }
+        column = column * 26 + (b - 65).to_u64() + 1
+    }
+    for i in 0..digits.len() {
+        if !is_ascii_digit(digits.byte(i)) { return .None }
+    }
+    let parsed_row: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(row) = parsed_row else { return .None }
+    if row == 0 { return .None }
+    .Some((row - 1, column - 1))
+}
+
+pub fn column_letters(column_in: u64) -> str {
+    let column: u64 = column_in
+    let letters: Vec<u8> = []
+    loop {
+        letters.push((65 + (column % 26)).to_u8())
+        if column < 26 { break }
+        column = column / 26 - 1
+    }
+    letters.reverse()
+    (try std.text.from_utf8(letters)).ok() ?? ""
+}

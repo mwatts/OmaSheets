@@ -1,0 +1,157 @@
+namespace omasheets.store
+
+// Single-file SQLite event store backed by `EventStoreBackend.Bsqlite`.
+
+pub const SCHEMA_VERSION: i64 = 1
+pub const DEFAULT_SNAPSHOT_INTERVAL: u64 = 100
+pub const MAX_MERGE_EVENTS: u64 = 10_000
+/// Value of `meta.format` for a native OmaSheets document store.
+pub const FORMAT_MARKER: str = "omasheets-store"
+
+@derive(Eq, Show)
+pub enum StoreError {
+    Sqlite(str)
+    Json(str)
+    Apply(omasheets.core.ApplyError)
+    NotADocumentStore(str)
+    UnsupportedSchema(i64)
+    UnknownBranch(str)
+    DuplicateBranch(str)
+    UnknownEvent(omasheets.core.EventId)
+    CorruptLog(str)
+    Unauthorized(str)
+    ChecksFailed(Vec<omasheets.core.CheckResult>)
+    Conflicts(Vec<omasheets.core.Touch>)
+    NothingToMerge
+    TooManyEvents(u64)
+    WrongFormat {
+        path: str
+        found: Option<str>
+    }
+}
+
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .Sqlite(detail) => "sqlite: $detail"
+        .Json(detail) => "json: $detail"
+        .Apply(err) => "event rejected: ${err.message()}"
+        .NotADocumentStore(path) => "$path is not an OmaSheets store"
+        .UnsupportedSchema(ver) => "unsupported store schema $ver"
+        .UnknownBranch(name) => "unknown branch $name"
+        .DuplicateBranch(name) => "branch $name already exists"
+        .UnknownEvent(id) => "unknown event ${id.to_hex()}"
+        .CorruptLog(detail) => "corrupt event log: $detail"
+        .Unauthorized(detail) => "not authorized: $detail"
+        .ChecksFailed(results) => "${results.len()} error-severity check(s) failed"
+        .Conflicts(touches) => "${touches.len()} conflicting object(s)"
+        .NothingToMerge => "the source branch has no new events"
+        .TooManyEvents(count) => "$count events exceed the bound"
+        .WrongFormat { path, found } => match found {
+            .Some(f) => "$path is not an OmaSheets store (format $f, expected $FORMAT_MARKER)"
+            .None => "$path is not an OmaSheets store (missing format marker $FORMAT_MARKER)"
+        }
+    }
+}
+
+/// How a branch was loaded, for evidence and tests.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum LoadPath {
+    FullReplay
+    SnapshotPlusTail
+    SnapshotRejected
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoadReport {
+    pub branch: str
+    pub path: LoadPath
+    pub events_replayed: u64
+    pub event_count: u64
+    pub head: Option<omasheets.core.EventId>
+    pub digest: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WatchedChange {
+    pub watch: omasheets.core.WatchId
+    pub name: str
+    pub cell: omasheets.core.CellRef
+    pub before: omasheets.core.CellValue
+    pub after: omasheets.core.CellValue
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OperationSummary {
+    pub event: omasheets.core.EventId
+    pub actor: omasheets.core.Actor
+    pub timestamp: i64
+    pub operation: str
+    pub touches: Vec<omasheets.core.Touch>
+}
+
+/// A semantic comparison of two branches since their common base.
+@derive(Eq, Show, std.Json)
+pub struct BranchDiff {
+    pub source: str
+    pub target: str
+    pub base: omasheets.core.EventId
+    pub source_operations: Vec<OperationSummary>
+    pub target_operations: Vec<OperationSummary>
+    pub watched_changes: Vec<WatchedChange>
+    pub conflicts: Vec<omasheets.core.Touch>
+    pub source_checks: Vec<omasheets.core.CheckResult>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MergeReport {
+    pub source: str
+    pub target: str
+    pub replayed: Vec<omasheets.core.EventId>
+    pub record: omasheets.core.EventId
+    pub digest: str
+}
+
+// ---------------------------------------------------------------------------
+// Backend row transfer records
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct EventRow {
+    pub id: str
+    pub parent: Option<str>
+    pub branch: str
+    pub actor_kind: str
+    pub actor_id: str
+    pub timestamp: i64
+    pub canonical: str
+}
+
+@derive(Eq, Show)
+pub struct StoredEventRow {
+    pub seq: i64
+    pub canonical: str
+}
+
+@derive(Eq, Show)
+pub struct BranchRow {
+    pub id: str
+    pub name: str
+    pub parent: Option<str>
+    pub base_event: Option<str>
+    pub head: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct SnapshotRow {
+    pub branch: str
+    pub seq: i64
+    pub head: str
+    pub event_count: i64
+    pub digest: str
+    pub payload: str
+}
+
+pub fn operation_label(operation: omasheets.core.Operation) -> str {
+    operation.label()
+}

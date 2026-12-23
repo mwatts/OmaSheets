@@ -1,0 +1,701 @@
+namespace omasheets.calc
+
+// --- Statistics, math, financial, and text builtins ---
+
+pub fn f64_cmp_total(a: f64, b: f64) -> Ordering {
+    if a.is_nan() && b.is_nan() { return .Equal }
+    if a.is_nan() { return .Greater }
+    if b.is_nan() { return .Less }
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DeviationKind {
+    SampleStdDev
+    PopulationStdDev
+    SampleVariance
+    PopulationVariance
+}
+
+pub fn deviation(numbers: [f64], kind: DeviationKind) -> Value {
+    let sample: bool = kind == .SampleStdDev || kind == .SampleVariance
+    let root: bool = kind == .SampleStdDev || kind == .PopulationStdDev
+    let count: u64 = numbers.len()
+    let min_n: u64 = if sample { 2 } else { 1 }
+    if count < min_n { return .Error(.DivisionByZero) }
+    let sum: f64 = 0.0
+    for x in numbers { sum += x }
+    let mean: f64 = sum / count.to_f64()
+    let sq: f64 = 0.0
+    for x in numbers {
+        let d: f64 = x - mean
+        sq += d * d
+    }
+    let denom: u64 = if sample { count - 1 } else { count }
+    let variance: f64 = sq / denom.to_f64()
+    .Number(if root { variance.sqrt() } else { variance })
+}
+
+pub fn median(move numbers: Vec<f64>) -> Value {
+    numbers.sort_by { a, b => f64_cmp_total(a, b) }
+    let mid: u64 = numbers.len() / 2
+    if numbers.len() % 2 == 1 {
+        .Number(numbers[mid])
+    } else {
+        .Number((numbers[mid - 1] + numbers[mid]) / 2.0)
+    }
+}
+
+pub fn average_a(values: [Value]) -> Value {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for v in values {
+        match v {
+            .Number(n) => { sum += n; count += 1 }
+            .Boolean(b) => {
+                if b { sum += 1.0 }
+                count += 1
+            }
+            .Text(_) => { count += 1 }
+            .Blank => ()
+            .Error(e) => return .Error(e)
+        }
+    }
+    if count == 0 { .Error(.DivisionByZero) } else { .Number(sum / count.to_f64()) }
+}
+
+pub fn percentile_inclusive(values: [Value], k: f64) -> f64 fails { CalcError } {
+    if !k.is_finite() || k < 0.0 || k > 1.0 { fail .InvalidNumber }
+    let nums: Vec<f64> = []
+    for v in values {
+        if v is .Number(n) && n.is_finite() { nums.push(n) }
+    }
+    if nums.len() == 0 { fail .InvalidNumber }
+    nums.sort_by { a, b => f64_cmp_total(a, b) }
+    if nums.len() == 1 { return nums[0] }
+    let rank: f64 = k * (nums.len() - 1).to_f64()
+    let lo: u64 = rank.floor().to_u64()
+    let hi: u64 = rank.ceil().to_u64()
+    if lo == hi {
+        nums[lo]
+    } else {
+        let frac: f64 = rank - lo.to_f64()
+        nums[lo] + frac * (nums[hi] - nums[lo])
+    }
+}
+
+pub fn covariance(xs: [f64], ys: [f64], sample: bool) -> f64 fails { CalcError } {
+    let corr: u64 = if sample { 1 } else { 0 }
+    if xs.len() <= corr { fail .DivisionByZero }
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for i in 0..xs.len() { sx += xs[i]; sy += ys[i] }
+    let n: f64 = xs.len().to_f64()
+    let mx: f64 = sx / n
+    let my: f64 = sy / n
+    let acc: f64 = 0.0
+    for i in 0..xs.len() { acc += (xs[i] - mx) * (ys[i] - my) }
+    let res: f64 = acc / (xs.len() - corr).to_f64()
+    if res.is_finite() { res } else { fail .InvalidNumber }
+}
+
+pub fn correlation(xs: [f64], ys: [f64]) -> f64 fails { CalcError } {
+    if xs.len() < 2 { fail .DivisionByZero }
+    let n: f64 = xs.len().to_f64()
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for i in 0..xs.len() { sx += xs[i]; sy += ys[i] }
+    let mx: f64 = sx / n
+    let my: f64 = sy / n
+    let cov: f64 = 0.0
+    let vx: f64 = 0.0
+    let vy: f64 = 0.0
+    for i in 0..xs.len() {
+        let dx: f64 = xs[i] - mx
+        let dy: f64 = ys[i] - my
+        cov += dx * dy
+        vx += dx * dx
+        vy += dy * dy
+    }
+    if vx == 0.0 || vy == 0.0 { fail .DivisionByZero }
+    cov / (vx * vy).sqrt()
+}
+
+pub fn normal_distribution(values: [Value]) -> Value {
+    if values.len() != 4 { return .Error(.InvalidArguments) }
+    let x: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+    let mean: f64 = try { number(values[1])? } catch { e => return .Error(e) }
+    let dev: f64 = try { number(values[2])? } catch { e => return .Error(e) }
+    let cum: bool = try { truthy(values[3])? } catch { e => return .Error(e) }
+    if dev <= 0.0 { return .Error(.InvalidNumber) }
+    let z: f64 = (x - mean) / dev
+    if cum {
+        .Number(0.5 * std.f64.erfc(-z / SQRT_2))
+    } else {
+        .Number(std.f64.exp(-0.5 * z * z) / (dev * (2.0 * PI).sqrt()))
+    }
+}
+
+// --- Financial functions ---
+
+priv fn loan_period(per_f: f64, periods: f64) -> i64 fails { CalcError } {
+    if !per_f.is_finite() || !periods.is_finite() || periods <= 0.0 || per_f.abs() > 1_000_000_000.0 {
+        fail .InvalidNumber
+    }
+    let per: i64 = per_f.trunc().to_i64()
+    if per < 1 || per.to_f64() > periods { fail .InvalidNumber }
+    per
+}
+
+pub fn future_value(rate: f64, periods: f64, paid: f64, present: f64, at_start: bool) -> f64 fails { CalcError } {
+    if !rate.is_finite() || !periods.is_finite() || !paid.is_finite() || !present.is_finite() {
+        fail .InvalidNumber
+    }
+    if periods == 0.0 { return -present }
+    if rate == 0.0 { return -(present + paid * periods) }
+    let growth: f64 = std.f64.pow(1.0 + rate, periods)
+    if !growth.is_finite() { fail .InvalidNumber }
+    let timing: f64 = if at_start { 1.0 + rate } else { 1.0 }
+    let res: f64 = -(present * growth + paid * timing * (growth - 1.0) / rate)
+    if res.is_finite() { res } else { fail .InvalidNumber }
+}
+
+pub fn payment(rate: f64, periods: f64, present: f64, future: f64, at_start: bool) -> f64 fails { CalcError } {
+    if periods == 0.0 || !periods.is_finite() || !rate.is_finite() || !present.is_finite() || !future.is_finite() {
+        fail .InvalidNumber
+    }
+    if rate == 0.0 { return -(present + future) / periods }
+    let growth: f64 = std.f64.pow(1.0 + rate, periods)
+    if !growth.is_finite() || growth == 1.0 { fail .InvalidNumber }
+    let timing: f64 = if at_start { 1.0 + rate } else { 1.0 }
+    let res: f64 = -(present * growth + future) * rate / (timing * (growth - 1.0))
+    if res.is_finite() { res } else { fail .InvalidNumber }
+}
+
+pub fn interest_payment(
+    rate: f64,
+    per_f: f64,
+    periods: f64,
+    present: f64,
+    future: f64,
+    at_start: bool,
+) -> f64 fails { CalcError } {
+    let per: i64 = loan_period(per_f, periods)?
+    if at_start && per == 1 { return 0.0 }
+    if rate == 0.0 { return 0.0 }
+    let paid: f64 = payment(rate, periods, present, future, at_start)?
+    let balance: f64 = future_value(rate, (per - 1).to_f64(), paid, present, at_start)?
+    let interest: f64 = balance * rate
+    if interest.is_finite() { interest } else { fail .InvalidNumber }
+}
+
+pub fn principal_payment(
+    rate: f64,
+    per_f: f64,
+    periods: f64,
+    present: f64,
+    future: f64,
+    at_start: bool,
+) -> f64 fails { CalcError } {
+    let interest: f64 = interest_payment(rate, per_f, periods, present, future, at_start)?
+    let paid: f64 = payment(rate, periods, present, future, at_start)?
+    let principal: f64 = paid - interest
+    if principal.is_finite() { principal } else { fail .InvalidNumber }
+}
+
+pub fn present_value(rate: f64, periods: f64, paid: f64, future: f64, at_start: bool) -> f64 fails { CalcError } {
+    if !rate.is_finite() || !periods.is_finite() || !paid.is_finite() || !future.is_finite() {
+        fail .InvalidNumber
+    }
+    let res: f64 = if rate == 0.0 {
+        -paid * periods - future
+    } else {
+        let growth: f64 = std.f64.pow(1.0 + rate, periods)
+        if growth == 0.0 { fail .DivisionByZero }
+        let g_minus_1: f64 = if rate > -1.0 {
+            std.f64.expm1(periods * std.f64.ln(1.0 + rate))
+        } else {
+            growth - 1.0
+        }
+        let timing: f64 = if at_start { 1.0 + rate } else { 1.0 }
+        -(future + paid * timing * g_minus_1 / rate) / growth
+    }
+    if res.is_finite() { res } else { fail .InvalidNumber }
+}
+
+pub fn periodic_irr(values: [f64], guess: f64) -> f64 fails { CalcError } {
+    if !guess.is_finite() || guess <= -1.0 { fail .InvalidNumber }
+    let has_pos: bool = false
+    let has_neg: bool = false
+    for v in values {
+        if v > 0.0 { has_pos = true }
+        if v < 0.0 { has_neg = true }
+    }
+    if !has_pos || !has_neg { fail .InvalidNumber }
+    let rate: f64 = guess
+    for _ in 0..20 {
+        let base: f64 = 1.0 + rate
+        let val: f64 = 0.0
+        let slope: f64 = 0.0
+        for p in 0..values.len() {
+            let cash: f64 = values[p]
+            let disc: f64 = f64_powi(base, p.to_i32())
+            val += cash / disc
+            slope -= p.to_f64() * cash / (disc * base)
+        }
+        if slope == 0.0 || !slope.is_finite() { fail .InvalidNumber }
+        let next: f64 = rate - val / slope
+        if !next.is_finite() || next <= -1.0 { fail .InvalidNumber }
+        if (next - rate).abs() < 1.0e-9 { return next }
+        rate = next
+    }
+    fail .InvalidNumber
+}
+
+pub fn net_present_value(rate: f64, values: [f64]) -> f64 fails { CalcError } {
+    if rate == -1.0 { fail .DivisionByZero }
+    let total: f64 = 0.0
+    for i in 0..values.len() {
+        total += values[i] / f64_powi(1.0 + rate, i.to_i32() + 1)
+    }
+    if total.is_finite() { total } else { fail .InvalidNumber }
+}
+
+pub fn dated_cash_flows(
+    sys: omasheets.calc.serial_date.DateSystem,
+    values: [Value],
+    dates: [Value],
+) -> (Vec<f64>, Vec<f64>) fails { CalcError } {
+    if first_error(values) is .Some(e) { fail e }
+    if first_error(dates) is .Some(e) { fail e }
+    if values.len() != dates.len() || values.len() == 0 { fail .InvalidNumber }
+    let cash: Vec<f64> = Vec.with_capacity(values.len())
+    let days: Vec<f64> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        let .Number(v) = values[i] else { fail .InvalidValue }
+        let .Number(d) = dates[i] else { fail .InvalidValue }
+        let s: i64 = omasheets.calc.serial_date.serial_from_number_in(sys, d)?
+        cash.push(v)
+        days.push(s.to_f64())
+    }
+    let first: f64 = days[0]
+    for i in 0..days.len() {
+        if days[i] < first { fail .InvalidNumber }
+        days[i] = days[i] - first
+    }
+    (move cash, move days)
+}
+
+pub fn dated_npv(rate: f64, cash: [f64], days: [f64]) -> f64 fails { CalcError } {
+    if rate <= -1.0 || !rate.is_finite() { fail .InvalidNumber }
+    let total: f64 = 0.0
+    for i in 0..cash.len() {
+        total += cash[i] / std.f64.pow(1.0 + rate, days[i] / 365.0)
+    }
+    if total.is_finite() { total } else { fail .InvalidNumber }
+}
+
+pub fn dated_irr(cash: [f64], days: [f64], guess: f64) -> f64 fails { CalcError } {
+    let has_pos: bool = false
+    let has_neg: bool = false
+    for v in cash {
+        if v > 0.0 { has_pos = true }
+        if v < 0.0 { has_neg = true }
+    }
+    if !has_pos || !has_neg { fail .InvalidNumber }
+    let rate: f64 = if guess > -1.0 && guess.is_finite() { guess } else { 0.1 }
+    for _ in 0..100 {
+        let base: f64 = 1.0 + rate
+        let val: f64 = 0.0
+        let slope: f64 = 0.0
+        for i in 0..cash.len() {
+            let yrs: f64 = days[i] / 365.0
+            let disc: f64 = std.f64.pow(base, yrs)
+            val += cash[i] / disc
+            slope -= yrs * cash[i] / (disc * base)
+        }
+        if slope == 0.0 || !slope.is_finite() { fail .InvalidNumber }
+        let next: f64 = rate - val / slope
+        if !next.is_finite() || next <= -1.0 { fail .InvalidNumber }
+        if (next - rate).abs() <= 1.0e-10 * rate.abs().max(1.0) { return next }
+        rate = next
+    }
+    fail .InvalidNumber
+}
+
+pub fn equivalent_interest_rate(periods: f64, present: f64, future: f64) -> f64 fails { CalcError } {
+    if periods <= 0.0 || present == 0.0 || !periods.is_finite() { fail .InvalidNumber }
+    let ratio: f64 = future / present
+    if ratio < 0.0 || !ratio.is_finite() { fail .InvalidNumber }
+    let rate: f64 = std.f64.pow(ratio, 1.0 / periods) - 1.0
+    if rate.is_finite() { rate } else { fail .InvalidNumber }
+}
+
+// --- Rounding, math, logical, text builtins ---
+
+@derive(Copy, Eq)
+pub enum RoundDirection {
+    Nearest
+    AwayFromZero
+    TowardZero
+}
+
+pub fn round_function(values: [Value], dir: RoundDirection) -> Value {
+    if values.len() != 2 { return .Error(.InvalidArguments) }
+    let val: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+    let digits: f64 = try { number(values[1])? } catch { e => return .Error(e) }
+    if !digits.is_finite() || digits < -308.0 || digits > 308.0 { return .Error(.InvalidValue) }
+    let factor: f64 = f64_powi(10.0, digits.trunc().to_i32())
+    let scaled: f64 = val * factor
+    let rounded: f64 = match dir {
+        .Nearest => scaled.round()
+        .AwayFromZero => if scaled < 0.0 { scaled.floor() } else { scaled.ceil() }
+        .TowardZero => scaled.trunc()
+    }
+    .Number(rounded / factor)
+}
+
+pub fn trunc_function(values: [Value]) -> Value {
+    if values.len() != 1 && values.len() != 2 { return .Error(.InvalidArguments) }
+    let val: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+    let digits: i32 = if values.len() == 2 {
+        let d: f64 = try { number(values[1])? } catch { e => return .Error(e) }
+        if !d.is_finite() || d < -308.0 || d > 308.0 { return .Error(.InvalidValue) }
+        d.trunc().to_i32()
+    } else {
+        0
+    }
+    let factor: f64 = f64_powi(10.0, digits)
+    .Number((val * factor).trunc() / factor)
+}
+
+pub fn log_function(values: [Value]) -> Value {
+    if values.len() != 1 && values.len() != 2 { return .Error(.InvalidArguments) }
+    let val: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+    let base: f64 = if values.len() == 2 {
+        try { number(values[1])? } catch { e => return .Error(e) }
+    } else {
+        10.0
+    }
+    if val <= 0.0 || base <= 0.0 || base == 1.0 {
+        .Error(.InvalidValue)
+    } else {
+        .Number(std.f64.ln(val) / std.f64.ln(base))
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LogicalOp {
+    And
+    Or
+}
+
+pub fn logical_fold(values: [Value], op: LogicalOp) -> Value {
+    let initial: bool = op == .And
+    let is_and: bool = op == .And
+    if values.len() == 0 { return .Error(.InvalidArguments) }
+    let res: bool = initial
+    for v in values {
+        let b: bool = try { truthy(v)? } catch { e => return .Error(e) }
+        res = if is_and { res && b } else { res || b }
+    }
+    .Boolean(res)
+}
+
+pub fn f64_to_excel_str(v: f64) -> str {
+    if !v.is_finite() { return "" }
+    if v == 0.0 { return "0" }
+    if f64_fract(v) == 0.0 && v.abs() < 1_000_000_000_000_000.0 {
+        return "${v.to_i64()}"
+    }
+    "${v}"
+}
+
+pub fn text_value(v: Value) -> str fails { CalcError } {
+    match v {
+        .Text(t) => t.clone()
+        .Number(n) => f64_to_excel_str(n)
+        .Boolean(b) => if b { "TRUE" } else { "FALSE" }
+        .Blank => ""
+        .Error(e) => fail e
+    }
+}
+
+pub fn text_count(v: Value) -> u64 fails { CalcError } {
+    let n: f64 = number(v)?
+    if !n.is_finite() || n < 0.0 || n > 9_007_199_254_740_991.0 { fail .InvalidValue }
+    n.trunc().to_u64()
+}
+
+pub fn trim_excel_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_space: bool = true
+    let emitted: bool = false
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if is_ascii_space(b) {
+            in_space = true
+        } else {
+            if in_space && emitted { out.push_byte(' ') }
+            out.push_byte(b)
+            in_space = false
+            emitted = true
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn proper_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cap_next: bool = true
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if is_ascii_alpha(b) {
+            if cap_next {
+                out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+            } else {
+                out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            }
+            cap_next = false
+        } else {
+            out.push_byte(b)
+            cap_next = true
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_utf8_char(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn text_length(values: [Value]) -> Value {
+    if values.len() != 1 { return .Error(.InvalidArguments) }
+    let s: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+    let chars: Vec<u32> = collect_chars(s)
+    .Number(chars.len().to_f64())
+}
+
+pub fn text_edge(values: [Value], left: bool) -> Value {
+    if values.len() != 1 && values.len() != 2 { return .Error(.InvalidArguments) }
+    let s: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+    let count: u64 = if values.len() == 2 {
+        try { text_count(values[1])? } catch { e => return .Error(e) }
+    } else {
+        1
+    }
+    let chars: Vec<u32> = collect_chars(s)
+    let out = std.bytes.Bytes.new()
+    if left {
+        let end: u64 = if count < chars.len() { count } else { chars.len() }
+        for i in 0..end { push_utf8_char(mut out, chars[i]) }
+    } else {
+        let start: u64 = if count < chars.len() { chars.len() - count } else { 0 }
+        for i in start..chars.len() { push_utf8_char(mut out, chars[i]) }
+    }
+    .Text(out.to_str() ?? "")
+}
+
+pub fn text_mid(values: [Value]) -> Value {
+    if values.len() != 3 { return .Error(.InvalidArguments) }
+    let s: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+    let start: u64 = try { text_count(values[1])? } catch { e => return .Error(e) }
+    let count: u64 = try { text_count(values[2])? } catch { e => return .Error(e) }
+    if start == 0 { return .Error(.InvalidValue) }
+    let chars: Vec<u32> = collect_chars(s)
+    let from: u64 = start - 1
+    let out = std.bytes.Bytes.new()
+    if from < chars.len() {
+        let to: u64 = if from + count < chars.len() { from + count } else { chars.len() }
+        for i in from..to { push_utf8_char(mut out, chars[i]) }
+    }
+    .Text(out.to_str() ?? "")
+}
+
+pub fn concatenate(values: [Value]) -> Value {
+    let out = std.bytes.Bytes.new()
+    for v in values {
+        let s: str = try { text_value(v)? } catch { e => return .Error(e) }
+        out.push_str(s)
+    }
+    .Text(out.to_str() ?? "")
+}
+
+pub fn parse_text_number(values: [Value]) -> Value {
+    if values.len() != 1 { return .Error(.InvalidArguments) }
+    let s: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+    match (try std.num.parse_f64(s.trim())) {
+        .Ok(n) => if n.is_finite() { .Number(n) } else { .Error(.InvalidValue) }
+        .Err(_) => .Error(.InvalidValue)
+    }
+}
+
+pub fn exact_text(values: [Value]) -> Value {
+    if values.len() != 2 { return .Error(.InvalidArguments) }
+    let a: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+    let b: str = try { text_value(values[1])? } catch { e => return .Error(e) }
+    .Boolean(a == b)
+}
+
+pub fn find_text(values: [Value]) -> Value {
+    if values.len() != 2 && values.len() != 3 { return .Error(.InvalidArguments) }
+    let needle: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+    let hay: str = try { text_value(values[1])? } catch { e => return .Error(e) }
+    let start: u64 = if values.len() == 3 {
+        let st: u64 = try { text_count(values[2])? } catch { e => return .Error(e) }
+        if st == 0 { return .Error(.InvalidValue) }
+        st
+    } else {
+        1
+    }
+    let hchars: Vec<u32> = collect_chars(hay)
+    let nchars: Vec<u32> = collect_chars(needle)
+    if start > hchars.len() + 1 { return .Error(.InvalidValue) }
+    if nchars.len() == 0 { return .Number(start.to_f64()) }
+    if nchars.len() > hchars.len() { return .Error(.InvalidValue) }
+    let limit: u64 = hchars.len() - nchars.len()
+    let pos: u64 = start - 1
+    while pos <= limit {
+        let ok: bool = for j in 0..nchars.len() {
+            if hchars[pos + j] != nchars[j] { break false }
+        } else { true }
+        if ok { return .Number((pos + 1).to_f64()) }
+        pos += 1
+    }
+    .Error(.InvalidValue)
+}
+
+pub fn repeat_text(values: [Value]) -> Value {
+    if values.len() != 2 { return .Error(.InvalidArguments) }
+    let text: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+    let count: u64 = try { text_count(values[1])? } catch { e => return .Error(e) }
+    let clen: u64 = collect_chars(text).len()
+    if count > 32_767 || clen * count > 32_767 { return .Error(.InvalidValue) }
+    let out = std.bytes.Bytes.with_capacity(text.len() * count)
+    for _ in 0..count { out.push_str(text) }
+    .Text(out.to_str() ?? "")
+}
+
+// --- TEXT(value, format) formatting ---
+
+priv fn push_pad2(mut out: std.bytes.Bytes, v: u64) {
+    if v < 10 { out.push_byte('0') }
+    out.push_u64(v)
+}
+
+priv fn push_pad4(mut out: std.bytes.Bytes, v: u64) {
+    if v < 1000 { out.push_byte('0') }
+    if v < 100 { out.push_byte('0') }
+    if v < 10 { out.push_byte('0') }
+    out.push_u64(v)
+}
+
+priv fn format_scaled(value: f64, decimals: i32, group: bool, optional: bool, suffix: str) -> str fails { CalcError } {
+    if !value.is_finite() { fail .InvalidNumber }
+    let factor: f64 = f64_powi(10.0, decimals)
+    if !factor.is_finite() { fail .InvalidNumber }
+    let scaled: f64 = (value * factor).round()
+    if !scaled.is_finite() || scaled.abs() >= 1.0e19 { fail .InvalidNumber }
+    let neg: bool = scaled < 0.0
+    let mag: u64 = scaled.abs().to_u64()
+    if optional && mag == 0 { return "" }
+    let raw_b = std.bytes.Bytes.new()
+    raw_b.push_u64(mag)
+    let raw: str = raw_b.to_str() ?? "0"
+    let width: u64 = if decimals > 0 { decimals.to_u64() } else { 0 }
+    let padded_b = std.bytes.Bytes.new()
+    if raw.len() <= width {
+        for _ in 0..(width + 1 - raw.len()) { padded_b.push_byte('0') }
+    }
+    padded_b.push_str(raw)
+    let padded: str = padded_b.to_str() ?? "0"
+    let split: u64 = padded.len() - width
+    let int_part: view str = padded[0..split]
+    let frac_part: view str = padded[split..padded.len()]
+    let out = std.bytes.Bytes.new()
+    if neg { out.push_byte('-') }
+    if group {
+        for i in 0..int_part.len() {
+            if i > 0 && (int_part.len() - i) % 3 == 0 { out.push_byte(',') }
+            out.push_byte(int_part.byte(i))
+        }
+    } else {
+        out.push_str(int_part.to_owned())
+    }
+    if width > 0 {
+        out.push_byte('.')
+        out.push_str(frac_part.to_owned())
+    }
+    out.push_str(suffix)
+    out.to_str() ?? ""
+}
+
+pub fn format_text_value(
+    sys: omasheets.calc.serial_date.DateSystem,
+    value: Value,
+    format: str,
+) -> str fails { CalcError } {
+    let low: str = ascii_lower(format)
+    let num: f64 = match value {
+        .Number(n) => n
+        .Blank => 0.0
+        .Boolean(b) => if b { 1.0 } else { 0.0 }
+        .Text(t) => match (try std.num.parse_f64(t.trim())) {
+            .Ok(n) => n
+            .Err(_) => fail .InvalidValue
+        }
+        .Error(e) => fail e
+    }
+    if low == "general" {
+        if !num.is_finite() { fail .InvalidNumber }
+        return f64_to_excel_str(num)
+    }
+    if low == "0" { return format_scaled(num, 0, false, false, "")? }
+    if low == "#" { return format_scaled(num, 0, false, true, "")? }
+    if low == "#,##0" { return format_scaled(num, 0, true, false, "")? }
+    if low == "0.00" { return format_scaled(num, 2, false, false, "")? }
+    if low == "#,##0.00" { return format_scaled(num, 2, true, false, "")? }
+    if low == "0%" { return format_scaled(num * 100.0, 0, false, false, "%")? }
+    if low == "0.00%" { return format_scaled(num * 100.0, 2, false, false, "%")? }
+    if low == "yyyy-mm-dd" || low == "mm/dd/yyyy" || low == "mm/dd/yy" {
+        let ser: i64 = omasheets.calc.serial_date.serial_from_number_in(sys, num)?
+        let d = omasheets.calc.serial_date.civil_from_serial_in(sys, ser)?
+        let out = std.bytes.Bytes.new()
+        if low == "yyyy-mm-dd" {
+            push_pad4(mut out, d.year.to_u64())
+            out.push_byte('-')
+            push_pad2(mut out, d.month.to_u64())
+            out.push_byte('-')
+            push_pad2(mut out, d.day.to_u64())
+        } else if low == "mm/dd/yy" {
+            push_pad2(mut out, d.month.to_u64())
+            out.push_byte('/')
+            push_pad2(mut out, d.day.to_u64())
+            out.push_byte('/')
+            let yy: i64 = d.year % 100
+            push_pad2(mut out, (if yy < 0 { yy + 100 } else { yy }).to_u64())
+        } else {
+            push_pad2(mut out, d.month.to_u64())
+            out.push_byte('/')
+            push_pad2(mut out, d.day.to_u64())
+            out.push_byte('/')
+            push_pad4(mut out, d.year.to_u64())
+        }
+        return out.to_str() ?? ""
+    }
+    fail .InvalidValue
+}

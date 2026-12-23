@@ -1,0 +1,2240 @@
+namespace omasheets.core
+
+priv const STATE_DOMAIN: str = "omasheets-core/state/v1"
+
+// ---------------------------------------------------------------------------
+// Sheet internal representation
+// ---------------------------------------------------------------------------
+
+pub struct Sheet {
+    pub name: str
+    pub rows: Vec<RowId>
+    pub columns: Vec<ColumnId>
+    pub row_ordinals: Map<RowId, u32>
+    pub column_ordinals: Map<ColumnId, u32>
+    pub next_row_ordinal: u32
+    pub next_column_ordinal: u32
+    pub row_positions: Map<RowId, u64>
+    pub column_positions: Map<ColumnId, u64>
+    pub occupied: Set<(u64, u64)>
+    pub column_types: Map<ColumnId, ColumnType>
+    pub cells: Map<(RowId, ColumnId), CellState>
+    pub presentation: SheetPresentation
+}
+
+priv fn Sheet.new(name: str) -> Sheet {
+    Sheet {
+        name: name.clone()
+        rows: []
+        columns: []
+        row_ordinals: Map.new()
+        column_ordinals: Map.new()
+        next_row_ordinal: 0
+        next_column_ordinal: 0
+        row_positions: Map.new()
+        column_positions: Map.new()
+        occupied: Set.new()
+        column_types: Map.new()
+        cells: Map.new()
+        presentation: SheetPresentation.default()
+    }
+}
+
+priv fn Sheet.rebuild_view(mut s: Sheet) {
+    s.row_positions = Map.new()
+    for i in 0..s.rows.len() {
+        s.row_positions.insert(s.rows[i], i)
+    }
+    s.column_positions = Map.new()
+    for i in 0..s.columns.len() {
+        s.column_positions.insert(s.columns[i], i)
+    }
+    s.occupied = Set.new()
+    let keys: [(RowId, ColumnId)] = s.cells.keys_view()
+    for k in keys {
+        if s.row_positions.lookup(k.0) is .Some(rp) && s.column_positions.lookup(k.1) is .Some(cp) {
+            let _ = s.occupied.insert((rp, cp))
+        }
+    }
+}
+
+priv fn Sheet.insert_cell(mut s: Sheet, key: (RowId, ColumnId), move state: CellState) {
+    if s.row_positions.lookup(key.0) is .Some(rp) && s.column_positions.lookup(key.1) is .Some(cp) {
+        let _ = s.occupied.insert((rp, cp))
+    }
+    s.cells.insert(key, move state)
+}
+
+// ---------------------------------------------------------------------------
+// Document: deterministic event-sourced spreadsheet branch
+// ---------------------------------------------------------------------------
+
+pub struct Document {
+    pub id: DocumentId
+    pub name: str
+    pub branch: BranchId
+    pub head: Option<EventId>
+    pub event_count: u64
+    pub sheet_order: Vec<SheetId>
+    pub sheets: Map<SheetId, Sheet>
+    pub sheet_ordinals: Map<SheetId, u32>
+    pub next_sheet_ordinal: u32
+    pub tables: Map<TableId, Table>
+    pub imports: Map<ImportId, ImportRecord>
+    pub proposals: Map<ProposalId, ProposalRecord>
+    pub last_tick: Option<TickState>
+    pub branches: Map<BranchId, BranchRecord>
+    pub checks: Map<CheckId, CheckRecord>
+    pub watches: Map<WatchId, WatchRecord>
+    pub merges: Vec<MergeRecord>
+    pub dependents: Map<CellRef, Set<CellRef>>
+    pub range_dependents: Map<FormulaRange, Set<CellRef>>
+    pub calc: omasheets.calc.Workbook
+}
+
+pub fn Document.empty(document: DocumentId) -> Document {
+    let seed: Vec<u8> = document.id.to_bytes()
+    Document {
+        id: document
+        name: ""
+        branch: BranchId.derive(seed.view_of(), 0)
+        head: .None
+        event_count: 0
+        sheet_order: []
+        sheets: Map.new()
+        sheet_ordinals: Map.new()
+        next_sheet_ordinal: 0
+        tables: Map.new()
+        imports: Map.new()
+        proposals: Map.new()
+        last_tick: .None
+        branches: Map.new()
+        checks: Map.new()
+        watches: Map.new()
+        merges: []
+        dependents: Map.new()
+        range_dependents: Map.new()
+        calc: omasheets.calc.Workbook.new()
+    }
+}
+
+/// Creates a document by applying its first event.
+pub fn Document.create(
+    document: DocumentId,
+    name: str,
+    actor: Actor,
+    timestamp: i64,
+) -> (Document, Event) fails { ApplyError } {
+    let state = Document.empty(document)
+    let event = Event.new(
+        .None,
+        state.branch,
+        actor,
+        timestamp,
+        .CreateDocument { document, name: name.clone() },
+    )
+    state.apply(event)?
+    (move state, move event)
+}
+
+/// Rebuilds a document from its log. The first event must create it.
+pub fn Document.replay(events: [Event]) -> Document fails { ApplyError } {
+    if events.len() == 0 { fail ApplyError.DocumentNotCreated }
+    let .CreateDocument { document, .. } = events[0].operation else {
+        fail ApplyError.DocumentNotCreated
+    }
+    let state = Document.empty(document)
+    for event in events {
+        state.apply(event)?
+    }
+    move state
+}
+
+priv fn restore_row_ordinals(
+    ids: [RowId],
+    stored: [RowOrdinalEntry],
+    next_in: u32,
+) -> (Map<RowId, u32>, u32) fails { ApplyError } {
+    if stored.len() == 0 && next_in == 0 {
+        let seen: Set<RowId> = Set.new()
+        let map: Map<RowId, u32> = Map.new()
+        for i in 0..ids.len() {
+            if !seen.insert(ids[i]) { fail ApplyError.InvalidDigest }
+            map.insert(ids[i], i.to_u32())
+        }
+        return (move map, ids.len().to_u32())
+    }
+    if stored.len() != ids.len() { fail ApplyError.InvalidDigest }
+    let map: Map<RowId, u32> = Map.new()
+    let seen_vals: Set<u32> = Set.new()
+    let max_val: u32 = 0
+    for entry in stored {
+        if map.contains(entry.row) || !seen_vals.insert(entry.ordinal) {
+            fail ApplyError.InvalidDigest
+        }
+        if entry.ordinal > max_val { max_val = entry.ordinal }
+        map.insert(entry.row, entry.ordinal)
+    }
+    for id in ids {
+        if !map.contains(id) { fail ApplyError.InvalidDigest }
+    }
+    let next: u32 = if next_in > max_val {
+        next_in
+    } else if max_val < std.u32.MAX {
+        max_val + 1
+    } else {
+        std.u32.MAX
+    }
+    (move map, next)
+}
+
+priv fn restore_col_ordinals(
+    ids: [ColumnId],
+    stored: [ColumnOrdinalEntry],
+    next_in: u32,
+) -> (Map<ColumnId, u32>, u32) fails { ApplyError } {
+    if stored.len() == 0 && next_in == 0 {
+        let seen: Set<ColumnId> = Set.new()
+        let map: Map<ColumnId, u32> = Map.new()
+        for i in 0..ids.len() {
+            if !seen.insert(ids[i]) { fail ApplyError.InvalidDigest }
+            map.insert(ids[i], i.to_u32())
+        }
+        return (move map, ids.len().to_u32())
+    }
+    if stored.len() != ids.len() { fail ApplyError.InvalidDigest }
+    let map: Map<ColumnId, u32> = Map.new()
+    let seen_vals: Set<u32> = Set.new()
+    let max_val: u32 = 0
+    for entry in stored {
+        if map.contains(entry.column) || !seen_vals.insert(entry.ordinal) {
+            fail ApplyError.InvalidDigest
+        }
+        if entry.ordinal > max_val { max_val = entry.ordinal }
+        map.insert(entry.column, entry.ordinal)
+    }
+    for id in ids {
+        if !map.contains(id) { fail ApplyError.InvalidDigest }
+    }
+    let next: u32 = if next_in > max_val {
+        next_in
+    } else if max_val < std.u32.MAX {
+        max_val + 1
+    } else {
+        std.u32.MAX
+    }
+    (move map, next)
+}
+
+/// Rebuilds a document from a canonical snapshot.
+pub fn Document.from_snapshot(snapshot: Snapshot) -> Document fails { ApplyError } {
+    if snapshot.schema != EVENT_SCHEMA {
+        fail ApplyError.UnsupportedSchema(snapshot.schema)
+    }
+    let doc = Document.empty(snapshot.document)
+    for entry in snapshot.imports {
+        if omasheets.calc.serial_date.DateSystem.parse(entry.record.date_system) is .Some(sys) {
+            doc.calc.set_date_system(sys)
+        }
+    }
+    doc.calc.begin_bulk()
+    if snapshot.last_tick is .Some(ts) {
+        let _ = doc.calc.set_tick(ts.tick, ts.at)
+    }
+    doc.name = snapshot.name.clone()
+    doc.branch = snapshot.branch
+    doc.head = snapshot.head
+    doc.event_count = snapshot.event_count
+    let formulas: Vec<(CellRef, CellState)> = []
+    for sh in snapshot.sheets {
+        let ordinal: u32 = doc.next_sheet_ordinal
+        doc.next_sheet_ordinal += 1
+        doc.sheet_ordinals.insert(sh.id, ordinal)
+        doc.sheet_order.push(sh.id)
+        doc.calc.define_sheet(ordinal, sh.name)
+        let r_res = restore_row_ordinals(sh.rows.view_of(), sh.row_ordinals.view_of(), sh.next_row_ordinal)?
+        let c_res = restore_col_ordinals(sh.columns.view_of(), sh.column_ordinals.view_of(), sh.next_column_ordinal)?
+        let sheet_state = Sheet.new(sh.name)
+        sheet_state.rows = sh.rows.clone()
+        sheet_state.columns = sh.columns.clone()
+        sheet_state.row_ordinals = move r_res.0
+        sheet_state.next_row_ordinal = r_res.1
+        sheet_state.column_ordinals = move c_res.0
+        sheet_state.next_column_ordinal = c_res.1
+        for ct in sh.column_types {
+            sheet_state.column_types.insert(ct.column, ct.column_type)
+        }
+        sheet_state.presentation = sh.presentation.clone()
+        sheet_state.rebuild_view()
+        doc.sheets.insert(sh.id, move sheet_state)
+        for cell in sh.cells {
+            let reference = CellRef { sheet: sh.id, row: cell.row, column: cell.column }
+            doc.check_cell_exists_on(sh.id, reference)?
+            match cell.state.input {
+                .Value { value } => {
+                    let .Some(engine) = doc.engine_cell(reference) else { fail ApplyError.InvalidDigest }
+                    match value {
+                        .Blank => { let _ = doc.calc.clear(engine) }
+                        .Number(n) => { let _ = doc.calc.set_number(engine, n) }
+                        .Text(t) => { let _ = doc.calc.set_text(engine, t) }
+                        .Boolean(b) => { let _ = doc.calc.set_boolean(engine, b) }
+                    }
+                }
+                .Formula { .. } => formulas.push((reference, cell.state.clone()))
+            }
+            if doc.sheets.remove(sh.id) is .Some(st) {
+                st.insert_cell((cell.row, cell.column), cell.state.clone())
+                doc.sheets.insert(sh.id, move st)
+            }
+        }
+    }
+    for entry in snapshot.tables {
+        doc.tables.insert(entry.id, entry.table.clone())
+    }
+    for item in formulas {
+        let .Formula { formula } = item.1.input else { continue }
+        let bound: omasheets.calc.ParsedFormula = doc.bind_formula(item.0, formula)?
+        let .Some(engine) = doc.engine_cell(item.0) else { fail ApplyError.InvalidDigest }
+        doc.calc.set_random_key(engine, random_key(item.0))
+        let _ = try { doc.calc.set_parsed_formula(engine, move bound)? } catch {
+            e => fail ApplyError.Formula(e)
+        }
+        doc.attach_dependencies(item.0, formula)
+    }
+    for entry in snapshot.imports { doc.imports.insert(entry.id, entry.record.clone()) }
+    for entry in snapshot.proposals { doc.proposals.insert(entry.id, entry.record.clone()) }
+    doc.last_tick = snapshot.last_tick
+    if snapshot.last_tick is .Some(ts) {
+        let _ = doc.calc.install_tick(ts.tick, ts.at)
+    }
+    for entry in snapshot.branches { doc.branches.insert(entry.id, entry.record.clone()) }
+    for entry in snapshot.checks { doc.checks.insert(entry.id, entry.record.clone()) }
+    for entry in snapshot.watches { doc.watches.insert(entry.id, entry.record.clone()) }
+    doc.merges = snapshot.merges.clone()
+    let _ = doc.calc.end_bulk()
+    for sheet_id in doc.sheet_order {
+        let pres: SheetPresentation = doc.presentation(sheet_id)?
+        pres.validate(doc, sheet_id)?
+    }
+    move doc
+}
+
+// ---------------------------------------------------------------------------
+// Inspection and query accessors
+// ---------------------------------------------------------------------------
+
+pub fn Document.get_sheet_cloned(doc: Document, sheet: SheetId) -> Sheet fails { ApplyError } {
+    match doc.sheets.lookup(sheet) {
+        .Some(s) => move s
+        .None => fail ApplyError.UnknownSheet(sheet)
+    }
+}
+
+pub fn Document.sheet_name(doc: Document, sheet: SheetId) -> Option<str> {
+    match doc.sheets.get_view(sheet) {
+        .Some(s) => .Some(s.name.clone())
+        .None => .None
+    }
+}
+
+pub fn Document.cell_count(doc: Document, sheet: SheetId) -> u64 {
+    match doc.sheets.get_view(sheet) {
+        .Some(s) => s.cells.len()
+        .None => 0
+    }
+}
+
+pub fn Document.rows(doc: Document, sheet: SheetId) -> Option<Vec<RowId>> {
+    match doc.sheets.get_view(sheet) {
+        .Some(s) => .Some(s.rows.clone())
+        .None => .None
+    }
+}
+
+pub fn Document.columns(doc: Document, sheet: SheetId) -> Option<Vec<ColumnId>> {
+    match doc.sheets.get_view(sheet) {
+        .Some(s) => .Some(s.columns.clone())
+        .None => .None
+    }
+}
+
+pub fn Document.column_type(doc: Document, sheet: SheetId, column: ColumnId) -> Option<ColumnType> {
+    let .Some(s) = doc.sheets.get_view(sheet) else { return .None }
+    if !s.column_ordinals.contains(column) { return .None }
+    .Some(s.column_types.lookup(column) ?? .Any)
+}
+
+pub fn Document.inferred_column_types(doc: Document, sheet: SheetId) -> Map<ColumnId, InferredColumnType> {
+    let out: Map<ColumnId, InferredColumnType> = Map.new()
+    let .Some(s) = doc.sheets.get_view(sheet) else { return move out }
+    for col in s.columns {
+        out.insert(col, .Empty)
+    }
+    let keys: [(RowId, ColumnId)] = s.cells.keys_view()
+    for k in keys {
+        let cur: InferredColumnType = out.lookup(k.1) ?? .Empty
+        if cur == .Mixed { continue }
+        let val: CellValue = doc.value(CellRef { sheet, row: k.0, column: k.1 })
+        let obs: Option<InferredColumnType> = match val {
+            .Blank | .Error(_) => .None
+            .Number(_) => {
+                if (s.column_types.lookup(k.1) ?? .Any) == .DateSerial {
+                    .Some(.DateSerial)
+                } else {
+                    .Some(.Number)
+                }
+            }
+            .Text(_) => .Some(.Text)
+            .Boolean(_) => .Some(.Boolean)
+        }
+        if obs is .Some(o) {
+            if cur == .Empty {
+                out.insert(k.1, o)
+            } else if cur != o {
+                out.insert(k.1, .Mixed)
+            }
+        }
+    }
+    move out
+}
+
+pub fn Document.inferred_column_type(doc: Document, sheet: SheetId, column: ColumnId) -> Option<InferredColumnType> {
+    let .Some(s) = doc.sheets.get_view(sheet) else { return .None }
+    if !s.column_ordinals.contains(column) { return .None }
+    let declared: ColumnType = s.column_types.lookup(column) ?? .Any
+    let inferred: InferredColumnType = .Empty
+    for row in s.rows {
+        let val: CellValue = doc.value(CellRef { sheet, row, column })
+        let obs: Option<InferredColumnType> = match val {
+            .Blank | .Error(_) => .None
+            .Number(_) => if declared == .DateSerial { .Some(.DateSerial) } else { .Some(.Number) }
+            .Text(_) => .Some(.Text)
+            .Boolean(_) => .Some(.Boolean)
+        }
+        if obs is .Some(o) {
+            if inferred == .Empty {
+                inferred = o
+            } else if inferred != o {
+                return .Some(.Mixed)
+            }
+        }
+    }
+    .Some(inferred)
+}
+
+pub fn Document.table(doc: Document, table: TableId) -> Option<Table> {
+    doc.tables.lookup(table)
+}
+
+pub fn Document.presentation(doc: Document, sheet: SheetId) -> SheetPresentation fails { ApplyError } {
+    match doc.sheets.get_view(sheet) {
+        .Some(s) => s.presentation.clone()
+        .None => fail ApplyError.UnknownSheet(sheet)
+    }
+}
+
+pub fn Document.proposal(doc: Document, proposal: ProposalId) -> Option<ProposalRecord> {
+    doc.proposals.lookup(proposal)
+}
+
+pub fn Document.cell(doc: Document, cell: CellRef) -> Option<CellState> {
+    let .Some(s) = doc.sheets.get_view(cell.sheet) else { return .None }
+    s.cells.lookup((cell.row, cell.column))
+}
+
+pub fn Document.value(doc: Document, cell: CellRef) -> CellValue {
+    match doc.engine_cell(cell) {
+        .Some(engine) => CellValue.from_calc(doc.calc.value(engine))
+        .None => .Blank
+    }
+}
+
+pub fn Document.date_system(doc: Document) -> omasheets.calc.serial_date.DateSystem {
+    doc.calc.date_system()
+}
+
+pub fn Document.resolve_a1(doc: Document, sheet: SheetId, a1: str) -> CellRef fails { ApplyError } {
+    let .Some(s) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+    let .Some(rc) = parse_a1(a1) else { fail ApplyError.ReferenceOutOfView(a1.clone()) }
+    if rc.0 >= s.rows.len() || rc.1 >= s.columns.len() {
+        fail ApplyError.ReferenceOutOfView(a1.clone())
+    }
+    CellRef { sheet, row: s.rows[rc.0], column: s.columns[rc.1] }
+}
+
+pub fn Document.cells_in_view(doc: Document, sheet: SheetId) -> Vec<CellRef> {
+    let .Some(s) = doc.sheets.get_view(sheet) else { return [] }
+    let coords: Vec<(u64, u64)> = []
+    for item in s.occupied.items_view() { coords.push(item) }
+    coords.sort_by { a, b =>
+        let r = a.0.cmp(b.0)
+        if r == .Equal { a.1.cmp(b.1) } else { r }
+    }
+    let out: Vec<CellRef> = Vec.with_capacity(coords.len())
+    for rc in coords {
+        out.push(CellRef { sheet, row: s.rows[rc.0], column: s.columns[rc.1] })
+    }
+    move out
+}
+
+pub fn Document.project_a1(doc: Document, cell: CellRef) -> Option<str> {
+    let .Some(s) = doc.sheets.get_view(cell.sheet) else { return .None }
+    let .Some(r) = s.row_positions.lookup(cell.row) else { return .None }
+    let .Some(c) = s.column_positions.lookup(cell.column) else { return .None }
+    let col_str: str = column_letters(c)
+    let row_num: u64 = r + 1
+    .Some("$col_str$row_num")
+}
+
+/// Evaluates every check against the current state. A check passes only
+/// when its cell is exactly `TRUE`; errors and other values fail.
+pub fn Document.check_results(doc: Document) -> Vec<CheckResult> {
+    let ids: Vec<CheckId> = []
+    for k in doc.checks.keys_view() { ids.push(k) }
+    ids.sort()
+    let out: Vec<CheckResult> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if doc.checks.get_view(id) is .Some(rec) {
+            let val: CellValue = doc.value(rec.cell)
+            let passed: bool = val == .Boolean(true)
+            out.push(CheckResult {
+                check: id
+                name: rec.name.clone()
+                severity: rec.severity
+                passed
+                value: move val
+                message: rec.message.clone()
+            })
+        }
+    }
+    move out
+}
+
+/// Where a cell's value came from, or `.None` for a cell nothing has set.
+pub fn Document.lineage(doc: Document, cell: CellRef) -> Option<Lineage> {
+    let .Some(state) = doc.cell(cell) else { return .None }
+    match state.input {
+        .Formula { formula } => {
+            let inputs: Vec<CellRef> = formula.expanded_references()
+            inputs.sort()
+            let deduped: Vec<CellRef> = Vec.with_capacity(inputs.len())
+            for r in inputs {
+                if deduped.len() == 0 || deduped[deduped.len() - 1] != r {
+                    deduped.push(r)
+                }
+            }
+            .Some(Lineage {
+                kind: .Computed
+                event: state.provenance.event
+                actor: state.provenance.actor.clone()
+                timestamp: state.provenance.timestamp
+                inputs: move deduped
+            })
+        }
+        .Value { .. } => {
+            let kind: LineageKind = match state.provenance.actor.kind {
+                .Human => .Entered
+                .Import => .Imported
+                .Agent => .Agent
+                .ModelAssisted => .ModelAssisted
+                .System => .System
+            }
+            .Some(Lineage {
+                kind
+                event: state.provenance.event
+                actor: state.provenance.actor.clone()
+                timestamp: state.provenance.timestamp
+                inputs: []
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Snapshot and Digest
+// ---------------------------------------------------------------------------
+
+pub fn Document.snapshot(doc: Document) -> Snapshot {
+    let sheets: Vec<SheetSnapshot> = Vec.with_capacity(doc.sheet_order.len())
+    for sid in doc.sheet_order {
+        if doc.sheets.get_view(sid) is .Some(sh) {
+            let ro: Vec<RowOrdinalEntry> = []
+            sh.row_ordinals.for_each { r, o => ro.push(RowOrdinalEntry { row: r, ordinal: o }) }
+            ro.sort_by { a, b => a.row.cmp(b.row) }
+
+            let co: Vec<ColumnOrdinalEntry> = []
+            sh.column_ordinals.for_each { c, o => co.push(ColumnOrdinalEntry { column: c, ordinal: o }) }
+            co.sort_by { a, b => a.column.cmp(b.column) }
+
+            let ct: Vec<ColumnTypeEntry> = []
+            sh.column_types.for_each { c, t => ct.push(ColumnTypeEntry { column: c, column_type: t }) }
+            ct.sort_by { a, b => a.column.cmp(b.column) }
+
+            let cell_keys: Vec<(RowId, ColumnId)> = []
+            for k in sh.cells.keys_view() { cell_keys.push(k) }
+            cell_keys.sort_by { a, b =>
+                let r = a.0.cmp(b.0)
+                if r == .Equal { a.1.cmp(b.1) } else { r }
+            }
+            let cells: Vec<CellSnapshot> = Vec.with_capacity(cell_keys.len())
+            for k in cell_keys {
+                if sh.cells.get_view(k) is .Some(cs) {
+                    cells.push(CellSnapshot {
+                        row: k.0
+                        column: k.1
+                        state: cs.to_owned()
+                        value: doc.value(CellRef { sheet: sid, row: k.0, column: k.1 })
+                    })
+                }
+            }
+            let pres: SheetPresentation = sh.presentation.clone()
+            pres.canonicalize()
+            sheets.push(SheetSnapshot {
+                id: sid
+                name: sh.name.clone()
+                rows: sh.rows.clone()
+                columns: sh.columns.clone()
+                row_ordinals: move ro
+                column_ordinals: move co
+                next_row_ordinal: sh.next_row_ordinal
+                next_column_ordinal: sh.next_column_ordinal
+                column_types: move ct
+                cells: move cells
+                presentation: move pres
+            })
+        }
+    }
+
+    let tables: Vec<TableEntry> = []
+    doc.tables.for_each { id, tbl => tables.push(TableEntry { id, table: tbl.clone() }) }
+    tables.sort_by { a, b => a.id.cmp(b.id) }
+
+    let imports: Vec<ImportEntry> = []
+    doc.imports.for_each { id, rec => imports.push(ImportEntry { id, record: rec.clone() }) }
+    imports.sort_by { a, b => a.id.cmp(b.id) }
+
+    let proposals: Vec<ProposalEntry> = []
+    doc.proposals.for_each { id, rec => proposals.push(ProposalEntry { id, record: rec.clone() }) }
+    proposals.sort_by { a, b => a.id.cmp(b.id) }
+
+    let branches: Vec<BranchEntry> = []
+    doc.branches.for_each { id, rec => branches.push(BranchEntry { id, record: rec.clone() }) }
+    branches.sort_by { a, b => a.id.cmp(b.id) }
+
+    let checks: Vec<CheckEntry> = []
+    doc.checks.for_each { id, rec => checks.push(CheckEntry { id, record: rec.clone() }) }
+    checks.sort_by { a, b => a.id.cmp(b.id) }
+
+    let watches: Vec<WatchEntry> = []
+    doc.watches.for_each { id, rec => watches.push(WatchEntry { id, record: rec.clone() }) }
+    watches.sort_by { a, b => a.id.cmp(b.id) }
+
+    Snapshot {
+        schema: EVENT_SCHEMA
+        document: doc.id
+        name: doc.name.clone()
+        branch: doc.branch
+        head: doc.head
+        event_count: doc.event_count
+        sheets: move sheets
+        tables: move tables
+        imports: move imports
+        proposals: move proposals
+        last_tick: doc.last_tick
+        branches: move branches
+        checks: move checks
+        watches: move watches
+        merges: doc.merges.clone()
+    }
+}
+
+/// SHA-256 over the canonical snapshot bytes, rendered as hex.
+pub fn Document.digest(doc: Document) -> str {
+    let encoded: str = std.json.encode(doc.snapshot())
+    let h = std.crypto.Sha256.new()
+    let zero: [u8; 1] = [0]
+    h.update(std.bytes.of_str(STATE_DOMAIN).view_of())
+    h.update(zero)
+    h.update(std.bytes.of_str(encoded).view_of())
+    let digest: [u8; 32] = h.finish()
+    encode_hex(digest)
+}
+
+// ---------------------------------------------------------------------------
+// Command path and bulk staging
+// ---------------------------------------------------------------------------
+
+pub fn Document.begin_bulk(mut doc: Document) {
+    doc.calc.begin_bulk()
+}
+
+pub fn Document.end_bulk(mut doc: Document) {
+    let _ = doc.calc.end_bulk()
+}
+
+pub fn Document.command(
+    mut doc: Document,
+    actor: Actor,
+    timestamp: i64,
+    command: Command,
+) -> Event fails { ApplyError } {
+    let op: Operation = doc.resolve(command)?
+    let event = Event.new(doc.head, doc.branch, actor, timestamp, move op)
+    doc.apply(event)?
+    move event
+}
+
+priv fn Document.seed(doc: Document) -> Vec<u8> {
+    match doc.head {
+        .Some(head) => head.to_bytes()
+        .None => doc.id.id.to_bytes()
+    }
+}
+
+/// Builds the first event of a new branch forked at the current head.
+pub fn Document.fork(doc: Document, name: str, actor: Actor, timestamp: i64) -> Event fails { ApplyError } {
+    let .Some(from) = doc.head else { fail ApplyError.DocumentNotCreated }
+    let seed: Vec<u8> = doc.seed()
+    for b in std.bytes.of_str(name) { seed.push(b) }
+    let branch: BranchId = BranchId.derive(seed.view_of(), 1)
+    Event.new(
+        doc.head,
+        branch,
+        actor,
+        timestamp,
+        .CreateBranch { branch, name: name.clone(), from },
+    )
+}
+
+priv fn Document.resolve(doc: Document, command: Command) -> Operation fails { ApplyError } {
+    let seed: Vec<u8> = doc.seed()
+    match command {
+        .AddSheet { name } => .AddSheet {
+            sheet: SheetId.derive(seed.view_of(), 0)
+            name: name.clone()
+        }
+        .RenameSheet { sheet, name } => .RenameSheet { sheet, name: name.clone() }
+        .RestoreCell { cell, input } => match input {
+            .Some(.Value { value }) => .SetValue { cell, value: value.clone() }
+            .Some(.Formula { formula }) => .SetFormula { cell, formula: formula.clone() }
+            .None => .ClearCell { cell }
+        }
+        .SetPresentation { sheet, presentation } => .SetPresentation {
+            sheet
+            presentation: presentation.clone()
+        }
+        .ReorderRows { sheet, rows } => .ReorderRows { sheet, rows: rows.clone() }
+        .DeleteSheet { sheet } => .DeleteSheet { sheet }
+        .AddColumns { sheet, count, at } => {
+            check_batch(count)?
+            let cols: Vec<ColumnId> = Vec.with_capacity(count)
+            for ord in 0..count { cols.push(ColumnId.derive(seed.view_of(), ord)) }
+            .AddColumns { sheet, columns: move cols, at }
+        }
+        .AddRows { sheet, count, at, table } => {
+            check_batch(count)?
+            let rows: Vec<RowId> = Vec.with_capacity(count)
+            for ord in 0..count { rows.push(RowId.derive(seed.view_of(), ord)) }
+            doc.resolve_add_rows(sheet, move rows, at, table)?
+        }
+        .DeleteRows { sheet, rows } => .DeleteRows { sheet, rows: rows.clone() }
+        .DeleteColumns { sheet, columns } => .DeleteColumns { sheet, columns: columns.clone() }
+        .AddTable { sheet, name, columns, column_names, header_row, rows } => .AddTable {
+            table: TableId.derive(seed.view_of(), 0)
+            sheet
+            name: name.clone()
+            columns: columns.clone()
+            column_names: column_names.clone()
+            header_row
+            rows: rows.clone()
+        }
+        .RenameTable { table, name } => .RenameTable { table, name: name.clone() }
+        .SetColumnType { sheet, column, column_type } => .SetColumnType { sheet, column, column_type }
+        .SetComputedColumn { table, column, source } => {
+            let formulas: Vec<ComputedCell> = doc.compile_computed_column(table, column, source)?
+            .SetComputedColumn { table, column, source: source.clone(), formulas: move formulas }
+        }
+        .SetValue { sheet, a1, value } => .SetValue {
+            cell: doc.resolve_a1(sheet, a1)?
+            value: value.clone()
+        }
+        .SetFormula { sheet, a1, source } => {
+            let cell: CellRef = doc.resolve_a1(sheet, a1)?
+            let containing: Vec<TableId> = []
+            doc.tables.for_each { id, tbl =>
+                if tbl.sheet == sheet && tbl.rows.contains(cell.row) {
+                    containing.push(id)
+                }
+            }
+            let current_table: Option<TableId> = if source.contains("[") && containing.len() == 1 {
+                .Some(containing[0])
+            } else {
+                .None
+            }
+            let formula: CompiledFormula = doc.compile_formula_at(cell, current_table, source)?
+            .SetFormula { cell, formula: move formula }
+        }
+        .ClearCell { sheet, a1 } => .ClearCell { cell: doc.resolve_a1(sheet, a1)? }
+        .Import { source_sha256, format, date_system } => .Import {
+            import_id: ImportId.derive(seed.view_of(), 0)
+            source_sha256: source_sha256.clone()
+            format: format.clone()
+            date_system: date_system.clone()
+        }
+        .Tick { at } => .Tick {
+            tick: match doc.last_tick { .Some(ts) => ts.tick + 1, .None => 1 }
+            at
+        }
+        .Propose { description } => .Propose {
+            proposal: ProposalId.derive(seed.view_of(), 0)
+            description: description.clone()
+        }
+        .AcceptProposal { proposal } => .AcceptProposal { proposal }
+        .RejectProposal { proposal, reason } => .RejectProposal { proposal, reason: reason.clone() }
+        .AddCheck { name, sheet, a1, severity, message } => .AddCheck {
+            check: CheckId.derive(seed.view_of(), 0)
+            name: name.clone()
+            cell: doc.resolve_a1(sheet, a1)?
+            severity
+            message: message.clone()
+        }
+        .RemoveCheck { check } => .RemoveCheck { check }
+        .WatchOutput { name, sheet, a1 } => .WatchOutput {
+            watch: WatchId.derive(seed.view_of(), 0)
+            name: name.clone()
+            cell: doc.resolve_a1(sheet, a1)?
+        }
+        .UnwatchOutput { watch } => .UnwatchOutput { watch }
+    }
+}
+
+priv fn splice_rows(existing: [RowId], at: u64, inserted: [RowId]) -> Vec<RowId> {
+    let out: Vec<RowId> = Vec.with_capacity(existing.len() + inserted.len())
+    for i in 0..at { out.push(existing[i]) }
+    for r in inserted { out.push(r) }
+    for i in at..existing.len() { out.push(existing[i]) }
+    move out
+}
+
+priv fn splice_cols(existing: [ColumnId], at: u64, inserted: [ColumnId]) -> Vec<ColumnId> {
+    let out: Vec<ColumnId> = Vec.with_capacity(existing.len() + inserted.len())
+    for i in 0..at { out.push(existing[i]) }
+    for c in inserted { out.push(c) }
+    for i in at..existing.len() { out.push(existing[i]) }
+    move out
+}
+
+priv fn Document.resolve_add_rows(
+    doc: Document,
+    sheet: SheetId,
+    move rows: Vec<RowId>,
+    at: u64,
+    table: Option<TableId>,
+) -> Operation fails { ApplyError } {
+    let .Some(s) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+    if at > s.rows.len() { fail ApplyError.PositionOutOfRange }
+    let obj_ids: Vec<ObjectId> = []
+    for r in rows { obj_ids.push(r.id) }
+    doc.check_fresh_batch(obj_ids.view_of())?
+    if table is .Some(tid) {
+        let .Some(rec) = doc.tables.get_view(tid) else { fail ApplyError.UnknownTable(tid) }
+        if rec.sheet != sheet { fail ApplyError.UnknownTable(tid) }
+    }
+    let staged: Document = doc.clone()
+    if staged.sheets.remove(sheet) is .Some(st) {
+        st.rows = splice_rows(st.rows.view_of(), at, rows.view_of())
+        for r in rows {
+            st.row_ordinals.insert(r, st.next_row_ordinal)
+            st.next_row_ordinal += 1
+        }
+        st.rebuild_view()
+        staged.sheets.insert(sheet, move st)
+    }
+    let computed: Vec<ComputedCell> = []
+    let rebound: Vec<ComputedCell> = []
+    if table is .Some(tid) {
+        if staged.tables.remove(tid) is .Some(tbl) {
+            for r in rows { tbl.rows.push(r) }
+            staged.tables.insert(tid, move tbl)
+        }
+        let definitions: Vec<ComputedColumnEntry> = match staged.tables.get_view(tid) {
+            .Some(tbl) => tbl.computed_columns.clone()
+            .None => []
+        }
+        let rebound_targets: Vec<(CellRef, CompiledFormula)> = staged.collect_table_formula_cells(tid)
+        for item in rebound_targets {
+            let recompiled: CompiledFormula = staged.recompile_formula(item.0, item.1)?
+            rebound.push(ComputedCell { cell: item.0, formula: move recompiled })
+        }
+        for r in rows {
+            for def in definitions {
+                let cell = CellRef { sheet, row: r, column: def.column }
+                let formula: CompiledFormula = staged.compile_formula_at(cell, .Some(tid), def.source)?
+                computed.push(ComputedCell { cell, formula: move formula })
+            }
+        }
+        if computed.len() > MAX_BATCH || rebound.len() > MAX_BATCH {
+            fail ApplyError.BatchTooLarge
+        }
+    }
+    .AddRows {
+        sheet
+        rows: move rows
+        at
+        table
+        computed: move computed
+        rebound: move rebound
+    }
+}
+
+priv fn Document.collect_table_formula_cells(doc: Document, table_id: TableId) -> Vec<(CellRef, CompiledFormula)> {
+    let sheet_ids: Vec<SheetId> = []
+    for sid in doc.sheets.keys_view() { sheet_ids.push(sid) }
+    sheet_ids.sort()
+    let out: Vec<(CellRef, CompiledFormula)> = []
+    for sid in sheet_ids {
+        if doc.sheets.get_view(sid) is .Some(st) {
+            let cell_keys: Vec<(RowId, ColumnId)> = []
+            for k in st.cells.keys_view() { cell_keys.push(k) }
+            cell_keys.sort_by { a, b =>
+                let r = a.0.cmp(b.0)
+                if r == .Equal { a.1.cmp(b.1) } else { r }
+            }
+            for k in cell_keys {
+                if st.cells.get_view(k) is .Some(cs) {
+                    if cs.input is .Formula { formula } {
+                        let bound_to_table: bool = for tb in formula.table_bindings {
+                            if tb.table == table_id { break true }
+                        } else { false }
+                        if bound_to_table {
+                            out.push((CellRef { sheet: sid, row: k.0, column: k.1 }, formula.clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn Document.compile_computed_column(
+    doc: Document,
+    table: TableId,
+    column: ColumnId,
+    source: str,
+) -> Vec<ComputedCell> fails { ApplyError } {
+    let .Some(rec) = doc.tables.lookup(table) else { fail ApplyError.UnknownTable(table) }
+    if !rec.columns.contains(column) { fail ApplyError.UnknownColumn(column) }
+    let out: Vec<ComputedCell> = Vec.with_capacity(rec.rows.len())
+    for row in rec.rows {
+        let cell = CellRef { sheet: rec.sheet, row, column }
+        let formula: CompiledFormula = doc.compile_formula_at(cell, .Some(table), source)?
+        out.push(ComputedCell { cell, formula: move formula })
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Formula compilation and binding
+// ---------------------------------------------------------------------------
+
+pub fn Document.compile_formula(doc: Document, sheet: SheetId, source: str) -> CompiledFormula fails { ApplyError } {
+    doc.compile_formula_context(sheet, .None, .None, source)?
+}
+
+priv fn Document.compile_formula_at(
+    doc: Document,
+    cell: CellRef,
+    current_table: Option<TableId>,
+    source: str,
+) -> CompiledFormula fails { ApplyError } {
+    doc.compile_formula_context(cell.sheet, .Some(cell.row), current_table, source)?
+}
+
+priv fn Document.compile_formula_context(
+    doc: Document,
+    sheet: SheetId,
+    current_row: Option<RowId>,
+    current_table: Option<TableId>,
+    source: str,
+) -> CompiledFormula fails { ApplyError } {
+    if char_count(source) > MAX_FORMULA_CHARS { fail ApplyError.FormulaTooLong }
+    let .Some(origin) = doc.sheet_ordinals.lookup(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+    let names: Map<str, u32> = Map.new()
+    doc.sheets.for_each { id, st =>
+        if doc.sheet_ordinals.lookup(id) is .Some(ord) {
+            names.insert(st.name.clone(), ord)
+        }
+    }
+    let structured: Vec<omasheets.calc.StructuredTable> = doc.structured_tables(.None, false)?
+    let current_table_name: Option<str> = match current_table {
+        .Some(id) => match doc.tables.get_view(id) {
+            .Some(tbl) => .Some(tbl.name.clone())
+            .None => fail ApplyError.UnknownTable(id)
+        }
+        .None => .None
+    }
+    let current_row_pos: Option<u32> = match current_row {
+        .Some(r) => match doc.sheets.get_view(sheet) {
+            .Some(st) => match st.row_positions.lookup(r) {
+                .Some(pos) => .Some(pos.to_u32())
+                .None => fail ApplyError.UnknownRow(r)
+            }
+            .None => fail ApplyError.UnknownSheet(sheet)
+        }
+        .None => .None
+    }
+    let parsed: omasheets.calc.ParsedFormula = try {
+        omasheets.calc.ParsedFormula.parse_with_structured_references(
+            source,
+            origin,
+            names,
+            omasheets.calc.StructuredContext {
+                tables: move structured
+                current_table: move current_table_name
+                current_row: current_row_pos
+            },
+        )?
+    } catch {
+        e => fail ApplyError.Formula(e)
+    }
+    let resolved = doc.resolve_formula_bindings(parsed)?
+    let bound_set: Set<SheetId> = Set.new()
+    for c in resolved.0 {
+        if c.sheet != sheet { let _ = bound_set.insert(c.sheet) }
+    }
+    for b in resolved.1 {
+        let target: SheetId = match b {
+            .Cell { cell } => cell.sheet
+            .Range { range } => range.sheet
+        }
+        if target != sheet { let _ = bound_set.insert(target) }
+    }
+    let bound_ids: Vec<SheetId> = []
+    for sid in bound_set.items_view() { bound_ids.push(sid) }
+    bound_ids.sort()
+    let sheet_bindings: Vec<SheetBinding> = Vec.with_capacity(bound_ids.len())
+    for sid in bound_ids {
+        if doc.sheets.get_view(sid) is .Some(st) {
+            sheet_bindings.push(SheetBinding { name: st.name.clone(), sheet: sid })
+        }
+    }
+    let table_bindings: Vec<TableBinding> = []
+    for tname in parsed.structured_tables {
+        let found: Option<(TableId, str)> = .None
+        doc.tables.for_each { id, tbl =>
+            if found is .None && eq_ignore_ascii_case(tbl.name, tname) {
+                found = .Some((id, tbl.name.clone()))
+            }
+        }
+        let .Some(pair) = found else {
+            fail ApplyError.Formula(.UnknownTable(tname.clone()))
+        }
+        table_bindings.push(TableBinding { name: pair.1, table: pair.0 })
+    }
+    if current_table is .Some(ct) {
+        let already: bool = for tb in table_bindings {
+            if tb.table == ct { break true }
+        } else { false }
+        if !already {
+            if doc.tables.get_view(ct) is .Some(tbl) {
+                table_bindings.push(TableBinding { name: tbl.name.clone(), table: ct })
+                table_bindings.sort_by { a, b => ascii_lower(a.name).cmp(ascii_lower(b.name)) }
+            }
+        }
+    }
+    CompiledFormula {
+        source: source.clone()
+        sheet_bindings: move sheet_bindings
+        table_bindings: move table_bindings
+        current_table
+        references: move resolved.0
+        bindings: move resolved.1
+    }
+}
+
+priv fn Document.resolve_formula_bindings(
+    doc: Document,
+    parsed: omasheets.calc.ParsedFormula,
+) -> (Vec<CellRef>, Vec<FormulaBinding>) fails { ApplyError } {
+    if parsed.reference_count() > MAX_FORMULA_REFERENCES {
+        fail ApplyError.TooManyReferences
+    }
+    let by_ordinal: Map<u32, SheetId> = Map.new()
+    doc.sheet_ordinals.for_each { id, ord => by_ordinal.insert(ord, id) }
+    let bindings: Vec<FormulaBinding> = []
+    let has_range: bool = false
+    let groups: Vec<omasheets.calc.ReferenceGroup> = parsed.reference_groups()
+    for group in groups {
+        match group {
+            .Cell(view) => {
+                let cell: CellRef = doc.resolve_view_cell(by_ordinal, view)?
+                bindings.push(.Cell { cell })
+            }
+            .Range { anchor, members, rows, columns } => {
+                has_range = true
+                if rows == 0 || columns == 0 { fail ApplyError.FormulaShapeMismatch }
+                let view_rows: Vec<u32> = Vec.with_capacity(rows)
+                let view_cols: Vec<u32> = Vec.with_capacity(columns)
+                match members {
+                    .Some(ms) => {
+                        if ms.len() != rows * columns { fail ApplyError.FormulaShapeMismatch }
+                        for i in 0..rows { view_rows.push(ms[i * columns].row) }
+                        for i in 0..columns { view_cols.push(ms[i].column) }
+                        for i in 0..ms.len() {
+                            if ms[i].sheet != anchor.sheet
+                                || ms[i].row != view_rows[i / columns]
+                                || ms[i].column != view_cols[i % columns]
+                            {
+                                fail ApplyError.FormulaShapeMismatch
+                            }
+                        }
+                    }
+                    .None => {
+                        for i in 0..rows { view_rows.push(anchor.row + i.to_u32()) }
+                        for i in 0..columns { view_cols.push(anchor.column + i.to_u32()) }
+                    }
+                }
+                let first: CellRef = doc.resolve_view_cell(by_ordinal, anchor)?
+                let row_ids: Vec<RowId> = Vec.with_capacity(view_rows.len())
+                for vr in view_rows {
+                    let c: CellRef = doc.resolve_view_cell(by_ordinal, omasheets.calc.CellId.new(anchor.sheet, vr, anchor.column))?
+                    row_ids.push(c.row)
+                }
+                let col_ids: Vec<ColumnId> = Vec.with_capacity(view_cols.len())
+                for vc in view_cols {
+                    let c: CellRef = doc.resolve_view_cell(by_ordinal, omasheets.calc.CellId.new(anchor.sheet, anchor.row, vc))?
+                    col_ids.push(c.column)
+                }
+                bindings.push(.Range {
+                    range: FormulaRange {
+                        sheet: first.sheet
+                        rows: move row_ids
+                        columns: move col_ids
+                    }
+                })
+            }
+        }
+    }
+    if has_range {
+        ([], move bindings)
+    } else {
+        let refs: Vec<CellRef> = Vec.with_capacity(bindings.len())
+        for b in bindings {
+            if b is .Cell { cell } { refs.push(cell) }
+        }
+        (move refs, [])
+    }
+}
+
+priv fn Document.resolve_view_cell(
+    doc: Document,
+    by_ordinal: Map<u32, SheetId>,
+    view: omasheets.calc.CellId,
+) -> CellRef fails { ApplyError } {
+    let .Some(target) = by_ordinal.lookup(view.sheet) else {
+        fail ApplyError.FormulaShapeMismatch
+    }
+    let .Some(st) = doc.sheets.get_view(target) else {
+        fail ApplyError.FormulaShapeMismatch
+    }
+    let vr: u64 = view.row.to_u64()
+    let vc: u64 = view.column.to_u64()
+    if vr >= st.rows.len() || vc >= st.columns.len() {
+        let col_str: str = column_letters(vc)
+        let row_num: u64 = vr + 1
+        fail ApplyError.ReferenceOutOfView("$col_str$row_num")
+    }
+    CellRef { sheet: target, row: st.rows[vr], column: st.columns[vc] }
+}
+
+priv fn Document.structured_tables(
+    doc: Document,
+    bindings: Option<Vec<TableBinding>>,
+    engine_ordinals: bool,
+) -> Vec<omasheets.calc.StructuredTable> fails { ApplyError } {
+    let selected: Vec<TableBinding> = match bindings {
+        .Some(bs) => bs.clone()
+        .None => {
+            let out: Vec<TableBinding> = []
+            let tids: Vec<TableId> = []
+            for k in doc.tables.keys_view() { tids.push(k) }
+            tids.sort()
+            for id in tids {
+                if doc.tables.get_view(id) is .Some(tbl) {
+                    out.push(TableBinding { name: tbl.name.clone(), table: id })
+                }
+            }
+            move out
+        }
+    }
+    let out: Vec<omasheets.calc.StructuredTable> = Vec.with_capacity(selected.len())
+    for item in selected {
+        let .Some(tbl) = doc.tables.get_view(item.table) else {
+            fail ApplyError.UnknownTable(item.table)
+        }
+        let .Some(st) = doc.sheets.get_view(tbl.sheet) else {
+            fail ApplyError.UnknownSheet(tbl.sheet)
+        }
+        let .Some(sheet_ord) = doc.sheet_ordinals.lookup(tbl.sheet) else {
+            fail ApplyError.UnknownSheet(tbl.sheet)
+        }
+        let header_row: Option<u32> = match tbl.header_row {
+            .Some(hr) => if engine_ordinals {
+                st.row_ordinals.lookup(hr)
+            } else {
+                st.row_positions.lookup(hr).map { move p => p.to_u32() }
+            }
+            .None => .None
+        }
+        let rows: Vec<u32> = []
+        for r in tbl.rows {
+            let ord: Option<u32> = if engine_ordinals {
+                st.row_ordinals.lookup(r)
+            } else {
+                st.row_positions.lookup(r).map { move p => p.to_u32() }
+            }
+            if ord is .Some(o) { rows.push(o) }
+        }
+        let cols: Vec<omasheets.calc.StructuredColumn> = []
+        for c in tbl.columns {
+            if tbl.column_name(c) is .Some(cname) {
+                let ord: Option<u32> = if engine_ordinals {
+                    st.column_ordinals.lookup(c)
+                } else {
+                    st.column_positions.lookup(c).map { move p => p.to_u32() }
+                }
+                if ord is .Some(o) {
+                    cols.push(omasheets.calc.StructuredColumn { name: cname, column: o })
+                }
+            }
+        }
+        out.push(omasheets.calc.StructuredTable {
+            name: item.name.clone()
+            sheet: sheet_ord
+            header_row
+            totals_row: .None
+            rows: move rows
+            columns: move cols
+        })
+    }
+    move out
+}
+
+priv fn Document.recompile_formula(
+    doc: Document,
+    cell: CellRef,
+    formula: CompiledFormula,
+) -> CompiledFormula fails { ApplyError } {
+    let names: Map<str, u32> = Map.new()
+    for sb in formula.sheet_bindings {
+        let .Some(ord) = doc.sheet_ordinals.lookup(sb.sheet) else {
+            fail ApplyError.UnknownSheet(sb.sheet)
+        }
+        names.insert(sb.name.clone(), ord)
+    }
+    let structured: Vec<omasheets.calc.StructuredTable> = doc.structured_tables(.Some(formula.table_bindings.clone()), false)?
+    let current_table_name: Option<str> = match formula.current_table {
+        .Some(id) => {
+            let found: Option<str> = .None
+            for tb in formula.table_bindings {
+                if tb.table == id { found = .Some(tb.name.clone()); break }
+            }
+            let .Some(n) = found else { fail ApplyError.UnknownTable(id) }
+            .Some(n)
+        }
+        .None => .None
+    }
+    let .Some(st) = doc.sheets.get_view(cell.sheet) else { fail ApplyError.UnknownSheet(cell.sheet) }
+    let current_row: Option<u32> = st.row_positions.lookup(cell.row).map { move p => p.to_u32() }
+    let .Some(origin) = doc.sheet_ordinals.lookup(cell.sheet) else { fail ApplyError.UnknownSheet(cell.sheet) }
+    let parsed: omasheets.calc.ParsedFormula = try {
+        omasheets.calc.ParsedFormula.parse_with_structured_references(
+            formula.source,
+            origin,
+            names,
+            omasheets.calc.StructuredContext {
+                tables: move structured
+                current_table: move current_table_name
+                current_row
+            },
+        )?
+    } catch {
+        e => fail ApplyError.Formula(e)
+    }
+    let resolved = doc.resolve_formula_bindings(parsed)?
+    let rebound: CompiledFormula = formula.clone()
+    rebound.references = move resolved.0
+    rebound.bindings = move resolved.1
+    if formula.bindings.len() == 0 {
+        rebound.references = rebound.expanded_references()
+        rebound.bindings.clear()
+    }
+    move rebound
+}
+
+// ---------------------------------------------------------------------------
+// Apply path (atomic: invalid event leaves zero partial state)
+// ---------------------------------------------------------------------------
+
+pub fn Document.apply(mut doc: Document, event: Event) fails { ApplyError } {
+    if event.schema != EVENT_SCHEMA {
+        fail ApplyError.UnsupportedSchema(event.schema)
+    }
+    if !event.verify() {
+        fail ApplyError.InvalidEventId
+    }
+    if event.parent != doc.head {
+        fail ApplyError.ParentMismatch { expected: doc.head, observed: event.parent }
+    }
+    let forking: bool = event.operation is .CreateBranch { .. }
+    if event.branch != doc.branch && !forking {
+        fail ApplyError.BranchMismatch
+    }
+    if event.actor.id.is_empty() || char_count(event.actor.id) > MAX_ACTOR_ID_CHARS {
+        fail ApplyError.InvalidActor
+    }
+    let created: bool = doc.event_count > 0
+    if event.operation is .CreateDocument { .. } {
+        if created { fail ApplyError.DocumentAlreadyCreated }
+    } else if !created {
+        fail ApplyError.DocumentNotCreated
+    }
+    let provenance = Provenance {
+        event: event.id
+        actor: event.actor.clone()
+        timestamp: event.timestamp
+    }
+    doc.apply_operation(event.operation, move provenance)?
+    doc.head = .Some(event.id)
+    doc.event_count += 1
+}
+
+priv fn Document.apply_operation(
+    mut doc: Document,
+    operation: Operation,
+    move provenance: Provenance,
+) fails { ApplyError } {
+    match operation {
+        .CreateDocument { document, name } => {
+            if document != doc.id { fail ApplyError.DuplicateId(document.id) }
+            check_name(name)?
+            doc.name = name.clone()
+            doc.branches.insert(doc.branch, BranchRecord {
+                name: "main"
+                parent: .None
+                base: .None
+                created: move provenance
+            })
+        }
+        .CreateBranch { branch, name, from } => {
+            check_name(name)?
+            if doc.head != .Some(from) { fail ApplyError.ForkPointMismatch }
+            if branch == doc.branch || doc.branches.contains(branch) {
+                fail ApplyError.DuplicateId(branch.id)
+            }
+            let dup: bool = false
+            doc.branches.for_each { _, rec =>
+                if rec.name == name { dup = true }
+            }
+            if dup { fail ApplyError.DuplicateName(name.clone()) }
+            doc.branches.insert(branch, BranchRecord {
+                name: name.clone()
+                parent: .Some(doc.branch)
+                base: .Some(from)
+                created: move provenance
+            })
+            doc.branch = branch
+        }
+        .RecordMerge { source, source_head, replayed } => {
+            if replayed.len() > MAX_BATCH { fail ApplyError.BatchTooLarge }
+            doc.merges.push(MergeRecord {
+                source
+                source_head
+                replayed: replayed.clone()
+                recorded: move provenance
+            })
+        }
+        .AddCheck { check, name, cell, severity, message } => {
+            check_name(name)?
+            if char_count(message) > MAX_TEXT_CHARS { fail ApplyError.InvalidValue }
+            doc.check_fresh(check.id)?
+            doc.check_cell_exists_on(cell.sheet, cell)?
+            let dup: bool = false
+            doc.checks.for_each { _, rec =>
+                if rec.name == name { dup = true }
+            }
+            if dup { fail ApplyError.DuplicateName(name.clone()) }
+            doc.checks.insert(check, CheckRecord {
+                name: name.clone()
+                cell
+                severity
+                message: message.clone()
+                added: move provenance
+            })
+        }
+        .RemoveCheck { check } => {
+            if doc.checks.remove(check) is .None {
+                fail ApplyError.UnknownCheck(check)
+            }
+        }
+        .WatchOutput { watch, name, cell } => {
+            check_name(name)?
+            doc.check_fresh(watch.id)?
+            doc.check_cell_exists_on(cell.sheet, cell)?
+            let dup: bool = false
+            doc.watches.for_each { _, rec =>
+                if rec.name == name { dup = true }
+            }
+            if dup { fail ApplyError.DuplicateName(name.clone()) }
+            doc.watches.insert(watch, WatchRecord {
+                name: name.clone()
+                cell
+                added: move provenance
+            })
+        }
+        .UnwatchOutput { watch } => {
+            if doc.watches.remove(watch) is .None {
+                fail ApplyError.UnknownWatch(watch)
+            }
+        }
+        .AddSheet { sheet, name } => {
+            check_name(name)?
+            doc.check_fresh(sheet.id)?
+            let dup: bool = false
+            doc.sheets.for_each { _, st =>
+                if st.name == name { dup = true }
+            }
+            if dup { fail ApplyError.DuplicateName(name.clone()) }
+            let ordinal: u32 = doc.next_sheet_ordinal
+            doc.next_sheet_ordinal += 1
+            doc.sheet_ordinals.insert(sheet, ordinal)
+            doc.sheet_order.push(sheet)
+            doc.calc.define_sheet(ordinal, name)
+            doc.sheets.insert(sheet, Sheet.new(name))
+        }
+        .SetPresentation { sheet, presentation } => {
+            presentation.validate(doc, sheet)?
+            let canon: SheetPresentation = presentation.clone()
+            canon.canonicalize()
+            if doc.sheets.remove(sheet) is .Some(st) {
+                st.presentation = move canon
+                doc.sheets.insert(sheet, move st)
+            }
+        }
+        .ReorderRows { sheet, rows } => {
+            let .Some(st) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+            if rows.len() != st.rows.len() || rows.len() > MAX_BATCH {
+                fail ApplyError.InvalidPresentation("Row order must be a complete permutation within 10,000 rows")
+            }
+            let new_set: Set<RowId> = Set.new()
+            for r in rows { let _ = new_set.insert(r) }
+            let old_set: Set<RowId> = Set.new()
+            for r in st.rows { let _ = old_set.insert(r) }
+            if new_set.len() != old_set.len() {
+                fail ApplyError.InvalidPresentation("Row order must be a complete permutation within 10,000 rows")
+            }
+            for r in rows {
+                if !old_set.contains(r) {
+                    fail ApplyError.InvalidPresentation("Row order must be a complete permutation within 10,000 rows")
+                }
+            }
+            let pres: SheetPresentation = st.presentation.clone()
+            pres.reordered(rows.view_of(), st.columns.view_of())?
+            if doc.sheets.remove(sheet) is .Some(mut_st) {
+                mut_st.rows = rows.clone()
+                mut_st.presentation = move pres
+                mut_st.rebuild_view()
+                doc.sheets.insert(sheet, move mut_st)
+            }
+        }
+        .RenameSheet { sheet, name } => {
+            check_name(name)?
+            if !doc.sheets.contains(sheet) { fail ApplyError.UnknownSheet(sheet) }
+            let dup: bool = false
+            doc.sheets.for_each { id, st =>
+                if id != sheet && st.name == name { dup = true }
+            }
+            if dup { fail ApplyError.DuplicateName(name.clone()) }
+            if doc.sheets.remove(sheet) is .Some(st) {
+                st.name = name.clone()
+                doc.sheets.insert(sheet, move st)
+            }
+        }
+        .DeleteSheet { sheet } => {
+            let .Some(st) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+            doc.check_removed_region(
+                sheet,
+                { _ => true },
+                { _ => true },
+                { reader => reader.sheet == sheet },
+            )?
+            let cells: Vec<(RowId, ColumnId)> = []
+            for k in st.cells.keys_view() { cells.push(k) }
+            for k in cells {
+                doc.clear_cell(CellRef { sheet, row: k.0, column: k.1 })
+            }
+            let drop_tables: Vec<TableId> = []
+            doc.tables.for_each { id, tbl =>
+                if tbl.sheet == sheet { drop_tables.push(id) }
+            }
+            for tid in drop_tables { let _ = doc.tables.remove(tid) }
+            let _ = doc.sheets.remove(sheet)
+            doc.sheet_order.retain { id => id != sheet }
+        }
+        .AddColumns { sheet, columns, at } => {
+            check_batch(columns.len())?
+            let .Some(st) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+            if at > st.columns.len() { fail ApplyError.PositionOutOfRange }
+            let obj_ids: Vec<ObjectId> = []
+            for c in columns { obj_ids.push(c.id) }
+            doc.check_fresh_batch(obj_ids.view_of())?
+            let next_cols: Vec<ColumnId> = splice_cols(st.columns.view_of(), at, columns.view_of())
+            let pres: SheetPresentation = st.presentation.clone()
+            pres.inserted(st.rows.view_of(), st.columns.view_of(), st.rows.view_of(), next_cols.view_of())?
+            if doc.sheets.remove(sheet) is .Some(mut_st) {
+                mut_st.columns = move next_cols
+                mut_st.presentation = move pres
+                for col in columns {
+                    mut_st.column_ordinals.insert(col, mut_st.next_column_ordinal)
+                    mut_st.next_column_ordinal += 1
+                }
+                mut_st.rebuild_view()
+                doc.sheets.insert(sheet, move mut_st)
+            }
+        }
+        .AddRows { sheet, rows, at, table, computed, rebound } => {
+            let before: Document = doc.clone()
+            try {
+                doc.apply_add_rows(sheet, rows.view_of(), at, table, computed.view_of(), rebound.view_of(), provenance)?
+            } catch {
+                e => {
+                    doc = move before
+                    fail e
+                }
+            }
+        }
+        .DeleteRows { sheet, rows } => {
+            check_batch(rows.len())?
+            let .Some(st) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+            for r in rows {
+                if !st.row_ordinals.contains(r) { fail ApplyError.UnknownRow(r) }
+            }
+            let doomed: Set<RowId> = Set.new()
+            for r in rows { let _ = doomed.insert(r) }
+            doc.check_removed_region(
+                sheet,
+                { r => doomed.contains(r) },
+                { _ => true },
+                { reader => reader.sheet == sheet && doomed.contains(reader.row) },
+            )?
+            let doomed_cells: Vec<CellRef> = []
+            for k in st.cells.keys_view() {
+                if doomed.contains(k.0) {
+                    doomed_cells.push(CellRef { sheet, row: k.0, column: k.1 })
+                }
+            }
+            for c in doomed_cells { doc.clear_cell(c) }
+            if doc.sheets.remove(sheet) is .Some(mut_st) {
+                let old_rows: Vec<RowId> = mut_st.rows.clone()
+                mut_st.rows.retain { r => !doomed.contains(r) }
+                mut_st.presentation.deleted(old_rows.view_of(), mut_st.columns.view_of(), mut_st.rows.view_of(), mut_st.columns.view_of())
+                mut_st.rebuild_view()
+                for r in doomed.items_view() { let _ = mut_st.row_ordinals.remove(r) }
+                doc.sheets.insert(sheet, move mut_st)
+            }
+            let tids: Vec<TableId> = []
+            for id in doc.tables.keys_view() { tids.push(id) }
+            for tid in tids {
+                if doc.tables.remove(tid) is .Some(tbl) {
+                    tbl.rows.retain { r => !doomed.contains(r) }
+                    if tbl.header_row is .Some(hr) {
+                        if doomed.contains(hr) { tbl.header_row = .None }
+                    }
+                    doc.tables.insert(tid, move tbl)
+                }
+            }
+        }
+        .DeleteColumns { sheet, columns } => {
+            check_batch(columns.len())?
+            let .Some(st) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+            for c in columns {
+                if !st.column_ordinals.contains(c) { fail ApplyError.UnknownColumn(c) }
+            }
+            let doomed: Set<ColumnId> = Set.new()
+            for c in columns { let _ = doomed.insert(c) }
+            doc.check_removed_region(
+                sheet,
+                { _ => true },
+                { c => doomed.contains(c) },
+                { reader => reader.sheet == sheet && doomed.contains(reader.column) },
+            )?
+            let doomed_cells: Vec<CellRef> = []
+            for k in st.cells.keys_view() {
+                if doomed.contains(k.1) {
+                    doomed_cells.push(CellRef { sheet, row: k.0, column: k.1 })
+                }
+            }
+            for c in doomed_cells { doc.clear_cell(c) }
+            if doc.sheets.remove(sheet) is .Some(mut_st) {
+                let old_cols: Vec<ColumnId> = mut_st.columns.clone()
+                mut_st.columns.retain { c => !doomed.contains(c) }
+                mut_st.presentation.deleted(mut_st.rows.view_of(), old_cols.view_of(), mut_st.rows.view_of(), mut_st.columns.view_of())
+                mut_st.rebuild_view()
+                for c in doomed.items_view() {
+                    let _ = mut_st.column_ordinals.remove(c)
+                    let _ = mut_st.column_types.remove(c)
+                }
+                doc.sheets.insert(sheet, move mut_st)
+            }
+            let tids: Vec<TableId> = []
+            for id in doc.tables.keys_view() { tids.push(id) }
+            for tid in tids {
+                if doc.tables.remove(tid) is .Some(tbl) {
+                    tbl.columns.retain { c => !doomed.contains(c) }
+                    let kept_names: Vec<ColumnNameEntry> = []
+                    for cn in tbl.column_names {
+                        if !doomed.contains(cn.column) { kept_names.push(cn.clone()) }
+                    }
+                    tbl.column_names = move kept_names
+                    let kept_comp: Vec<ComputedColumnEntry> = []
+                    for cc in tbl.computed_columns {
+                        if !doomed.contains(cc.column) { kept_comp.push(cc.clone()) }
+                    }
+                    tbl.computed_columns = move kept_comp
+                    doc.tables.insert(tid, move tbl)
+                }
+            }
+        }
+        .AddTable { table, sheet, name, columns, column_names, header_row, rows } => {
+            check_name(name)?
+            doc.check_fresh(table.id)?
+            let .Some(st) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+            check_batch(columns.len())?
+            if rows.len() > MAX_BATCH { fail ApplyError.BatchTooLarge }
+            let col_set: Set<ColumnId> = Set.new()
+            for c in columns {
+                if !col_set.insert(c) { fail ApplyError.InvalidValue }
+                if !st.column_ordinals.contains(c) { fail ApplyError.UnknownColumn(c) }
+            }
+            let row_set: Set<RowId> = Set.new()
+            for r in rows {
+                if !row_set.insert(r) { fail ApplyError.InvalidValue }
+                if !st.row_ordinals.contains(r) { fail ApplyError.UnknownRow(r) }
+            }
+            if header_row is .Some(hr) {
+                if !st.row_ordinals.contains(hr) { fail ApplyError.UnknownRow(hr) }
+                if rows.contains(hr) { fail ApplyError.InvalidValue }
+            }
+            if column_names.len() > 0 && column_names.len() != columns.len() {
+                fail ApplyError.InvalidValue
+            }
+            let seen_names: Set<str> = Set.new()
+            for cn in column_names {
+                check_name(cn)?
+                if !seen_names.insert(ascii_lower(cn)) {
+                    fail ApplyError.DuplicateName(cn.clone())
+                }
+            }
+            let dup_tbl: bool = false
+            doc.tables.for_each { _, rec =>
+                if eq_ignore_ascii_case(rec.name, name) { dup_tbl = true }
+            }
+            if dup_tbl { fail ApplyError.DuplicateName(name.clone()) }
+            let col_name_entries: Vec<ColumnNameEntry> = []
+            for i in 0..column_names.len() {
+                col_name_entries.push(ColumnNameEntry { column: columns[i], name: column_names[i].clone() })
+            }
+            col_name_entries.sort_by { a, b => a.column.cmp(b.column) }
+            doc.tables.insert(table, Table {
+                name: name.clone()
+                sheet
+                columns: columns.clone()
+                column_names: move col_name_entries
+                header_row
+                rows: rows.clone()
+                computed_columns: []
+            })
+        }
+        .RenameTable { table, name } => {
+            check_name(name)?
+            if !doc.tables.contains(table) { fail ApplyError.UnknownTable(table) }
+            let dup: bool = false
+            doc.tables.for_each { id, rec =>
+                if id != table && eq_ignore_ascii_case(rec.name, name) { dup = true }
+            }
+            if dup { fail ApplyError.DuplicateName(name.clone()) }
+            if doc.tables.remove(table) is .Some(tbl) {
+                tbl.name = name.clone()
+                doc.tables.insert(table, move tbl)
+            }
+        }
+        .SetColumnType { sheet, column, column_type } => {
+            let .Some(st) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+            if !st.column_ordinals.contains(column) { fail ApplyError.UnknownColumn(column) }
+            let mismatch: bool = false
+            st.cells.for_each { k, cs =>
+                if k.1 == column {
+                    if cs.input is .Value { value } {
+                        if !literal_matches(value, column_type) { mismatch = true }
+                    }
+                }
+            }
+            if mismatch {
+                fail ApplyError.TypeMismatch { column, expected: column_type }
+            }
+            if doc.sheets.remove(sheet) is .Some(mut_st) {
+                mut_st.column_types.insert(column, column_type)
+                doc.sheets.insert(sheet, move mut_st)
+            }
+        }
+        .SetComputedColumn { table, column, source, formulas } => {
+            let before: Document = doc.clone()
+            try {
+                doc.apply_set_computed_column(table, column, source, formulas.view_of(), provenance)?
+            } catch {
+                e => {
+                    doc = move before
+                    fail e
+                }
+            }
+        }
+        .SetValue { cell, value } => {
+            check_literal(value)?
+            let .Some(st) = doc.sheets.get_view(cell.sheet) else { fail ApplyError.UnknownSheet(cell.sheet) }
+            st.presentation.check_anchor(cell.row, cell.column)?
+            doc.check_cell_exists_on(cell.sheet, cell)?
+            let expected: ColumnType = st.column_types.lookup(cell.column) ?? .Any
+            if !literal_matches(value, expected) {
+                fail ApplyError.TypeMismatch { column: cell.column, expected }
+            }
+            let .Some(engine) = doc.engine_cell(cell) else { fail ApplyError.UnknownRow(cell.row) }
+            doc.detach_dependencies(cell)
+            match value {
+                .Blank => { let _ = doc.calc.clear(engine) }
+                .Number(n) => { let _ = doc.calc.set_number(engine, n) }
+                .Text(t) => { let _ = doc.calc.set_text(engine, t) }
+                .Boolean(b) => { let _ = doc.calc.set_boolean(engine, b) }
+            }
+            if doc.sheets.remove(cell.sheet) is .Some(mut_st) {
+                mut_st.insert_cell((cell.row, cell.column), CellState {
+                    input: .Value { value: value.clone() }
+                    provenance: move provenance
+                })
+                doc.sheets.insert(cell.sheet, move mut_st)
+            }
+        }
+        .SetFormula { cell, formula } => {
+            doc.set_formula_state(cell, formula, move provenance)?
+        }
+        .ClearCell { cell } => {
+            doc.check_cell_exists_on(cell.sheet, cell)?
+            doc.clear_cell(cell)
+        }
+        .Import { import_id, source_sha256, format, date_system } => {
+            doc.check_fresh(import_id.id)?
+            if decode_hex(source_sha256, 32) is .None || format.is_empty() {
+                fail ApplyError.InvalidValue
+            }
+            check_name(format)?
+            let .Some(sys) = omasheets.calc.serial_date.DateSystem.parse(date_system) else {
+                fail ApplyError.InvalidValue
+            }
+            doc.calc.set_date_system(sys)
+            doc.imports.insert(import_id, ImportRecord {
+                source_sha256: source_sha256.clone()
+                format: format.clone()
+                date_system: date_system.clone()
+                provenance: move provenance
+            })
+        }
+        .Tick { tick, at } => {
+            let expected: u64 = match doc.last_tick { .Some(ts) => ts.tick + 1, .None => 1 }
+            let regressed: bool = match doc.last_tick { .Some(ts) => at < ts.at, .None => false }
+            if tick != expected || regressed {
+                fail ApplyError.TickNotMonotonic
+            }
+            doc.last_tick = .Some(TickState { tick, at })
+            let _ = doc.calc.set_tick(tick, at)
+        }
+        .Propose { proposal, description } => {
+            doc.check_fresh(proposal.id)?
+            if char_count(description) > MAX_TEXT_CHARS { fail ApplyError.InvalidValue }
+            doc.proposals.insert(proposal, ProposalRecord {
+                description: description.clone()
+                status: .Pending
+                proposed: move provenance
+                resolved: .None
+                reason: .None
+            })
+        }
+        .AcceptProposal { proposal } => {
+            let .Some(rec) = doc.proposals.remove(proposal) else {
+                fail ApplyError.UnknownProposal(proposal)
+            }
+            if rec.status != .Pending {
+                doc.proposals.insert(proposal, move rec)
+                fail ApplyError.ProposalNotPending(proposal)
+            }
+            rec.status = .Accepted
+            rec.resolved = .Some(move provenance)
+            doc.proposals.insert(proposal, move rec)
+        }
+        .RejectProposal { proposal, reason } => {
+            if char_count(reason) > MAX_TEXT_CHARS { fail ApplyError.InvalidValue }
+            let .Some(rec) = doc.proposals.remove(proposal) else {
+                fail ApplyError.UnknownProposal(proposal)
+            }
+            if rec.status != .Pending {
+                doc.proposals.insert(proposal, move rec)
+                fail ApplyError.ProposalNotPending(proposal)
+            }
+            rec.status = .Rejected
+            rec.resolved = .Some(move provenance)
+            rec.reason = .Some(reason.clone())
+            doc.proposals.insert(proposal, move rec)
+        }
+    }
+}
+
+priv fn Document.apply_add_rows(
+    mut doc: Document,
+    sheet: SheetId,
+    rows: [RowId],
+    at: u64,
+    table: Option<TableId>,
+    computed: [ComputedCell],
+    rebound: [ComputedCell],
+    provenance: Provenance,
+) fails { ApplyError } {
+    check_batch(rows.len())?
+    let .Some(st) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+    if at > st.rows.len() { fail ApplyError.PositionOutOfRange }
+    if table is .Some(tid) {
+        let .Some(rec) = doc.tables.get_view(tid) else { fail ApplyError.UnknownTable(tid) }
+        if rec.sheet != sheet { fail ApplyError.UnknownTable(tid) }
+    }
+    let obj_ids: Vec<ObjectId> = []
+    for r in rows { obj_ids.push(r.id) }
+    doc.check_fresh_batch(obj_ids.view_of())?
+    let next_rows: Vec<RowId> = splice_rows(st.rows.view_of(), at, rows)
+    let pres: SheetPresentation = st.presentation.clone()
+    pres.inserted(st.rows.view_of(), st.columns.view_of(), next_rows.view_of(), st.columns.view_of())?
+    if doc.sheets.remove(sheet) is .Some(mut_st) {
+        mut_st.rows = move next_rows
+        mut_st.presentation = move pres
+        for r in rows {
+            mut_st.row_ordinals.insert(r, mut_st.next_row_ordinal)
+            mut_st.next_row_ordinal += 1
+        }
+        mut_st.rebuild_view()
+        doc.sheets.insert(sheet, move mut_st)
+    }
+    if table is .Some(tid) {
+        if doc.tables.remove(tid) is .Some(tbl) {
+            for r in rows { tbl.rows.push(r) }
+            doc.tables.insert(tid, move tbl)
+        }
+    }
+    if table is .None && (computed.len() > 0 || rebound.len() > 0) {
+        fail ApplyError.FormulaShapeMismatch
+    }
+    if computed.len() > MAX_BATCH || rebound.len() > MAX_BATCH {
+        fail ApplyError.BatchTooLarge
+    }
+    if table is .Some(tid) {
+        let targets: Vec<(CellRef, CompiledFormula)> = doc.collect_table_formula_cells(tid)
+        let expected_rebound: Vec<ComputedCell> = Vec.with_capacity(targets.len())
+        for item in targets {
+            let recompiled: CompiledFormula = doc.recompile_formula(item.0, item.1)?
+            expected_rebound.push(ComputedCell { cell: item.0, formula: move recompiled })
+        }
+        if expected_rebound.len() != rebound.len() { fail ApplyError.FormulaShapeMismatch }
+        for i in 0..expected_rebound.len() {
+            if expected_rebound[i] != rebound[i] { fail ApplyError.FormulaShapeMismatch }
+        }
+        for item in rebound {
+            doc.set_formula_state(item.cell, item.formula, provenance.clone())?
+        }
+        let .Some(rec) = doc.tables.lookup(tid) else { fail ApplyError.UnknownTable(tid) }
+        let expected_cells: Vec<CellRef> = []
+        for r in rows {
+            for def in rec.computed_columns {
+                expected_cells.push(CellRef { sheet, row: r, column: def.column })
+            }
+        }
+        if computed.len() != expected_cells.len() { fail ApplyError.FormulaShapeMismatch }
+        for i in 0..computed.len() {
+            if computed[i].cell != expected_cells[i] { fail ApplyError.FormulaShapeMismatch }
+        }
+        for item in computed {
+            let .Some(src) = rec.computed_source(item.cell.column) else {
+                fail ApplyError.FormulaShapeMismatch
+            }
+            let expected: CompiledFormula = doc.compile_formula_at(item.cell, .Some(tid), src)?
+            if expected != item.formula { fail ApplyError.FormulaShapeMismatch }
+            doc.set_formula_state(item.cell, item.formula, provenance.clone())?
+        }
+    }
+}
+
+priv fn Document.apply_set_computed_column(
+    mut doc: Document,
+    table: TableId,
+    column: ColumnId,
+    source: str,
+    formulas: [ComputedCell],
+    provenance: Provenance,
+) fails { ApplyError } {
+    if formulas.len() > MAX_BATCH { fail ApplyError.BatchTooLarge }
+    let .Some(rec) = doc.tables.lookup(table) else { fail ApplyError.UnknownTable(table) }
+    if !rec.columns.contains(column) { fail ApplyError.UnknownColumn(column) }
+    if formulas.len() != rec.rows.len() { fail ApplyError.FormulaShapeMismatch }
+    for i in 0..rec.rows.len() {
+        let exp = CellRef { sheet: rec.sheet, row: rec.rows[i], column }
+        if formulas[i].cell != exp { fail ApplyError.FormulaShapeMismatch }
+    }
+    for item in formulas {
+        let expected: CompiledFormula = doc.compile_formula_at(item.cell, .Some(table), source)?
+        if expected != item.formula { fail ApplyError.FormulaShapeMismatch }
+        doc.set_formula_state(item.cell, item.formula, provenance.clone())?
+    }
+    if doc.tables.remove(table) is .Some(tbl) {
+        tbl.set_computed_column(column, source)
+        doc.tables.insert(table, move tbl)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal validation, dependencies and formula binding
+// ---------------------------------------------------------------------------
+
+priv fn Document.check_cell_exists_on(doc: Document, sheet: SheetId, cell: CellRef) fails { ApplyError } {
+    let .Some(st) = doc.sheets.get_view(sheet) else { fail ApplyError.UnknownSheet(sheet) }
+    if !st.row_ordinals.contains(cell.row) { fail ApplyError.UnknownRow(cell.row) }
+    if !st.column_ordinals.contains(cell.column) { fail ApplyError.UnknownColumn(cell.column) }
+}
+
+priv fn Document.known_id_set(doc: Document) -> Set<ObjectId> {
+    let seen: Set<ObjectId> = Set.new()
+    let _ = seen.insert(doc.id.id)
+    for id in doc.branches.keys_view() { let _ = seen.insert(id.id) }
+    doc.sheets.for_each { sid, st =>
+        let _ = seen.insert(sid.id)
+        for r in st.row_ordinals.keys_view() { let _ = seen.insert(r.id) }
+        for c in st.column_ordinals.keys_view() { let _ = seen.insert(c.id) }
+    }
+    for id in doc.tables.keys_view() { let _ = seen.insert(id.id) }
+    for id in doc.imports.keys_view() { let _ = seen.insert(id.id) }
+    for id in doc.proposals.keys_view() { let _ = seen.insert(id.id) }
+    for id in doc.checks.keys_view() { let _ = seen.insert(id.id) }
+    for id in doc.watches.keys_view() { let _ = seen.insert(id.id) }
+    move seen
+}
+
+priv fn Document.check_fresh(doc: Document, id: ObjectId) fails { ApplyError } {
+    let known: Set<ObjectId> = doc.known_id_set()
+    if known.contains(id) { fail ApplyError.DuplicateId(id) }
+}
+
+priv fn Document.check_fresh_batch(doc: Document, ids: [ObjectId]) fails { ApplyError } {
+    let seen: Set<ObjectId> = doc.known_id_set()
+    for id in ids {
+        if !seen.insert(id) { fail ApplyError.DuplicateId(id) }
+    }
+}
+
+priv fn Document.engine_cell(doc: Document, cell: CellRef) -> Option<omasheets.calc.CellId> {
+    let .Some(st) = doc.sheets.get_view(cell.sheet) else { return .None }
+    let .Some(s_ord) = doc.sheet_ordinals.lookup(cell.sheet) else { return .None }
+    let .Some(r_ord) = st.row_ordinals.lookup(cell.row) else { return .None }
+    let .Some(c_ord) = st.column_ordinals.lookup(cell.column) else { return .None }
+    .Some(omasheets.calc.CellId.new(s_ord, r_ord, c_ord))
+}
+
+priv fn Document.bind_formula(
+    doc: Document,
+    cell: CellRef,
+    formula: CompiledFormula,
+) -> omasheets.calc.ParsedFormula fails { ApplyError } {
+    let .Some(origin_ordinal) = doc.sheet_ordinals.lookup(cell.sheet) else {
+        fail ApplyError.UnknownSheet(cell.sheet)
+    }
+    let names: Map<str, u32> = Map.new()
+    for sb in formula.sheet_bindings {
+        let .Some(ord) = doc.sheet_ordinals.lookup(sb.sheet) else {
+            fail ApplyError.UnknownSheet(sb.sheet)
+        }
+        names.insert(sb.name.clone(), ord)
+    }
+    let structured: Vec<omasheets.calc.StructuredTable> = doc.structured_tables(.Some(formula.table_bindings.clone()), true)?
+    let current_table_name: Option<str> = match formula.current_table {
+        .Some(id) => {
+            let found: Option<str> = .None
+            for tb in formula.table_bindings {
+                if tb.table == id { found = .Some(tb.name.clone()); break }
+            }
+            let .Some(n) = found else { fail ApplyError.UnknownTable(id) }
+            .Some(n)
+        }
+        .None => .None
+    }
+    let current_row: Option<u32> = match doc.sheets.get_view(cell.sheet) {
+        .Some(st) => st.row_ordinals.lookup(cell.row)
+        .None => .None
+    }
+    let parsed: omasheets.calc.ParsedFormula = try {
+        omasheets.calc.ParsedFormula.parse_with_structured_references(
+            formula.source,
+            origin_ordinal,
+            names,
+            omasheets.calc.StructuredContext {
+                tables: move structured
+                current_table: move current_table_name
+                current_row
+            },
+        )?
+    } catch {
+        e => fail ApplyError.Formula(e)
+    }
+    let ref_count: u64 = formula.reference_count()
+    if ref_count > MAX_FORMULA_REFERENCES { fail ApplyError.TooManyReferences }
+    if formula.bindings.len() > 0 && formula.references.len() > 0 {
+        fail ApplyError.FormulaShapeMismatch
+    }
+    if parsed.reference_count() != ref_count {
+        fail ApplyError.FormulaShapeMismatch
+    }
+    let engine_cells: Vec<omasheets.calc.CellId> = Vec.with_capacity(ref_count)
+    for r in formula.references {
+        doc.check_cell_exists_on(r.sheet, r)?
+        let .Some(ec) = doc.engine_cell(r) else { fail ApplyError.UnknownRow(r.row) }
+        engine_cells.push(ec)
+    }
+    for b in formula.bindings {
+        match b {
+            .Cell { cell: r } => {
+                doc.check_cell_exists_on(r.sheet, r)?
+                let .Some(ec) = doc.engine_cell(r) else { fail ApplyError.UnknownRow(r.row) }
+                engine_cells.push(ec)
+            }
+            .Range { range } => {
+                if range.rows.len() == 0 || range.columns.len() == 0 {
+                    fail ApplyError.FormulaShapeMismatch
+                }
+                let .Some(st) = doc.sheets.get_view(range.sheet) else {
+                    fail ApplyError.UnknownSheet(range.sheet)
+                }
+                let r_ords: Vec<u32> = Vec.with_capacity(range.rows.len())
+                for r in range.rows {
+                    let .Some(o) = st.row_ordinals.lookup(r) else { fail ApplyError.UnknownRow(r) }
+                    r_ords.push(o)
+                }
+                let c_ords: Vec<u32> = Vec.with_capacity(range.columns.len())
+                for c in range.columns {
+                    let .Some(o) = st.column_ordinals.lookup(c) else { fail ApplyError.UnknownColumn(c) }
+                    c_ords.push(o)
+                }
+                let .Some(s_ord) = doc.sheet_ordinals.lookup(range.sheet) else {
+                    fail ApplyError.UnknownSheet(range.sheet)
+                }
+                for ro in r_ords {
+                    for co in c_ords {
+                        engine_cells.push(omasheets.calc.CellId.new(s_ord, ro, co))
+                    }
+                }
+            }
+        }
+    }
+    let idx: u64 = 0
+    let bound = parsed.map_references { _ =>
+        let c = engine_cells[idx]
+        idx += 1
+        c
+    }
+    move bound
+}
+
+priv fn Document.attach_dependencies(mut doc: Document, cell: CellRef, formula: CompiledFormula) {
+    for r in formula.references {
+        let deps: Set<CellRef> = doc.dependents.remove(r) ?? Set.new()
+        let _ = deps.insert(cell)
+        doc.dependents.insert(r, move deps)
+    }
+    for b in formula.bindings {
+        match b {
+            .Cell { cell: r } => {
+                let deps: Set<CellRef> = doc.dependents.remove(r) ?? Set.new()
+                let _ = deps.insert(cell)
+                doc.dependents.insert(r, move deps)
+            }
+            .Range { range } => {
+                let deps: Set<CellRef> = doc.range_dependents.remove(range) ?? Set.new()
+                let _ = deps.insert(cell)
+                doc.range_dependents.insert(range.clone(), move deps)
+            }
+        }
+    }
+}
+
+priv fn Document.detach_dependencies(mut doc: Document, cell: CellRef) {
+    let .Some(cs) = doc.cell(cell) else { return }
+    let .Formula { formula } = cs.input else { return }
+    for r in formula.references {
+        if doc.dependents.remove(r) is .Some(deps) {
+            let _ = deps.remove(cell)
+            if deps.len() > 0 { doc.dependents.insert(r, move deps) }
+        }
+    }
+    for b in formula.bindings {
+        match b {
+            .Cell { cell: r } => {
+                if doc.dependents.remove(r) is .Some(deps) {
+                    let _ = deps.remove(cell)
+                    if deps.len() > 0 { doc.dependents.insert(r, move deps) }
+                }
+            }
+            .Range { range } => {
+                if doc.range_dependents.remove(range) is .Some(deps) {
+                    let _ = deps.remove(cell)
+                    if deps.len() > 0 { doc.range_dependents.insert(range.clone(), move deps) }
+                }
+            }
+        }
+    }
+}
+
+priv fn Document.check_removed_region(
+    doc: Document,
+    sheet: SheetId,
+    rows_pred: RowId -> bool,
+    cols_pred: ColumnId -> bool,
+    exempt: CellRef -> bool,
+) fails { ApplyError } {
+    let blocked: Option<CellRef> = .None
+    doc.dependents.for_each { cell, readers =>
+        if blocked is .None && cell.sheet == sheet && rows_pred(cell.row) && cols_pred(cell.column) {
+            for reader in readers.items_view() {
+                if !exempt(reader) { blocked = .Some(reader); break }
+            }
+        }
+    }
+    if blocked is .Some(reader) { fail ApplyError.ReferencedByFormula(reader) }
+    doc.range_dependents.for_each { range, readers =>
+        if blocked is .None && range.sheet == sheet {
+            let hit_row: bool = for r in range.rows {
+                if rows_pred(r) { break true }
+            } else { false }
+            let hit_col: bool = if hit_row {
+                for c in range.columns {
+                    if cols_pred(c) { break true }
+                } else { false }
+            } else {
+                false
+            }
+            if hit_row && hit_col {
+                for reader in readers.items_view() {
+                    if !exempt(reader) { blocked = .Some(reader); break }
+                }
+            }
+        }
+    }
+    if blocked is .Some(reader) { fail ApplyError.ReferencedByFormula(reader) }
+}
+
+priv fn Document.clear_cell(mut doc: Document, cell: CellRef) {
+    doc.detach_dependencies(cell)
+    if doc.engine_cell(cell) is .Some(engine) {
+        let _ = doc.calc.clear(engine)
+    }
+    if doc.sheets.remove(cell.sheet) is .Some(st) {
+        let _ = st.cells.remove((cell.row, cell.column))
+        if st.row_positions.lookup(cell.row) is .Some(rp) && st.column_positions.lookup(cell.column) is .Some(cp) {
+            let _ = st.occupied.remove((rp, cp))
+        }
+        doc.sheets.insert(cell.sheet, move st)
+    }
+}
+
+priv fn Document.set_formula_state(
+    mut doc: Document,
+    cell: CellRef,
+    formula: CompiledFormula,
+    move provenance: Provenance,
+) fails { ApplyError } {
+    let .Some(st) = doc.sheets.get_view(cell.sheet) else { fail ApplyError.UnknownSheet(cell.sheet) }
+    st.presentation.check_anchor(cell.row, cell.column)?
+    doc.check_cell_exists_on(cell.sheet, cell)?
+    if char_count(formula.source) > MAX_FORMULA_CHARS { fail ApplyError.FormulaTooLong }
+    if formula.reference_count() > MAX_FORMULA_REFERENCES { fail ApplyError.TooManyReferences }
+    let bound: omasheets.calc.ParsedFormula = doc.bind_formula(cell, formula)?
+    let .Some(engine) = doc.engine_cell(cell) else { fail ApplyError.UnknownRow(cell.row) }
+    let previous: Option<CellState> = doc.cell(cell)
+    doc.detach_dependencies(cell)
+    doc.calc.set_random_key(engine, random_key(cell))
+    let set_res: Result<omasheets.calc.RecalcReport, omasheets.calc.FormulaError> = try doc.calc.set_parsed_formula(engine, move bound)
+    if set_res is .Err(e) {
+        if previous is .Some(prev) {
+            if prev.input is .Formula { formula: earlier } {
+                doc.attach_dependencies(cell, earlier)
+            }
+        }
+        fail ApplyError.Formula(e)
+    }
+    doc.attach_dependencies(cell, formula)
+    if doc.sheets.remove(cell.sheet) is .Some(mut_st) {
+        mut_st.insert_cell((cell.row, cell.column), CellState {
+            input: .Formula { formula: formula.clone() }
+            provenance: move provenance
+        })
+        doc.sheets.insert(cell.sheet, move mut_st)
+    }
+}
+
+priv fn random_key(cell: CellRef) -> u64 {
+    let s: str = "${cell.sheet.to_hex()}:${cell.row.to_hex()}:${cell.column.to_hex()}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(s).view_of())
+    digest[0].to_u64()
+        | (digest[1].to_u64() << 8)
+        | (digest[2].to_u64() << 16)
+        | (digest[3].to_u64() << 24)
+        | (digest[4].to_u64() << 32)
+        | (digest[5].to_u64() << 40)
+        | (digest[6].to_u64() << 48)
+        | (digest[7].to_u64() << 56)
+}
+
+priv fn check_name(name: str) fails { ApplyError } {
+    let trimmed: str = name.trim()
+    if trimmed.is_empty()
+        || trimmed != name
+        || char_count(name) > MAX_NAME_CHARS
+        || has_control_char(name)
+    {
+        fail ApplyError.InvalidName
+    }
+}
+
+priv fn check_batch(count: u64) fails { ApplyError } {
+    if count == 0 { fail ApplyError.EmptyBatch }
+    if count > MAX_BATCH { fail ApplyError.BatchTooLarge }
+}
+
+priv fn check_literal(value: Literal) fails { ApplyError } {
+    match value {
+        .Number(n) => { if !n.is_finite() { fail ApplyError.InvalidValue } }
+        .Text(t) => { if char_count(t) > MAX_TEXT_CHARS { fail ApplyError.InvalidValue } }
+        _ => ()
+    }
+}
+
+priv fn literal_matches(value: Literal, column_type: ColumnType) -> bool {
+    if value is .Blank { return true }
+    match column_type {
+        .Any => true
+        .Number => value is .Number(_)
+        .DateSerial => value is .Number(_)
+        .Text => value is .Text(_)
+        .Boolean => value is .Boolean(_)
+    }
+}

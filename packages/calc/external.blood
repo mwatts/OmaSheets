@@ -1,0 +1,337 @@
+namespace omasheets.calc
+
+@derive(Eq, Hash, Show)
+pub struct ExtIndexKey {
+    pub link: u32
+    pub sheet: str
+    pub row: u32
+    pub col: u32
+}
+
+@derive(Eq, Hash, Show)
+pub struct ExtFileKey {
+    pub file: str
+    pub sheet: str
+    pub row: u32
+    pub col: u32
+}
+
+@derive(Eq, Hash, Show)
+pub struct ExtSheetIndexKey {
+    pub link: u32
+    pub sheet: str
+}
+
+@derive(Eq, Hash, Show)
+pub struct ExtSheetFileKey {
+    pub file: str
+    pub sheet: str
+}
+
+pub struct ExternalCache {
+    pub by_index: Map<ExtIndexKey, Value>
+    pub by_file: Map<ExtFileKey, Value>
+    pub sheets_by_index: Set<ExtSheetIndexKey>
+    pub sheets_by_file: Set<ExtSheetFileKey>
+    pub broken_by_index: Set<ExtSheetIndexKey>
+    pub broken_by_file: Set<ExtSheetFileKey>
+    pub interned: Map<ExternalRangeKey, ArrayValue>
+    pub interned_cells: u64
+    pub reject_references: bool
+    pub require_inputs: bool
+}
+
+pub fn ExternalCache.new() -> ExternalCache {
+    ExternalCache {
+        by_index: Map.new()
+        by_file: Map.new()
+        sheets_by_index: Set.new()
+        sheets_by_file: Set.new()
+        broken_by_index: Set.new()
+        broken_by_file: Set.new()
+        interned: Map.new()
+        interned_cells: 0
+        reject_references: false
+        require_inputs: false
+    }
+}
+
+pub fn ExternalCache.note_sheet(mut c: ExternalCache, link_index: u32, book_file: Option<str>, sheet_in: str) {
+    let sheet: str = ascii_lower(sheet_in.trim())
+    if sheet.is_empty() { return }
+    let _ = c.sheets_by_index.insert(ExtSheetIndexKey { link: link_index, sheet: sheet.clone() })
+    if book_file is .Some(bf) {
+        let file: str = external_file_key(bf[0..bf.len()])
+        if !file.is_empty() {
+            let _ = c.sheets_by_file.insert(ExtSheetFileKey { file: move file, sheet: move sheet })
+        }
+    }
+}
+
+pub fn ExternalCache.note_broken_sheet(mut c: ExternalCache, link_index: u32, book_file: Option<str>, sheet_in: str) {
+    c.note_sheet(link_index, book_file, sheet_in)
+    let sheet: str = ascii_lower(sheet_in.trim())
+    if sheet.is_empty() { return }
+    let _ = c.broken_by_index.insert(ExtSheetIndexKey { link: link_index, sheet: sheet.clone() })
+    if book_file is .Some(bf) {
+        let file: str = external_file_key(bf[0..bf.len()])
+        if !file.is_empty() {
+            let _ = c.broken_by_file.insert(ExtSheetFileKey { file: move file, sheet: move sheet })
+        }
+    }
+}
+
+pub fn ExternalCache.insert(
+    mut c: ExternalCache,
+    link_index: u32,
+    book_file: Option<str>,
+    sheet_in: str,
+    row: u32,
+    col: u32,
+    move value: Value,
+) {
+    let sheet: str = ascii_lower(sheet_in.trim())
+    c.note_sheet(link_index, book_file, sheet)
+    c.by_index.insert(ExtIndexKey { link: link_index, sheet: sheet.clone(), row, col }, value.clone())
+    if book_file is .Some(bf) {
+        let file: str = external_file_key(bf[0..bf.len()])
+        if !file.is_empty() {
+            c.by_file.insert(ExtFileKey { file: move file, sheet: move sheet, row, col }, move value)
+        }
+    }
+}
+
+pub fn ExternalCache.refresh_failed(c: ExternalCache, book: ExternalBook, sheet_in: str) -> bool {
+    let sheet: str = ascii_lower(sheet_in.trim())
+    match book {
+        .Index(idx) => c.broken_by_index.contains(ExtSheetIndexKey { link: idx, sheet: move sheet })
+        .Name(file) => c.broken_by_file.contains(ExtSheetFileKey { file: file.clone(), sheet: move sheet })
+    }
+}
+
+pub fn ExternalCache.knows_sheet(c: ExternalCache, book: ExternalBook, sheet_in: str) -> bool {
+    let sheet: str = ascii_lower(sheet_in.trim())
+    match book {
+        .Index(idx) => c.sheets_by_index.contains(ExtSheetIndexKey { link: idx, sheet: move sheet })
+        .Name(file) => c.sheets_by_file.contains(ExtSheetFileKey { file: file.clone(), sheet: move sheet })
+    }
+}
+
+pub fn ExternalCache.get_cloned(c: ExternalCache, book: ExternalBook, sheet_in: str, row: u32, col: u32) -> Option<Value> {
+    let sheet: str = ascii_lower(sheet_in.trim())
+    match book {
+        .Index(idx) => c.by_index.lookup(ExtIndexKey { link: idx, sheet: move sheet, row, col })
+        .Name(file) => c.by_file.lookup(ExtFileKey { file: file.clone(), sheet: move sheet, row, col })
+    }
+}
+
+pub fn ExternalCache.cached_value(c: ExternalCache, book: ExternalBook, sheet: str, row: u32, col: u32) -> Value {
+    match c.get_cloned(book, sheet, row, col) {
+        .Some(v) => move v
+        .None => {
+            if c.refresh_failed(book, sheet) {
+                .Error(.InvalidReference)
+            } else {
+                .Blank
+            }
+        }
+    }
+}
+
+priv fn value_to_node(move v: Value) -> ExprNode {
+    match move v {
+        .Blank => .Empty
+        .Number(n) => .Number(n)
+        .Boolean(b) => .Boolean(b)
+        .Text(t) => .Text(move t)
+        .Error(e) => .Error(e)
+    }
+}
+
+priv fn lower_external_scalar(c: ExternalCache, addr: ExternalAddress) -> ExprNode fails { FormulaError } {
+    match c.get_cloned(addr.book, addr.sheet, addr.row, addr.column) {
+        .Some(v) => value_to_node(move v)
+        .None => {
+            if c.refresh_failed(addr.book, addr.sheet) {
+                .Error(.InvalidReference)
+            } else if c.require_inputs {
+                fail FormulaError.ExternalReference("linked cell input is unavailable")
+            } else if c.knows_sheet(addr.book, addr.sheet) {
+                .Empty
+            } else {
+                .Error(.InvalidReference)
+            }
+        }
+    }
+}
+
+priv fn lower_external_range(
+    mut c: ExternalCache,
+    anchor: ExternalAddress,
+    rows: u64,
+    columns: u64,
+) -> ExprNode fails { FormulaError } {
+    if c.require_inputs && !c.knows_sheet(anchor.book, anchor.sheet) {
+        fail FormulaError.ExternalReference("linked sheet inputs are unavailable")
+    }
+    let key = ExternalRangeKey {
+        anchor: ExternalAddress {
+            book: anchor.book.clone()
+            sheet: ascii_lower(anchor.sheet.trim())
+            row: anchor.row
+            column: anchor.column
+        }
+        rows
+        columns
+    }
+    if c.interned.lookup(key) is .Some(arr) {
+        return .Array(move arr)
+    }
+    if rows <= MAX_RANGE_CELLS && columns <= MAX_RANGE_CELLS && rows * columns <= MAX_RANGE_CELLS {
+        let requested: u64 = rows * columns
+        if c.interned_cells + requested > MAX_RANGE_CELLS {
+            fail FormulaError.RangeTooLarge
+        }
+        let values: Vec<Value> = Vec.with_capacity(requested)
+        for r in 0..rows {
+            for col in 0..columns {
+                values.push(c.cached_value(
+                    anchor.book,
+                    anchor.sheet,
+                    anchor.row + r.to_u32(),
+                    anchor.column + col.to_u32(),
+                ))
+            }
+        }
+        let arr = ArrayValue.from_parts(rows, columns, move values)
+        c.interned_cells += requested
+        c.interned.insert(move key, arr.clone())
+        return .Array(move arr)
+    }
+    if !c.knows_sheet(anchor.book, anchor.sheet) {
+        return .Error(.InvalidReference)
+    }
+    let sheet_lower: str = ascii_lower(anchor.sheet.trim())
+    let last_row: u32 = anchor.row + rows.to_u32() - 1
+    let last_col: u32 = anchor.column + columns.to_u32() - 1
+    let occ_rows: Vec<u32> = []
+    let occ_cols: Vec<u32> = []
+    let occ_vals: Vec<Value> = []
+    let max_row: u32 = anchor.row
+    match anchor.book {
+        .Index(idx) => {
+            c.by_index.for_each { k, v =>
+                if k.link == idx && k.sheet == sheet_lower
+                    && k.row >= anchor.row && k.row <= last_row
+                    && k.col >= anchor.column && k.col <= last_col
+                {
+                    occ_rows.push(k.row)
+                    occ_cols.push(k.col)
+                    occ_vals.push(v.clone())
+                    if k.row > max_row { max_row = k.row }
+                }
+            }
+        }
+        .Name(file) => {
+            c.by_file.for_each { k, v =>
+                if k.file == file && k.sheet == sheet_lower
+                    && k.row >= anchor.row && k.row <= last_row
+                    && k.col >= anchor.column && k.col <= last_col
+                {
+                    occ_rows.push(k.row)
+                    occ_cols.push(k.col)
+                    occ_vals.push(v.clone())
+                    if k.row > max_row { max_row = k.row }
+                }
+            }
+        }
+    }
+    if occ_rows.len() == 0 {
+        if c.interned_cells + 1 > MAX_RANGE_CELLS { fail FormulaError.RangeTooLarge }
+        let arr = ArrayValue.scalar(.Blank)
+        c.interned_cells += 1
+        c.interned.insert(move key, arr.clone())
+        return .Array(move arr)
+    }
+    let height: u64 = (max_row - anchor.row).to_u64() + 1
+    if height > MAX_RANGE_CELLS || columns > MAX_RANGE_CELLS || height * columns > MAX_RANGE_CELLS {
+        fail FormulaError.RangeTooLarge
+    }
+    let charge: u64 = height * columns
+    if c.interned_cells + charge > MAX_RANGE_CELLS { fail FormulaError.RangeTooLarge }
+    let values: Vec<Value> = Vec.with_capacity(charge)
+    for _ in 0..charge { values.push(.Blank) }
+    for i in 0..occ_rows.len() {
+        let idx: u64 = (occ_rows[i] - anchor.row).to_u64() * columns + (occ_cols[i] - anchor.column).to_u64()
+        let _ = std.mem.replace(mut values[idx], occ_vals[i].clone())
+    }
+    let arr = ArrayValue.from_parts(height, columns, move values)
+    c.interned_cells += charge
+    c.interned.insert(move key, arr.clone())
+    .Array(move arr)
+}
+
+pub fn lower_external_pool(mut pool: ExprPool, mut cache: ExternalCache) fails { FormulaError } {
+    for i in 0..pool.nodes.len() {
+        let node = pool.nodes[i]
+        match node {
+            .External(addr) => {
+                if cache.reject_references {
+                    fail FormulaError.ExternalReference("external inputs are unavailable in native documents")
+                }
+                let lowered = lower_external_scalar(cache, addr)?
+                let _ = std.mem.replace(mut pool.nodes[i], move lowered)
+            }
+            .ExternalRange { anchor, rows, columns } => {
+                if cache.reject_references {
+                    fail FormulaError.ExternalReference("external inputs are unavailable in native documents")
+                }
+                let lowered = lower_external_range(mut cache, anchor, rows, columns)?
+                let _ = std.mem.replace(mut pool.nodes[i], move lowered)
+            }
+            _ => ()
+        }
+    }
+}
+
+pub struct DefinedNames {
+    pub workbook: Map<str, str>
+    pub sheet: Map<u32, Map<str, str>>
+}
+
+pub fn DefinedNames.new() -> DefinedNames {
+    DefinedNames { workbook: Map.new(), sheet: Map.new() }
+}
+
+pub fn DefinedNames.define_workbook(mut d: DefinedNames, name: str, def: str) {
+    let key: str = ascii_lower(name)
+    if !d.workbook.contains(key) {
+        d.workbook.insert(move key, def.clone())
+    }
+}
+
+pub fn DefinedNames.define_sheet(mut d: DefinedNames, sheet_idx: u32, name: str, def: str) {
+    let key: str = ascii_lower(name)
+    match d.sheet.remove(sheet_idx) {
+        .Some(smap) => {
+            if !smap.contains(key) {
+                smap.insert(move key, def.clone())
+            }
+            d.sheet.insert(sheet_idx, move smap)
+        }
+        .None => {
+            let smap: Map<str, str> = Map.new()
+            smap.insert(move key, def.clone())
+            d.sheet.insert(sheet_idx, move smap)
+        }
+    }
+}
+
+pub fn DefinedNames.resolve(d: DefinedNames, sheet_idx: u32, lowered: str) -> Option<str> {
+    if d.sheet.get_view(sheet_idx) is .Some(smap) {
+        if smap.lookup(lowered) is .Some(v) {
+            return .Some(move v)
+        }
+    }
+    d.workbook.lookup(lowered)
+}

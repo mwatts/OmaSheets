@@ -1,0 +1,362 @@
+namespace omasheets.calc
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        let lx: u8 = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly: u8 = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+pub fn eq_ascii_ci_view(a: view str, b: view str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        let lx: u8 = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly: u8 = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+pub fn cmp_ascii_ci(a: str, b: str) -> Ordering {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        let lx: u8 = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly: u8 = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx < ly { return .Less }
+        if lx > ly { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+pub fn column_letters(col_in: u32) -> str {
+    let rev: Vec<u8> = []
+    let col: u32 = col_in + 1
+    while col > 0 {
+        col -= 1
+        let rem: u8 = (col % 26).to_u8()
+        rev.push('A' + rem)
+        col /= 26
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i: u64 = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev[i])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn strip_leading_dollars(s: view str) -> view str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '$' {
+        i += 1
+    }
+    s[i..s.len()]
+}
+
+pub fn column_number(token: view str) -> Option<u32> {
+    let t: view str = strip_leading_dollars(token.trim_view())
+    if t.len() == 0 { return .None }
+    let col: u32 = 0
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if !is_ascii_alpha(b) { return .None }
+        let upper: u32 = (if b >= 'a' && b <= 'z' { b - 32 } else { b } - 'A').to_u32() + 1
+        if col > (MAX_COLUMNS / 26) + 1 { return .None }
+        col = col * 26 + upper
+    }
+    if col == 0 || col > MAX_COLUMNS { return .None }
+    .Some(col - 1)
+}
+
+pub fn row_number(token: view str) -> Option<u32> {
+    let t: view str = strip_leading_dollars(token.trim_view())
+    if t.len() == 0 { return .None }
+    let r: u64 = 0
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        r = r * 10 + (b - '0').to_u64()
+        if r > MAX_ROWS.to_u64() { return .None }
+    }
+    if r == 0 || r > MAX_ROWS.to_u64() { return .None }
+    .Some((r - 1).to_u32())
+}
+
+pub fn parse_a1(reference: view str, sheet: u32) -> CellId fails { FormulaError } {
+    // Allow optional $ before column and optional $ before row.
+    let i: u64 = 0
+    if i < reference.len() && reference.byte(i) == '$' { i += 1 }
+    let col_start: u64 = i
+    while i < reference.len() && is_ascii_alpha(reference.byte(i)) {
+        i += 1
+    }
+    let col_end: u64 = i
+    if col_end == col_start { fail FormulaError.InvalidReference(reference.to_owned()) }
+    if i < reference.len() && reference.byte(i) == '$' { i += 1 }
+    let row_start: u64 = i
+    while i < reference.len() && is_ascii_digit(reference.byte(i)) {
+        i += 1
+    }
+    if row_start == i || i != reference.len() {
+        fail FormulaError.InvalidReference(reference.to_owned())
+    }
+    let .Some(col) = column_number(reference[col_start..col_end]) else {
+        fail FormulaError.InvalidReference(reference.to_owned())
+    }
+    let .Some(row) = row_number(reference[row_start..i]) else {
+        fail FormulaError.InvalidReference(reference.to_owned())
+    }
+    CellId.new(sheet, row, col)
+}
+
+pub fn split_sheet_span(name: view str) -> Option<(str, str)> {
+    let colon: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == ':' {
+            if colon is .None {
+                colon = .Some(i)
+            } else {
+                return .None
+            }
+        }
+    }
+    let .Some(c) = colon else { return .None }
+    let left: view str = name[0..c].trim_view()
+    let right: view str = name[c + 1..name.len()].trim_view()
+    if left.len() == 0 || right.len() == 0 { return .None }
+    .Some((left.to_owned(), right.to_owned()))
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+pub fn percent_decode(text: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() {
+            if hex_nibble(text.byte(i + 1)) is .Some(hi) && hex_nibble(text.byte(i + 2)) is .Some(lo) {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn external_file_key(token: view str) -> str {
+    let t: view str = token.trim_view()
+    while t.len() > 0 && (t.byte(0) == '"' || t.byte(0) == '\'') {
+        t = t[1..t.len()]
+    }
+    while t.len() > 0 && (t.byte(t.len() - 1) == '"' || t.byte(t.len() - 1) == '\'') {
+        t = t[0..t.len() - 1]
+    }
+    let seg_start: u64 = 0
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if b == '/' || b == '\\' {
+            seg_start = i + 1
+        }
+    }
+    let seg: view str = t[seg_start..t.len()]
+    let seg_end: u64 = seg.len()
+    for i in 0..seg.len() {
+        let b: u8 = seg.byte(i)
+        if b == '?' || b == '#' {
+            seg_end = i
+            break
+        }
+    }
+    let decoded: str = percent_decode(seg[0..seg_end])
+    ascii_lower(decoded.trim())
+}
+
+pub fn parse_external_book(token: view str) -> Option<ExternalBook> {
+    let t: view str = token.trim_view()
+    if t.len() == 0 { return .None }
+    let all_digits: bool = true
+    let idx: u64 = 0
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if !is_ascii_digit(b) {
+            all_digits = false
+            break
+        }
+        if idx <= 4_294_967_295 {
+            idx = idx * 10 + (b - '0').to_u64()
+        }
+    }
+    if all_digits {
+        if idx == 0 || idx > 4_294_967_295 { return .None }
+        return .Some(.Index(idx.to_u32()))
+    }
+    let file: str = external_file_key(t)
+    if file.is_empty() { .None } else { .Some(.Name(move file)) }
+}
+
+pub fn split_external_qualifier(sheet_name: view str) -> Option<Result<(ExternalBook, str), ()>> {
+    let open: Option<u64> = .None
+    for i in 0..sheet_name.len() {
+        if sheet_name.byte(i) == '[' {
+            open = .Some(i)
+            break
+        }
+    }
+    let .Some(o) = open else { return .None }
+    let rest: view str = sheet_name[o + 1..sheet_name.len()]
+    let close: Option<u64> = .None
+    for i in 0..rest.len() {
+        if rest.byte(i) == ']' {
+            close = .Some(i)
+            break
+        }
+    }
+    let .Some(c) = close else { return .Some(.Err(())) }
+    let .Some(book) = parse_external_book(rest[0..c]) else { return .Some(.Err(())) }
+    let sheet: view str = rest[c + 1..rest.len()].trim_view()
+    if sheet.len() == 0 { return .Some(.Err(())) }
+    for i in 0..sheet.len() {
+        let b: u8 = sheet.byte(i)
+        if b == ':' || b == '[' || b == ']' { return .Some(.Err(())) }
+    }
+    .Some(.Ok((move book, sheet.to_owned())))
+}
+
+pub fn f64_fract(x: f64) -> f64 {
+    x - x.trunc()
+}
+
+pub fn f64_powi(base: f64, exp: i32) -> f64 {
+    if exp == 0 { return 1.0 }
+    let neg: bool = exp < 0
+    let e: u64 = if neg { (-exp.to_i64()).to_u64() } else { exp.to_u64() }
+    let acc: f64 = 1.0
+    let b: f64 = base
+    while e > 0 {
+        if (e & 1) == 1 {
+            acc = acc * b
+        }
+        b = b * b
+        e = e >> 1
+    }
+    if neg { 1.0 / acc } else { acc }
+}
+
+pub fn number_value(v: f64) -> Value {
+    if !v.is_finite() {
+        return .Error(.InvalidNumber)
+    }
+    .Number(if v == 0.0 { 0.0 } else { v })
+}
+
+pub fn significant_15(value: f64) -> f64 {
+    if value == 0.0 || !value.is_finite() {
+        return value
+    }
+    let magnitude: i32 = value.abs().log10().floor().to_i32()
+    let scale: f64 = f64_powi(10.0, 14 - magnitude)
+    if !scale.is_finite() || scale == 0.0 {
+        return value
+    }
+    let rounded: f64 = (value * scale).round() / scale
+    if rounded.is_finite() { rounded } else { value }
+}
+
+pub fn collect_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b0: u8 = s.byte(i)
+        if b0 < 0x80u8 {
+            out.push(b0.to_u32())
+            i += 1
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < s.len() {
+            let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6) | (s.byte(i + 1) & 0x3Fu8).to_u32()
+            out.push(cp)
+            i += 2
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < s.len() {
+            let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12)
+                | ((s.byte(i + 1) & 0x3Fu8).to_u32() << 6)
+                | (s.byte(i + 2) & 0x3Fu8).to_u32()
+            out.push(cp)
+            i += 3
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < s.len() {
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18)
+                | ((s.byte(i + 1) & 0x3Fu8).to_u32() << 12)
+                | ((s.byte(i + 2) & 0x3Fu8).to_u32() << 6)
+                | (s.byte(i + 3) & 0x3Fu8).to_u32()
+            out.push(cp)
+            i += 4
+        } else {
+            out.push(0xFFFDu32)
+            i += 1
+        }
+    }
+    move out
+}
+
+pub fn compare_numbers(a: f64, b: f64) -> Ordering {
+    let sa: f64 = significant_15(a)
+    let sb: f64 = significant_15(b)
+    if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+}

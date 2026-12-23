@@ -1,0 +1,7 @@
+/// Pure Excel-compatible formula parser, dependency graph, and recalculation engine.
+Package {
+    name: "omasheets_calc"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

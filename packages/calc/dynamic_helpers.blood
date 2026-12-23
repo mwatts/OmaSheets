@@ -1,0 +1,436 @@
+namespace omasheets.calc
+
+pub fn is_elementwise(func: Function) -> bool {
+    match func {
+        .Abs | .Round | .RoundUp | .RoundDown | .Int | .Mod | .Power | .Sqrt | .Not
+        | .IfError | .Sign | .Ceiling | .Floor | .Trunc | .Exp | .Ln | .Log | .Log10
+        | .Len | .Left | .Right | .Mid | .Trim | .Upper | .Lower | .Proper | .Concat
+        | .Value | .Exact | .Date | .Year | .Month | .Day | .EDate | .EoMonth | .Weekday
+        | .YearFrac | .Days360 | .Pmt | .Ipmt | .Ppmt | .Pv | .NormDist | .NormSDist
+        | .NormSDistLegacy | .IsBlank | .IsNumber | .IsText | .IsLogical | .IsError
+        | .IsNa | .N | .T | .Find | .Rept | .Text | .Hyperlink | .Rri | .Today | .Now
+        | .Rand | .RandBetween => true
+        _ => false
+    }
+}
+
+pub fn contains_array_operand(pool: ExprPool, id: u32) -> bool {
+    match pool.nodes[id.to_u64()] {
+        .Local(_) => true
+        .RangeNode { .. } => true
+        .Array(_) => true
+        .UnaryMinus(inner) => contains_array_operand(pool, inner)
+        .Percent(inner) => contains_array_operand(pool, inner)
+        .Binary { left, right, .. } => contains_array_operand(pool, left) || contains_array_operand(pool, right)
+        .Call { func, args } => {
+            if func == .Index || func == .ReferenceSpan || func == .Transpose || func == .MMult
+                || func == .Filter || func == .Unique || func == .Sort || func == .Linest
+                || func == .Offset || func == .Indirect
+            {
+                return true
+            }
+            if func == .If || is_elementwise(func) {
+                for a in args {
+                    if contains_array_operand(pool, a) { return true }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn argument_can_be_array(pool: ExprPool, id: u32) -> bool {
+    match pool.nodes[id.to_u64()] {
+        .Array(_) => true
+        .Local(_) => true
+        .RangeNode { .. } => true
+        .Call { func, .. } => {
+            func == .Transpose || func == .MMult || func == .Filter || func == .Unique
+                || func == .Sort || func == .Linest || func == .Offset || func == .Indirect
+                || func == .Index || func == .ReferenceSpan
+        }
+        _ => false
+    }
+}
+
+pub fn cell_info_kind(text: str) -> Option<str> {
+    let kinds: [str; 12] = [
+        "address", "col", "color", "contents", "filename", "format",
+        "parentheses", "prefix", "protect", "row", "type", "width",
+    ]
+    if text.is_empty() { return .None }
+    for k in kinds {
+        if k == text { return .Some(k.clone()) }
+    }
+    let found: Option<str> = .None
+    for k in kinds {
+        if k.starts_with(text) {
+            if found.is_some() { return .None }
+            found = .Some(k.clone())
+        }
+    }
+    move found
+}
+
+pub fn transpose_array(arr: ArrayValue) -> ArrayValue {
+    let values: Vec<Value> = Vec.with_capacity(arr.values.len())
+    for col in 0..arr.columns {
+        for row in 0..arr.rows {
+            values.push(arr.at(row, col))
+        }
+    }
+    ArrayValue.from_parts(arr.columns, arr.rows, move values)
+}
+
+pub fn mmult_arrays(left: ArrayValue, right: ArrayValue) -> ArrayValue fails { CalcError } {
+    if left.columns != right.rows { fail .InvalidValue }
+    if left.rows > MAX_RANGE_CELLS || right.columns > MAX_RANGE_CELLS { fail .InvalidNumber }
+    let count: u64 = left.rows * right.columns
+    if count > MAX_RANGE_CELLS { fail .InvalidNumber }
+    if left.columns > 0 && count > 50_000_000 / left.columns { fail .InvalidNumber }
+    let ln: Vec<f64> = Vec.with_capacity(left.values.len())
+    for v in left.values {
+        match v {
+            .Number(n) => if n.is_finite() { ln.push(n) } else { fail .InvalidValue }
+            .Error(e) => fail e
+            _ => fail .InvalidValue
+        }
+    }
+    let rn: Vec<f64> = Vec.with_capacity(right.values.len())
+    for v in right.values {
+        match v {
+            .Number(n) => if n.is_finite() { rn.push(n) } else { fail .InvalidValue }
+            .Error(e) => fail e
+            _ => fail .InvalidValue
+        }
+    }
+    let inner: u64 = left.columns
+    let cols: u64 = right.columns
+    let values: Vec<Value> = Vec.with_capacity(count)
+    for r in 0..left.rows {
+        for c in 0..cols {
+            let sum: f64 = 0.0
+            for k in 0..inner {
+                sum += ln[r * inner + k] * rn[k * cols + c]
+            }
+            values.push(if sum.is_finite() { .Number(sum) } else { .Error(.InvalidNumber) })
+        }
+    }
+    ArrayValue.from_parts(left.rows, cols, move values)
+}
+
+priv fn rows_equal_arr(arr: ArrayValue, r1: u64, r2: u64) -> bool {
+    for c in 0..arr.columns {
+        if !Value.eq_excel(arr.at(r1, c), arr.at(r2, c)) { return false }
+    }
+    true
+}
+
+pub fn unique_rows(arr: ArrayValue, exactly_once: bool) -> ArrayValue fails { CalcError } {
+    let kept_rows: Vec<u64> = []
+    let counts: Vec<u64> = []
+    for r in 0..arr.rows {
+        for c in 0..arr.columns {
+            if arr.at(r, c) is .Error(e) { fail e }
+        }
+        let found: Option<u64> = .None
+        for i in 0..kept_rows.len() {
+            if rows_equal_arr(arr, kept_rows[i], r) {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => counts[idx] += 1
+            .None => {
+                kept_rows.push(r)
+                counts.push(1)
+            }
+        }
+    }
+    let out_rows: Vec<u64> = []
+    for i in 0..kept_rows.len() {
+        if !exactly_once || counts[i] == 1 {
+            out_rows.push(kept_rows[i])
+        }
+    }
+    if out_rows.len() == 0 { fail .Calculation }
+    let values: Vec<Value> = Vec.with_capacity(out_rows.len() * arr.columns)
+    for r in out_rows {
+        for c in 0..arr.columns {
+            values.push(arr.at(r, c))
+        }
+    }
+    ArrayValue.from_parts(out_rows.len(), arr.columns, move values)
+}
+
+priv fn sort_rank(v: Value) -> u8 fails { CalcError } {
+    match v {
+        .Number(_) => 0
+        .Text(_) => 1
+        .Boolean(_) => 2
+        .Blank => 3
+        .Error(e) => fail e
+    }
+}
+
+priv fn sort_compare_vals(left: Value, right: Value, descending: bool) -> Ordering fails { CalcError } {
+    if left is .Blank || right is .Blank {
+        return if left is .Blank && right is .Blank { .Equal }
+            else if left is .Blank { .Greater }
+            else { .Less }
+    }
+    let rl: u8 = sort_rank(left)?
+    let rr: u8 = sort_rank(right)?
+    let ord: Ordering = if rl < rr {
+        .Less
+    } else if rl > rr {
+        .Greater
+    } else {
+        match left {
+            .Number(a) => match right {
+                .Number(b) => f64_cmp_total(a, b)
+                _ => .Equal
+            }
+            .Text(a) => match right {
+                .Text(b) => cmp_ascii_ci(a, b)
+                _ => .Equal
+            }
+            .Boolean(a) => match right {
+                .Boolean(b) => if a == b { .Equal } else if !a && b { .Less } else { .Greater }
+                _ => .Equal
+            }
+            _ => .Equal
+        }
+    }
+    if descending {
+        match ord {
+            .Less => .Greater
+            .Greater => .Less
+            .Equal => .Equal
+        }
+    } else {
+        ord
+    }
+}
+
+pub fn sort_rows(arr: ArrayValue, key: u64, descending: bool) -> ArrayValue fails { CalcError } {
+    for r in 0..arr.rows {
+        if arr.at(r, key) is .Error(e) { fail e }
+    }
+    let order: Vec<u64> = Vec.with_capacity(arr.rows)
+    for r in 0..arr.rows { order.push(r) }
+    // Insertion sort preserves stability and avoids closure-capture issues on CalcError.
+    let i: u64 = 1
+    while i < order.len() {
+        let cur: u64 = order[i]
+        let j: u64 = i
+        while j > 0 {
+            let cmp: Ordering = sort_compare_vals(arr.at(order[j - 1], key), arr.at(cur, key), descending)?
+            if cmp == .Greater {
+                order[j] = order[j - 1]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = cur
+        i += 1
+    }
+    let values: Vec<Value> = Vec.with_capacity(arr.values.len())
+    for r in order {
+        for c in 0..arr.columns {
+            values.push(arr.at(r, c))
+        }
+    }
+    ArrayValue.from_parts(arr.rows, arr.columns, move values)
+}
+
+pub fn linest_observations(arr: ArrayValue) -> Vec<f64> fails { CalcError } {
+    let along_row: bool = arr.rows == 1 && arr.columns > 1
+    let count: u64 = if along_row { arr.columns } else { arr.rows }
+    if count == 0 { fail .InvalidReference }
+    let vals: Vec<f64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let v: Value = if along_row {
+            arr.at(0, i)
+        } else if arr.columns == 1 {
+            arr.at(i, 0)
+        } else {
+            fail .InvalidReference
+        }
+        vals.push(number(v)?)
+    }
+    move vals
+}
+
+pub fn linest_predictors(arr: ArrayValue, obs: u64) -> Vec<Vec<f64>> fails { CalcError } {
+    if arr.rows == 1 && arr.columns == obs {
+        let rows: Vec<Vec<f64>> = Vec.with_capacity(obs)
+        for i in 0..obs {
+            let r: Vec<f64> = [number(arr.at(0, i))?]
+            rows.push(move r)
+        }
+        return move rows
+    }
+    if arr.rows != obs { fail .InvalidReference }
+    let rows: Vec<Vec<f64>> = Vec.with_capacity(obs)
+    for r in 0..arr.rows {
+        let row: Vec<f64> = Vec.with_capacity(arr.columns)
+        for c in 0..arr.columns {
+            row.push(number(arr.at(r, c))?)
+        }
+        rows.push(move row)
+    }
+    move rows
+}
+
+priv fn solve_linear(matrix: [Vec<f64>], target: [f64]) -> Option<Vec<f64>> {
+    let size: u64 = matrix.len()
+    let sys: Vec<Vec<f64>> = Vec.with_capacity(size)
+    for r in 0..size { sys.push(matrix[r].clone()) }
+    let ans: Vec<f64> = Vec.with_capacity(size)
+    for r in 0..size { ans.push(target[r]) }
+    for col in 0..size {
+        let pivot: u64 = col
+        for r in (col + 1)..size {
+            if sys[r][col].abs() > sys[pivot][col].abs() { pivot = r }
+        }
+        if sys[pivot][col].abs() < 1.0e-12 { return .None }
+        if pivot != col {
+            let tmp_row: Vec<f64> = std.mem.replace(mut sys[col], [])
+            let piv_row: Vec<f64> = std.mem.replace(mut sys[pivot], move tmp_row)
+            let _ = std.mem.replace(mut sys[col], move piv_row)
+            let tmp_a: f64 = ans[col]
+            ans[col] = ans[pivot]
+            ans[pivot] = tmp_a
+        }
+        let scale: f64 = sys[col][col]
+        for c in 0..size { sys[col][c] = sys[col][c] / scale }
+        ans[col] = ans[col] / scale
+        for r in 0..size {
+            if r == col { continue }
+            let factor: f64 = sys[r][col]
+            for c in 0..size {
+                sys[r][c] = sys[r][c] - factor * sys[col][c]
+            }
+            ans[r] = ans[r] - factor * ans[col]
+        }
+    }
+    .Some(move ans)
+}
+
+priv fn invert_matrix(matrix: [Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    let size: u64 = matrix.len()
+    let inv: Vec<Vec<f64>> = Vec.with_capacity(size)
+    for _ in 0..size {
+        let row: Vec<f64> = Vec.with_capacity(size)
+        for _ in 0..size { row.push(0.0) }
+        inv.push(move row)
+    }
+    for col in 0..size {
+        let id: Vec<f64> = Vec.with_capacity(size)
+        for r in 0..size { id.push(if r == col { 1.0 } else { 0.0 }) }
+        let .Some(solved) = solve_linear(matrix, id.view_of()) else { return .None }
+        for r in 0..size { inv[r][col] = solved[r] }
+    }
+    .Some(move inv)
+}
+
+priv fn stat_val(v: f64) -> Value {
+    if v.is_finite() { .Number(v) } else { .Error(.InvalidNumber) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LinearFitOptions {
+    pub with_intercept: bool
+    pub stats: bool
+}
+
+pub fn linear_fit(y: [f64], x: [Vec<f64>], opts: LinearFitOptions) -> ArrayValue fails { CalcError } {
+    let with_intercept: bool = opts.with_intercept
+    let stats: bool = opts.stats
+    if x.len() != y.len() || x.len() == 0 || x[0].len() == 0 { fail .InvalidReference }
+    let vars: u64 = x[0].len()
+    let width: u64 = vars + (if with_intercept { 1 } else { 0 })
+    if y.len() < width { fail .InvalidNumber }
+    let normal: Vec<Vec<f64>> = Vec.with_capacity(width)
+    let target: Vec<f64> = Vec.with_capacity(width)
+    for _ in 0..width {
+        let row: Vec<f64> = Vec.with_capacity(width)
+        for _ in 0..width { row.push(0.0) }
+        normal.push(move row)
+        target.push(0.0)
+    }
+    for i in 0..y.len() {
+        let design: Vec<f64> = Vec.with_capacity(width)
+        let k: u64 = vars
+        while k > 0 {
+            k -= 1
+            design.push(x[i][k])
+        }
+        if with_intercept { design.push(1.0) }
+        for r in 0..width {
+            target[r] += design[r] * y[i]
+            for c in 0..width {
+                normal[r][c] += design[r] * design[c]
+            }
+        }
+    }
+    let .Some(beta) = solve_linear(normal.view_of(), target.view_of()) else { fail .InvalidNumber }
+    if !stats {
+        let out: Vec<Value> = Vec.with_capacity(beta.len())
+        for b in beta { out.push(.Number(b)) }
+        return ArrayValue.from_parts(1, beta.len(), move out)
+    }
+    let .Some(inv) = invert_matrix(normal.view_of()) else { fail .InvalidNumber }
+    let y_sum: f64 = 0.0
+    for v in y { y_sum += v }
+    let mean: f64 = y_sum / y.len().to_f64()
+    let residual: f64 = 0.0
+    let total: f64 = 0.0
+    for i in 0..y.len() {
+        let design: Vec<f64> = Vec.with_capacity(width)
+        let k: u64 = vars
+        while k > 0 {
+            k -= 1
+            design.push(x[i][k])
+        }
+        if with_intercept { design.push(1.0) }
+        let est: f64 = 0.0
+        for c in 0..width { est += design[c] * beta[c] }
+        let delta: f64 = y[i] - est
+        residual += delta * delta
+        let centered: f64 = if with_intercept { y[i] - mean } else { y[i] }
+        total += centered * centered
+    }
+    let df: f64 = (y.len() - width).to_f64()
+    let model_df: f64 = if with_intercept { vars.to_f64() } else { width.to_f64() }
+    let nan: f64 = 0.0 / 0.0
+    let sigma: f64 = if df > 0.0 { residual / df } else { nan }
+    let r2: f64 = if total == 0.0 {
+        if residual == 0.0 { 1.0 } else { nan }
+    } else {
+        1.0 - residual / total
+    }
+    let f_stat: f64 = if df > 0.0 && model_df > 0.0 && residual != 0.0 {
+        (total - residual) / model_df / (residual / df)
+    } else {
+        nan
+    }
+    let sey: f64 = sigma.sqrt()
+    let values: Vec<Value> = Vec.with_capacity(5 * width)
+    for b in beta { values.push(.Number(b)) }
+    for i in 0..width { values.push(stat_val((inv[i][i] * sigma).sqrt())) }
+    values.push(stat_val(r2))
+    values.push(stat_val(sey))
+    for _ in 2..width { values.push(.Blank) }
+    values.push(stat_val(f_stat))
+    values.push(stat_val(df))
+    for _ in 2..width { values.push(.Blank) }
+    values.push(stat_val(total - residual))
+    values.push(stat_val(residual))
+    for _ in 2..width { values.push(.Blank) }
+    ArrayValue.from_parts(5, width, move values)
+}

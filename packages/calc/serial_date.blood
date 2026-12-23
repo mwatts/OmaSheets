@@ -1,0 +1,747 @@
+namespace omasheets.calc.serial_date
+
+/// Name of the 1900 date system. Workbooks that do not declare `date1904` use it.
+pub const DATE_SYSTEM: str = "1900"
+/// Excel's "1900-01-00". Both systems reject serials below this.
+pub const MIN_SERIAL: i64 = 0
+/// 9999-12-31 in the 1900 date system.
+pub const MAX_SERIAL: i64 = 2_958_465
+/// Days from 1900-system serial 0 to 1904-01-01. Not applied at import.
+pub const EPOCH_SHIFT_1904: i64 = 1_462
+/// 9999-12-31 in the 1904 date system.
+pub const MAX_SERIAL_1904: i64 = 2_957_003
+/// The fictitious 1900-02-29.
+pub const LEAP_BUG_SERIAL: i64 = 60
+
+priv const MILLIS_PER_DAY: i64 = 86_400_000
+priv const UNIX_EPOCH_SERIAL: i64 = 25_569
+priv const MAX_COMPONENT: f64 = 1_000_000_000.0
+priv const MAX_COMPONENT_U64: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Hash, Show, Default)
+pub enum DateSystem {
+    @std.Default(default)
+    Excel1900
+    Excel1904
+}
+
+pub fn DateSystem.as_str(sys: DateSystem) -> str {
+    match sys {
+        .Excel1900 => "1900"
+        .Excel1904 => "1904"
+    }
+}
+
+pub fn DateSystem.parse(name: str) -> Option<DateSystem> {
+    if name == "1900" { return .Some(.Excel1900) }
+    if name == "1904" { return .Some(.Excel1904) }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DateSystem.max_serial(sys: DateSystem) -> i64 {
+    match sys {
+        .Excel1900 => MAX_SERIAL
+        .Excel1904 => MAX_SERIAL_1904
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn DateSystem.to_1900(sys: DateSystem, serial: i64) -> i64 fails { omasheets.calc.CalcError }
+    ensures { r => r >= MIN_SERIAL && r <= MAX_SERIAL }
+{
+    if serial < MIN_SERIAL || serial > sys.max_serial() {
+        fail .InvalidNumber
+    }
+    match sys {
+        .Excel1900 => serial
+        .Excel1904 => serial + EPOCH_SHIFT_1904
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn DateSystem.from_1900(sys: DateSystem, serial: i64) -> i64 fails { omasheets.calc.CalcError }
+    ensures { r => r >= MIN_SERIAL && r <= sys.max_serial() }
+{
+    let mapped: i64 = match sys {
+        .Excel1900 => serial
+        .Excel1904 => serial - EPOCH_SHIFT_1904
+    }
+    if mapped >= MIN_SERIAL && mapped <= sys.max_serial() {
+        mapped
+    } else {
+        fail .InvalidNumber
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CivilDate {
+    pub year: i64
+    pub month: u32
+    pub day: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn div_euclid(a: i64, b: i64) -> i64
+    requires b != 0
+{
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0 {
+        if b > 0 { q - 1 } else { q + 1 }
+    } else {
+        q
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rem_euclid(a: i64, b: i64) -> i64
+    requires b != 0
+{
+    let r: i64 = a % b
+    if r < 0 {
+        if b > 0 { r + b } else { r - b }
+    } else {
+        r
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn i64_uabs(x: i64) -> u64 {
+    if x >= 0 {
+        x.to_u64()
+    } else if x == std.i64.MIN {
+        (std.i64.MAX).to_u64() + 1
+    } else {
+        (-x).to_u64()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn i64_signum(x: i64) -> i64 {
+    if x > 0 { 1 } else if x < 0 { -1 } else { 0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn days_in_month(year: i64, month: i64) -> u32
+    ensures { d => d <= 31 }
+{
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        31
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else if month == 2 {
+        if year == 1900 || is_leap_year(year) { 29 } else { 28 }
+    } else {
+        0
+    }
+}
+
+priv fn days_in_year(year: i64) -> f64 {
+    if year == 1900 || is_leap_year(year) { 366.0 } else { 365.0 }
+}
+
+priv fn gregorian_days_in_year(year: i64) -> f64 {
+    if is_leap_year(year) { 366.0 } else { 365.0 }
+}
+
+priv fn days_360_between(y1: i64, m1: i64, d1: i64, y2: i64, m2: i64, d2: i64) -> i64 {
+    (y2 - y1) * 360 + (m2 - m1) * 30 + (d2 - d1)
+}
+
+priv fn is_weekend(serial: i64) -> bool {
+    let wd: i64 = rem_euclid(serial - 1, 7) + 1
+    wd == 1 || wd == 7
+}
+
+priv fn component(value: f64) -> i64 fails { omasheets.calc.CalcError } {
+    if !value.is_finite() || value.abs() > MAX_COMPONENT {
+        fail .InvalidNumber
+    }
+    value.trunc().to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2 { year - 1 } else { year }
+    let era: i64 = div_euclid(y, 400)
+    let year_of_era: i64 = y - era * 400
+    let shifted_month: i64 = (month + 9) % 12
+    let day_of_year: i64 = (153 * shifted_month + 2) / 5 + day - 1
+    let day_of_era: i64 = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * 146_097 + day_of_era - 719_468
+}
+
+@budget(max_heap_allocs: 0)
+priv fn civil_from_days(days_in: i64) -> CivilDate
+    ensures { d => d.month >= 1 && d.month <= 12 && d.day >= 1 && d.day <= 31 }
+{
+    let days: i64 = days_in + 719_468
+    let era: i64 = div_euclid(days, 146_097)
+    let day_of_era: i64 = days - era * 146_097
+    let year_of_era: i64 = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let year: i64 = year_of_era + era * 400
+    let day_of_year: i64 = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted_month: i64 = (5 * day_of_year + 2) / 153
+    let day: i64 = day_of_year - (153 * shifted_month + 2) / 5 + 1
+    let month: i64 = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 }
+    CivilDate {
+        year: if month <= 2 { year + 1 } else { year }
+        month: month.to_u32()
+        day: day.to_u32()
+    }
+}
+
+priv fn first_of_month_serial(year: i64, month: i64) -> i64 {
+    let unix_days: i64 = days_from_civil(year, month, 1)
+    if unix_days >= days_from_civil(1900, 3, 1) {
+        unix_days + UNIX_EPOCH_SERIAL
+    } else {
+        unix_days + UNIX_EPOCH_SERIAL - 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn serial_from_number(value: f64) -> i64 fails { omasheets.calc.CalcError }
+    ensures { r => r >= MIN_SERIAL && r <= MAX_SERIAL }
+{
+    if !value.is_finite() || value < MIN_SERIAL.to_f64() || value >= (MAX_SERIAL + 1).to_f64() {
+        fail .InvalidNumber
+    }
+    value.trunc().to_i64()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn civil_from_serial(serial: i64) -> CivilDate fails { omasheets.calc.CalcError }
+    ensures { d => d.month >= 1 && d.month <= 12 && d.day <= 31 }
+{
+    if serial < MIN_SERIAL || serial > MAX_SERIAL {
+        fail .InvalidNumber
+    }
+    if serial == MIN_SERIAL {
+        return CivilDate { year: 1900, month: 1, day: 0 }
+    }
+    if serial == LEAP_BUG_SERIAL {
+        return CivilDate { year: 1900, month: 2, day: 29 }
+    }
+    let unix_days: i64 = if serial < LEAP_BUG_SERIAL {
+        serial - (UNIX_EPOCH_SERIAL - 1)
+    } else {
+        serial - UNIX_EPOCH_SERIAL
+    }
+    civil_from_days(unix_days)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn serial_from_civil(year: i64, month: i64, day: i64) -> i64 fails { omasheets.calc.CalcError }
+    ensures { r => r >= MIN_SERIAL && r <= MAX_SERIAL }
+{
+    if i64_uabs(year) > MAX_COMPONENT_U64
+        || i64_uabs(month) > MAX_COMPONENT_U64
+        || i64_uabs(day) > MAX_COMPONENT_U64
+    {
+        fail .InvalidNumber
+    }
+    let total_months: i64 = year * 12 + (month - 1)
+    let norm_year: i64 = div_euclid(total_months, 12)
+    let norm_month: i64 = rem_euclid(total_months, 12) + 1
+    let serial: i64 = first_of_month_serial(norm_year, norm_month) + (day - 1)
+    if serial >= MIN_SERIAL && serial <= MAX_SERIAL {
+        serial
+    } else {
+        fail .InvalidNumber
+    }
+}
+
+pub fn serial_from_unix_millis(millis: i64) -> f64 fails { omasheets.calc.CalcError } {
+    let days: i64 = div_euclid(millis, MILLIS_PER_DAY)
+    let within: i64 = rem_euclid(millis, MILLIS_PER_DAY)
+    let date: CivilDate = civil_from_days(days)
+    let serial: i64 = serial_from_civil(date.year, date.month.to_i64(), date.day.to_i64())?
+    serial.to_f64() + within.to_f64() / MILLIS_PER_DAY.to_f64()
+}
+
+pub fn unix_millis_from_serial(serial: f64) -> i64 fails { omasheets.calc.CalcError } {
+    if !serial.is_finite() || serial < MIN_SERIAL.to_f64() || serial >= (MAX_SERIAL + 1).to_f64() {
+        fail .InvalidNumber
+    }
+    let whole: f64 = serial.floor()
+    let serial_int: i64 = whole.to_i64()
+    let fraction: f64 = serial - whole
+    let unix_days: i64 = if serial_int < LEAP_BUG_SERIAL {
+        serial_int - (UNIX_EPOCH_SERIAL - 1)
+    } else {
+        serial_int - UNIX_EPOCH_SERIAL
+    }
+    let within: i64 = (fraction * MILLIS_PER_DAY.to_f64()).round().to_i64()
+    let days: i64 = unix_days
+    if within >= MILLIS_PER_DAY {
+        days += 1
+        within -= MILLIS_PER_DAY
+    } else if within < 0 {
+        days -= 1
+        within += MILLIS_PER_DAY
+    }
+    let millis: i64 = days * MILLIS_PER_DAY + within
+    let round_trip: f64 = serial_from_unix_millis(millis)?
+    if (round_trip - serial).abs() > 0.000001 {
+        fail .InvalidNumber
+    }
+    millis
+}
+
+priv fn parse_ascii_i64(s: view str) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    let start: u64 = 0
+    let neg: bool = false
+    if s.byte(0) == '-' {
+        neg = true
+        start = 1
+    } else if s.byte(0) == '+' {
+        start = 1
+    }
+    if start >= s.len() { return .None }
+    let acc: i64 = 0
+    for i in start..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: i64 = (b - '0').to_i64()
+        if acc > 922_337_203_685_477_580 { return .None }
+        acc = acc * 10 + d
+    }
+    if neg { .Some(-acc) } else { .Some(acc) }
+}
+
+priv fn first_word(s: str) -> view str {
+    let trimmed: view str = s.trim_view()
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            break
+        }
+        i += 1
+    }
+    trimmed[0..i]
+}
+
+priv fn split_3_sep(s: view str, sep: u8) -> Option<(view str, view str, view str)> {
+    let p1: Option<u64> = .None
+    let p2: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            if p1 is .None {
+                p1 = .Some(i)
+            } else if p2 is .None {
+                p2 = .Some(i)
+            } else {
+                return .None
+            }
+        }
+    }
+    let .Some(i1) = p1 else { return .None }
+    let .Some(i2) = p2 else { return .None }
+    .Some((s[0..i1], s[i1 + 1..i2], s[i2 + 1..s.len()]))
+}
+
+priv fn split_iso(text: view str) -> Option<(i64, i64, i64)> {
+    let p1: Option<u64> = .None
+    let p2: Option<u64> = .None
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == '-' || b == '/' {
+            if p1 is .None {
+                p1 = .Some(i)
+            } else if p2 is .None {
+                p2 = .Some(i)
+            } else {
+                return .None
+            }
+        }
+    }
+    let .Some(i1) = p1 else { return .None }
+    let .Some(i2) = p2 else { return .None }
+    let .Some(year) = parse_ascii_i64(text[0..i1]) else { return .None }
+    let .Some(month) = parse_ascii_i64(text[i1 + 1..i2]) else { return .None }
+    let .Some(day) = parse_ascii_i64(text[i2 + 1..text.len()]) else { return .None }
+    if year < 100 { return .None }
+    .Some((year, month, day))
+}
+
+priv fn expand_year(text: view str) -> Option<i64> {
+    let .Some(year) = parse_ascii_i64(text) else { return .None }
+    if year < 0 { return .None }
+    if text.len() == 4 {
+        .Some(year)
+    } else if text.len() <= 2 {
+        .Some(if year <= 29 { 2000 + year } else { 1900 + year })
+    } else {
+        .None
+    }
+}
+
+priv fn calendar_date_value(year: i64, month: i64, day: i64) -> i64 fails { omasheets.calc.CalcError } {
+    if month < 1 || month > 12 { fail .InvalidValue }
+    let last: i64 = days_in_month(year, month).to_i64()
+    if day < 1 || day > last { fail .InvalidValue }
+    serial_from_civil(year, month, day)?
+}
+
+priv fn calendar_date_value_in(
+    sys: DateSystem,
+    year: i64,
+    month: i64,
+    day: i64,
+) -> i64 fails { omasheets.calc.CalcError } {
+    if month < 1 || month > 12 { fail .InvalidValue }
+    let last: i64 = days_in_month(year, month).to_i64()
+    if day < 1 || day > last { fail .InvalidValue }
+    serial_from_civil_in(sys, year, month, day)?
+}
+
+pub fn date_value(text: str) -> i64 fails { omasheets.calc.CalcError } {
+    let date: view str = first_word(text)
+    if split_iso(date) is .Some(t) {
+        return calendar_date_value(t.0, t.1, t.2)?
+    }
+    let parts: Option<(view str, view str, view str)> = if date.contains("/") {
+        split_3_sep(date, '/')
+    } else if date.contains("-") {
+        split_3_sep(date, '-')
+    } else {
+        .None
+    }
+    let .Some(p) = parts else { fail .InvalidValue }
+    let .Some(month) = parse_ascii_i64(p.0) else { fail .InvalidValue }
+    let .Some(day) = parse_ascii_i64(p.1) else { fail .InvalidValue }
+    let .Some(year) = expand_year(p.2) else { fail .InvalidValue }
+    calendar_date_value(year, month, day)?
+}
+
+pub fn date_serial(year_f: f64, month_f: f64, day_f: f64) -> i64 fails { omasheets.calc.CalcError } {
+    let year: i64 = component(year_f)?
+    let month: i64 = component(month_f)?
+    let day: i64 = component(day_f)?
+    let y: i64 = if year >= 0 && year <= 1899 {
+        year + 1900
+    } else if year >= 1900 && year <= 9999 {
+        year
+    } else {
+        fail .InvalidNumber
+    }
+    serial_from_civil(y, month, day)?
+}
+
+pub fn add_months(serial: i64, months: i64) -> i64 fails { omasheets.calc.CalcError } {
+    let date: CivilDate = civil_from_serial(serial)?
+    if i64_uabs(months) > MAX_COMPONENT_U64 { fail .InvalidNumber }
+    let total_months: i64 = date.year * 12 + date.month.to_i64() - 1 + months
+    let year: i64 = div_euclid(total_months, 12)
+    let month: i64 = rem_euclid(total_months, 12) + 1
+    let max_d: i64 = days_in_month(year, month).to_i64()
+    let d_cur: i64 = date.day.to_i64()
+    let day: i64 = if d_cur < max_d { d_cur } else { max_d }
+    serial_from_civil(year, month, day)?
+}
+
+pub fn end_of_month(serial: i64, months: i64) -> i64 fails { omasheets.calc.CalcError } {
+    let date: CivilDate = civil_from_serial(serial)?
+    if i64_uabs(months) > MAX_COMPONENT_U64 { fail .InvalidNumber }
+    serial_from_civil(date.year, date.month.to_i64() + months + 1, 0)?
+}
+
+pub fn weekday(serial: i64, return_type: i64) -> i64 fails { omasheets.calc.CalcError } {
+    if serial < MIN_SERIAL || serial > MAX_SERIAL { fail .InvalidNumber }
+    if return_type == 1 {
+        rem_euclid(serial - 1, 7) + 1
+    } else if return_type == 2 {
+        rem_euclid(serial - 2, 7) + 1
+    } else if return_type == 3 {
+        rem_euclid(serial - 2, 7)
+    } else {
+        fail .InvalidNumber
+    }
+}
+
+pub fn year_fraction(start_in: i64, end_in: i64, basis: i64) -> f64 fails { omasheets.calc.CalcError } {
+    let start: i64 = if start_in <= end_in { start_in } else { end_in }
+    let end: i64 = if start_in <= end_in { end_in } else { start_in }
+    let first: CivilDate = civil_from_serial(start)?
+    let last: CivilDate = civil_from_serial(end)?
+    let actual: f64 = (end - start).to_f64()
+    if basis == 0 {
+        let d1: i64 = first.day.to_i64()
+        let d2: i64 = last.day.to_i64()
+        let first_eom_feb: bool = first.month == 2 && first.day == days_in_month(first.year, 2)
+        let last_eom_feb: bool = last.month == 2 && last.day == days_in_month(last.year, 2)
+        if first_eom_feb && last_eom_feb { d2 = 30 }
+        if first_eom_feb { d1 = 30 }
+        if d2 == 31 && d1 >= 30 { d2 = 30 }
+        if d1 == 31 { d1 = 30 }
+        days_360_between(first.year, first.month.to_i64(), d1, last.year, last.month.to_i64(), d2).to_f64() / 360.0
+    } else if basis == 1 {
+        let year_length: f64 = if first.year == last.year {
+            days_in_year(first.year)
+        } else if last.year == first.year + 1
+            && (first.month > last.month || (first.month == last.month && first.day >= last.day))
+        {
+            let feb29_first: bool = is_leap_year(first.year)
+                && (first.month < 2 || (first.month == 2 && first.day <= 29))
+            let feb29_last: bool = is_leap_year(last.year)
+                && (last.month > 2 || (last.month == 2 && last.day >= 29))
+            if feb29_first || feb29_last { 366.0 } else { 365.0 }
+        } else {
+            let years_sum: f64 = 0.0
+            let y: i64 = first.year
+            while y <= last.year {
+                years_sum += gregorian_days_in_year(y)
+                y += 1
+            }
+            years_sum / (last.year - first.year + 1).to_f64()
+        }
+        actual / year_length
+    } else if basis == 2 {
+        actual / 360.0
+    } else if basis == 3 {
+        actual / 365.0
+    } else if basis == 4 {
+        let d1: i64 = if first.day == 31 { 30 } else { first.day.to_i64() }
+        let d2: i64 = if last.day == 31 { 30 } else { last.day.to_i64() }
+        days_360_between(first.year, first.month.to_i64(), d1, last.year, last.month.to_i64(), d2).to_f64() / 360.0
+    } else {
+        fail .InvalidNumber
+    }
+}
+
+pub fn days_360(start: i64, end: i64, european: bool) -> i64 fails { omasheets.calc.CalcError } {
+    let first: CivilDate = civil_from_serial(start)?
+    let last: CivilDate = civil_from_serial(end)?
+    let d1: i64 = first.day.to_i64()
+    let d2: i64 = last.day.to_i64()
+    if european {
+        if d1 == 31 { d1 = 30 }
+        if d2 == 31 { d2 = 30 }
+    } else {
+        if d1 == 31 || (first.month == 2 && first.day == days_in_month(first.year, 2)) {
+            d1 = 30
+        }
+        if d2 == 31 && d1 >= 30 {
+            d2 = 30
+        }
+    }
+    days_360_between(first.year, first.month.to_i64(), d1, last.year, last.month.to_i64(), d2)
+}
+
+pub fn network_days(start: i64, end: i64, holidays: Set<i64>) -> i64 {
+    let low: i64 = if start <= end { start } else { end }
+    let high: i64 = if start <= end { end } else { start }
+    let sign: i64 = if start <= end { 1 } else { -1 }
+    let span: i64 = high - low + 1
+    let full_weeks: i64 = span / 7
+    let count: i64 = full_weeks * 5
+    let s: i64 = low + full_weeks * 7
+    while s <= high {
+        if !is_weekend(s) { count += 1 }
+        s += 1
+    }
+    let excluded: i64 = 0
+    for h in holidays.items_view() {
+        if h >= low && h <= high && !is_weekend(h) {
+            excluded += 1
+        }
+    }
+    sign * (count - excluded)
+}
+
+pub fn work_day(start: i64, days: i64, holidays: Set<i64>) -> i64 fails { omasheets.calc.CalcError } {
+    if i64_uabs(days) > 1_000_000 { fail .InvalidNumber }
+    let step: i64 = i64_signum(days)
+    let remaining: u64 = i64_uabs(days)
+    let serial: i64 = start
+    while remaining > 0 {
+        serial += step
+        if serial < MIN_SERIAL || serial > MAX_SERIAL { fail .InvalidNumber }
+        if !is_weekend(serial) && !holidays.contains(serial) {
+            remaining -= 1
+        }
+    }
+    serial
+}
+
+pub fn serial_from_number_in(sys: DateSystem, value: f64) -> i64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return serial_from_number(value)? }
+    let maximum: i64 = sys.max_serial()
+    if !value.is_finite() || value < MIN_SERIAL.to_f64() || value >= (maximum + 1).to_f64() {
+        fail .InvalidNumber
+    }
+    value.trunc().to_i64()
+}
+
+pub fn civil_from_serial_in(sys: DateSystem, serial: i64) -> CivilDate fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return civil_from_serial(serial)? }
+    civil_from_serial(sys.to_1900(serial)?)?
+}
+
+pub fn serial_from_civil_in(
+    sys: DateSystem,
+    year: i64,
+    month: i64,
+    day: i64,
+) -> i64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return serial_from_civil(year, month, day)? }
+    sys.from_1900(serial_from_civil(year, month, day)?)?
+}
+
+pub fn date_serial_in(
+    sys: DateSystem,
+    year_f: f64,
+    month_f: f64,
+    day_f: f64,
+) -> i64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return date_serial(year_f, month_f, day_f)? }
+    let year: i64 = component(year_f)?
+    let month: i64 = component(month_f)?
+    let day: i64 = component(day_f)?
+    let y: i64 = if year >= 0 && year <= 1899 {
+        year + 1900
+    } else if year >= 1900 && year <= 9999 {
+        year
+    } else {
+        fail .InvalidNumber
+    }
+    serial_from_civil_in(sys, y, month, day)?
+}
+
+pub fn date_value_in(sys: DateSystem, text: str) -> i64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return date_value(text)? }
+    let date: view str = first_word(text)
+    if split_iso(date) is .Some(t) {
+        return calendar_date_value_in(sys, t.0, t.1, t.2)?
+    }
+    let parts: Option<(view str, view str, view str)> = if date.contains("/") {
+        split_3_sep(date, '/')
+    } else if date.contains("-") {
+        split_3_sep(date, '-')
+    } else {
+        .None
+    }
+    let .Some(p) = parts else { fail .InvalidValue }
+    let .Some(month) = parse_ascii_i64(p.0) else { fail .InvalidValue }
+    let .Some(day) = parse_ascii_i64(p.1) else { fail .InvalidValue }
+    let .Some(year) = expand_year(p.2) else { fail .InvalidValue }
+    calendar_date_value_in(sys, year, month, day)?
+}
+
+pub fn add_months_in(sys: DateSystem, serial: i64, months: i64) -> i64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return add_months(serial, months)? }
+    sys.from_1900(add_months(sys.to_1900(serial)?, months)?)?
+}
+
+pub fn end_of_month_in(sys: DateSystem, serial: i64, months: i64) -> i64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return end_of_month(serial, months)? }
+    sys.from_1900(end_of_month(sys.to_1900(serial)?, months)?)?
+}
+
+pub fn weekday_in(sys: DateSystem, serial: i64, return_type: i64) -> i64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return weekday(serial, return_type)? }
+    weekday(sys.to_1900(serial)?, return_type)?
+}
+
+pub fn year_fraction_in(
+    sys: DateSystem,
+    start: i64,
+    end: i64,
+    basis: i64,
+) -> f64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return year_fraction(start, end, basis)? }
+    year_fraction(sys.to_1900(start)?, sys.to_1900(end)?, basis)?
+}
+
+pub fn days_360_in(
+    sys: DateSystem,
+    start: i64,
+    end: i64,
+    european: bool,
+) -> i64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return days_360(start, end, european)? }
+    days_360(sys.to_1900(start)?, sys.to_1900(end)?, european)?
+}
+
+priv fn is_weekend_in(sys: DateSystem, serial: i64) -> bool {
+    let s: i64 = match sys {
+        .Excel1900 => serial
+        .Excel1904 => serial + EPOCH_SHIFT_1904
+    }
+    is_weekend(s)
+}
+
+pub fn network_days_in(sys: DateSystem, start: i64, end: i64, holidays: Set<i64>) -> i64 {
+    if sys == .Excel1900 { return network_days(start, end, holidays) }
+    let low: i64 = if start <= end { start } else { end }
+    let high: i64 = if start <= end { end } else { start }
+    let sign: i64 = if start <= end { 1 } else { -1 }
+    let span: i64 = high - low + 1
+    let full_weeks: i64 = span / 7
+    let count: i64 = full_weeks * 5
+    let s: i64 = low + full_weeks * 7
+    while s <= high {
+        if !is_weekend_in(sys, s) { count += 1 }
+        s += 1
+    }
+    let excluded: i64 = 0
+    for h in holidays.items_view() {
+        if h >= low && h <= high && !is_weekend_in(sys, h) {
+            excluded += 1
+        }
+    }
+    sign * (count - excluded)
+}
+
+pub fn work_day_in(
+    sys: DateSystem,
+    start: i64,
+    days: i64,
+    holidays: Set<i64>,
+) -> i64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return work_day(start, days, holidays)? }
+    if i64_uabs(days) > 1_000_000 { fail .InvalidNumber }
+    let step: i64 = i64_signum(days)
+    let remaining: u64 = i64_uabs(days)
+    let serial: i64 = start
+    let maximum: i64 = sys.max_serial()
+    while remaining > 0 {
+        serial += step
+        if serial < MIN_SERIAL || serial > maximum { fail .InvalidNumber }
+        if !is_weekend_in(sys, serial) && !holidays.contains(serial) {
+            remaining -= 1
+        }
+    }
+    serial
+}
+
+pub fn serial_from_unix_millis_in(sys: DateSystem, millis: i64) -> f64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return serial_from_unix_millis(millis)? }
+    let days: i64 = div_euclid(millis, MILLIS_PER_DAY)
+    let within: i64 = rem_euclid(millis, MILLIS_PER_DAY)
+    let date: CivilDate = civil_from_days(days)
+    let serial: i64 = serial_from_civil_in(sys, date.year, date.month.to_i64(), date.day.to_i64())?
+    serial.to_f64() + within.to_f64() / MILLIS_PER_DAY.to_f64()
+}
+
+pub fn unix_millis_from_serial_in(sys: DateSystem, serial: f64) -> i64 fails { omasheets.calc.CalcError } {
+    if sys == .Excel1900 { return unix_millis_from_serial(serial)? }
+    if !serial.is_finite() { fail .InvalidNumber }
+    let whole: f64 = serial.floor()
+    let fraction: f64 = serial - whole
+    let mapped: f64 = sys.to_1900(whole.to_i64())?.to_f64() + fraction
+    unix_millis_from_serial(mapped)?
+}
+
+pub fn from_unix_milliseconds(unix_ms: i64) -> f64 fails { omasheets.calc.CalcError } {
+    serial_from_unix_millis(unix_ms)?
+}

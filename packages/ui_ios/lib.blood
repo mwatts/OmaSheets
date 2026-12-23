@@ -1,0 +1,86 @@
+/// iOS UIKit / Metal staticlib C ABI bridge for `omasheets.ui`.
+namespace omasheets.ui.ios
+
+priv struct IosSession {
+    surface: ui.ios.Surface<omasheets.ui.Msg>
+    app: omasheets.ui.AppState
+}
+
+priv fn make_initial_app(snapshot: [u8]) -> Option<omasheets.ui.AppState> {
+    if snapshot.len() >= 2u64 && snapshot[0] == 'P' && snapshot[1] == 'K' {
+        match (try omasheets.ui.SpreadsheetSession.open_xlsx_bytes(snapshot, "OmaSheets Demo")) {
+            .Ok(sess) => return .Some(omasheets.ui.AppState.new(move sess))
+            .Err(_) => {}
+        }
+    }
+    match (try omasheets.ui.AppState.open_blank("OmaSheets")) {
+        .Ok(app) => .Some(move app)
+        .Err(_) => .None
+    }
+}
+
+@export("blood_ios_open")
+pub fn blood_ios_open(snapshot: [u8]) -> u64 {
+    let .Some(app) = make_initial_app(snapshot) else { return 0u64 }
+    let surface = ui.ios.Surface.new<omasheets.ui.Msg>(2048u64, .Dark)
+    match std.hot.try_box_new(IosSession { surface: move surface, app: move app }) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+@export("blood_ios_close")
+pub fn blood_ios_close(handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    std.hot.try_box_drop<IosSession>(handle)
+}
+
+@export("blood_ios_event")
+pub fn blood_ios_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let req = std.hot.try_with_box_mut<IosSession, u32>(handle) { mut sess =>
+        sess.surface.window.prefer(if reduce_motion { .Reduced } else { .Full })
+        if kind == ui.engine.EV_RESIZE && a > 0 && b > 0 {
+            let w_pt: i32 = a / 16
+            let h_pt: i32 = b / 16
+            let col_room: i32 = if w_pt > 64 { w_pt - 56 } else { 110 }
+            let row_room: i32 = if h_pt > 200 { h_pt - 190 } else { 120 }
+            let fit_c: u32 = (col_room / 110).to_u32()
+            let fit_r: u32 = (row_room / 26).to_u32()
+            sess.app.session.set_fit(
+                if fit_r < 4u32 { 4u32 } else if fit_r > omasheets.ui.VISIBLE_ROWS { omasheets.ui.VISIBLE_ROWS } else { fit_r },
+                if fit_c < 2u32 { 2u32 } else if fit_c > omasheets.ui.VISIBLE_COLUMNS { omasheets.ui.VISIBLE_COLUMNS } else { fit_c },
+            )
+        }
+        let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+        if kind == ui.engine.EV_PREEDIT || kind == ui.engine.EV_COMMIT {
+            let txt = std.text.from_utf8_lossy(text)
+            if ev.ime_input(txt) is .Some(inp) {
+                sess.surface.window.input(mut sess.app, inp)
+            }
+        } else {
+            ui.ios.route(mut sess.surface.window, mut sess.app, ev)
+        }
+        provide { ui.WindowHost } {
+            sess.surface.frame(sess.app, handle)
+        }
+        let editor_bytes: u32 = if sess.app.editing || !(sess.app.overlay is .None) { 1024u32 } else { 0u32 }
+        sess.surface.requests(editor_bytes, false)
+    }
+    req ?? 0u32
+}
+
+@export("blood_ios_snapshot")
+pub fn blood_ios_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let _ = (handle, out.len())
+    0u64
+}

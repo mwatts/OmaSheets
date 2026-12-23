@@ -1,0 +1,620 @@
+namespace omasheets.core
+
+priv struct TestFail {
+    pub msg: str
+}
+
+priv fn test_human() -> Actor {
+    Actor.new(.Human, "tom")
+}
+
+priv fn test_agent() -> Actor {
+    Actor.new(.Agent, "planner-1")
+}
+
+priv struct Fixture {
+    pub doc: Document
+    pub events: Vec<Event>
+    pub sheet: SheetId
+    pub clock: i64
+}
+
+priv fn Fixture.new() -> Fixture fails { ApplyError, TestFail } {
+    let created = Document.create(DocumentId.from_seed("fixture"), "Budget", test_human(), 1_000)?
+    let f = Fixture {
+        doc: move created.0
+        events: [move created.1]
+        sheet: SheetId.from_seed("unset")
+        clock: 1_000
+    }
+    let ev = f.run(test_human(), .AddSheet { name: "Summary" })?
+    let .AddSheet { sheet, .. } = ev.operation else { fail TestFail { msg: "expected AddSheet" } }
+    f.sheet = sheet
+    let _ = f.run(test_human(), .AddColumns { sheet, count: 3, at: 0 })?
+    let _ = f.run(test_human(), .AddRows { sheet, count: 3, at: 0, table: .None })?
+    move f
+}
+
+priv fn Fixture.run(mut f: Fixture, actor: Actor, command: Command) -> Event fails { ApplyError } {
+    f.clock += 1
+    let ev = f.doc.command(actor, f.clock, command)?
+    f.events.push(ev.clone())
+    move ev
+}
+
+priv fn Fixture.fail(mut f: Fixture, actor: Actor, command: Command) -> ApplyError fails { TestFail } {
+    f.clock += 1
+    let before: str = f.doc.digest()
+    let res: Result<Event, ApplyError> = try f.doc.command(actor, f.clock, command)
+    let .Err(err) = res else { fail TestFail { msg: "expected command to fail" } }
+    assert f.doc.digest() == before
+    move err
+}
+
+priv fn Fixture.set(mut f: Fixture, a1: str, value: f64) fails { ApplyError } {
+    let sheet: SheetId = f.sheet
+    let _ = f.run(test_human(), .SetValue { sheet, a1: a1.clone(), value: .Number(value) })?
+}
+
+priv fn Fixture.formula(mut f: Fixture, a1: str, source: str) -> Event fails { ApplyError } {
+    let sheet: SheetId = f.sheet
+    f.run(test_human(), .SetFormula { sheet, a1: a1.clone(), source: source.clone() })?
+}
+
+priv fn Fixture.value(f: Fixture, a1: str) -> CellValue fails { ApplyError } {
+    let cell = f.doc.resolve_a1(f.sheet, a1)?
+    f.doc.value(cell)
+}
+
+test "tick formulas replay and snapshot after structural moves" {
+    let f = Fixture.new()?
+    let _ = f.run(test_human(), .Tick { at: 43_200_000 })?
+    let _ = f.formula("A1", "=NOW()")?
+    let _ = f.formula("A2", "=RAND()")?
+    let _ = f.formula("A3", "=A2+1")?
+    let random: CellValue = f.value("A2")?
+    let sheet: SheetId = f.sheet
+    let _ = f.run(test_human(), .AddRows { sheet, count: 1, at: 0, table: .None })?
+    assert f.value("A3")? == random
+    let snap = Document.from_snapshot(f.doc.snapshot())?
+    assert snap.digest() == f.doc.digest()
+    assert Document.replay(f.events.view_of())?.digest() == f.doc.digest()
+    let _ = f.run(test_human(), .Tick { at: 86_400_000 })?
+    assert f.value("A3")? != random
+    assert Document.from_snapshot(f.doc.snapshot())?.digest() == f.doc.digest()
+    assert Document.replay(f.events.view_of())?.digest() == f.doc.digest()
+}
+
+test "replay reproduces the same canonical digest and event ids" {
+    let f = Fixture.new()?
+    f.set("A1", 2.0)?
+    f.set("A2", 3.0)?
+    let _ = f.formula("A3", "=SUM(A1:A2)*2")?
+    let _ = f.run(test_agent(), .Propose { description: "double the total" })?
+
+    let replayed = Document.replay(f.events.view_of())?
+    assert replayed.digest() == f.doc.digest()
+    assert replayed.head == f.doc.head
+    assert replayed.event_count == f.events.len()
+
+    let decoded: Vec<Event> = []
+    for ev in f.events {
+        let json: str = ev.canonical_json()
+        let d: Event = std.json.decode<Event>(json)?
+        assert d.verify()
+        decoded.push(move d)
+    }
+    assert decoded == f.events
+    assert Document.replay(decoded.view_of())?.digest() == replayed.digest()
+    for i in 1..f.events.len() {
+        assert f.events[i].parent == .Some(f.events[i - 1].id)
+    }
+    assert f.value("A3")? == .Number(10.0)
+}
+
+test "row insertion and sheet rename preserve formula targets" {
+    let f = Fixture.new()?
+    f.set("A1", 2.0)?
+    f.set("A2", 3.0)?
+    let ev = f.formula("A3", "=A1+A2")?
+    let .SetFormula { cell: total, formula } = ev.operation else { fail TestFail { msg: "expected SetFormula" } }
+    let targets: Vec<CellRef> = formula.references.clone()
+    assert f.value("A3")? == .Number(5.0)
+
+    let sheet: SheetId = f.sheet
+    let _ = f.run(test_human(), .AddRows { sheet, count: 2, at: 0, table: .None })?
+    assert f.doc.project_a1(total) == .Some("A5")
+    assert f.doc.project_a1(targets[0]) == .Some("A3")
+    assert f.value("A5")? == .Number(5.0)
+    assert f.value("A1")? == .Blank
+    f.set("A1", 100.0)?
+    assert f.value("A5")? == .Number(5.0)
+    f.set("A3", 40.0)?
+    assert f.value("A5")? == .Number(43.0)
+    let .Some(stored) = f.doc.cell(total) else { fail TestFail { msg: "missing stored cell" } }
+    let .Formula { formula: stored_f } = stored.input else { fail TestFail { msg: "expected formula" } }
+    assert stored_f.references == targets
+    assert stored_f.source == "=A1+A2"
+
+    let inputs_ev = f.run(test_human(), .AddSheet { name: "Inputs" })?
+    let .AddSheet { sheet: inputs, .. } = inputs_ev.operation else { fail TestFail { msg: "expected AddSheet" } }
+    let _ = f.run(test_human(), .AddColumns { sheet: inputs, count: 1, at: 0 })?
+    let _ = f.run(test_human(), .AddRows { sheet: inputs, count: 1, at: 0, table: .None })?
+    let _ = f.run(test_human(), .SetValue { sheet: inputs, a1: "A1", value: .Number(7.0) })?
+    let _ = f.formula("B1", "=Inputs!A1*2")?
+    assert f.value("B1")? == .Number(14.0)
+    let _ = f.run(test_human(), .RenameSheet { sheet: inputs, name: "Assumptions" })?
+    assert f.value("B1")? == .Number(14.0)
+    let replayed = Document.replay(f.events.view_of())?
+    assert replayed.digest() == f.doc.digest()
+    let b1 = replayed.resolve_a1(sheet, "B1")?
+    assert replayed.value(b1) == .Number(14.0)
+}
+
+test "invalid events fail transactionally" {
+    let f = Fixture.new()?
+    let sheet: SheetId = f.sheet
+    f.set("A1", 1.0)?
+    let _ = f.formula("A2", "=A1+1")?
+    let a1 = f.doc.resolve_a1(sheet, "A1")?
+    let a2 = f.doc.resolve_a1(sheet, "A2")?
+
+    let cyc_err = f.fail(test_human(), .SetFormula { sheet, a1: "A1", source: "=A2*2" })?
+    assert cyc_err is .Formula(.Cycle(_))
+    assert f.value("A2")? == .Number(2.0)
+
+    assert f.fail(test_human(), .DeleteRows { sheet, rows: [a1.row] })? == .ReferencedByFormula(a2)
+    assert f.fail(test_human(), .SetFormula { sheet, a1: "B1", source: "=A9" })? == .ReferenceOutOfView("A9")
+    assert f.fail(test_human(), .SetFormula { sheet, a1: "B1", source: "=SUBSTITUTE(\"a\",\"a\",\"b\")" })? == .Formula(.UnsupportedFunction("SUBSTITUTE"))
+
+    let _ = f.run(test_human(), .SetColumnType { sheet, column: a1.column, column_type: .Number })?
+    assert f.fail(test_human(), .SetValue { sheet, a1: "A3", value: .Text("oops") })? == .TypeMismatch { column: a1.column, expected: .Number }
+    assert f.fail(test_human(), .SetValue { sheet, a1: "A3", value: .Number(0.0 / 0.0) })? == .InvalidValue
+    assert f.fail(test_human(), .AddRows { sheet, count: 1, at: 99, table: .None })? == .PositionOutOfRange
+    assert f.fail(test_human(), .AddSheet { name: "Summary" })? == .DuplicateName("Summary")
+    assert f.fail(Actor.new(.Agent, ""), .Tick { at: 5 })? == .InvalidActor
+
+    // Deleting the dependent row first makes the deletion legal.
+    let _ = f.run(test_human(), .DeleteRows { sheet, rows: [a2.row] })?
+    let _ = f.run(test_human(), .DeleteRows { sheet, rows: [a1.row] })?
+    assert f.doc.rows(sheet).map { move rs => rs.len() } == .Some(1)
+
+    // Tampered, out-of-order and foreign-branch events are rejected.
+    let tampered_events: Vec<Event> = f.events.clone()
+    tampered_events[2].timestamp += 1
+    assert !tampered_events[2].verify()
+    let r1: Result<Document, ApplyError> = try Document.replay(tampered_events.view_of())
+    assert r1 is .Err(.InvalidEventId)
+
+    let swapped: Vec<Event> = f.events.clone()
+    let tmp: Event = swapped[2].clone()
+    swapped[2] = swapped[3].clone()
+    swapped[3] = move tmp
+    let r2: Result<Document, ApplyError> = try Document.replay(swapped.view_of())
+    assert r2 is .Err(.ParentMismatch { .. })
+
+    let foreign = Event.new(f.doc.head, BranchId.from_seed("other"), test_human(), 9, .Tick { tick: 1, at: 9 })
+    let r3: Result<(), ApplyError> = try f.doc.apply(foreign)
+    assert r3 is .Err(.BranchMismatch)
+}
+
+test "actors ticks imports and proposals are attributed" {
+    let f = Fixture.new()?
+    let sheet: SheetId = f.sheet
+    let sha_a: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let _ = f.run(Actor.new(.Import, "xlsx"), .Import { source_sha256: sha_a, format: "xlsx", date_system: "1900" })?
+    let _ = f.run(Actor.new(.Import, "xlsx"), .SetValue { sheet, a1: "A1", value: .Number(1.0) })?
+    let _ = f.run(Actor.new(.ModelAssisted, "assistant"), .SetValue { sheet, a1: "A2", value: .Text("note") })?
+    let a1 = f.doc.resolve_a1(sheet, "A1")?
+    let a2 = f.doc.resolve_a1(sheet, "A2")?
+    assert f.doc.cell(a1).map { move c => c.provenance.actor.kind } == .Some(.Import)
+    assert f.doc.cell(a2).map { move c => c.provenance.actor.kind } == .Some(.ModelAssisted)
+
+    let _ = f.run(test_human(), .Tick { at: 5_000 })?
+    let _ = f.run(test_human(), .Tick { at: 6_000 })?
+    assert f.fail(test_human(), .Tick { at: 5_500 })? == .TickNotMonotonic
+    assert f.doc.snapshot().last_tick == .Some(TickState { tick: 2, at: 6_000 })
+
+    let proposed = f.run(test_agent(), .Propose { description: "fill Q3" })?
+    let .Propose { proposal, .. } = proposed.operation else { fail TestFail { msg: "expected Propose" } }
+    assert f.doc.proposal(proposal).map { move p => p.status } == .Some(.Pending)
+    let _ = f.run(test_human(), .RejectProposal { proposal, reason: "not yet" })?
+    let .Some(rec) = f.doc.proposal(proposal) else { fail TestFail { msg: "missing proposal" } }
+    assert rec.status == .Rejected
+    assert rec.proposed.actor == test_agent()
+    assert rec.resolved.map { move p => p.actor } == .Some(test_human())
+    assert f.fail(test_human(), .AcceptProposal { proposal })? == .ProposalNotPending(proposal)
+
+    assert Document.replay(f.events.view_of())?.digest() == f.doc.digest()
+}
+
+test "tables follow rows and columns by identity" {
+    let f = Fixture.new()?
+    let sheet: SheetId = f.sheet
+    let .Some(columns) = f.doc.columns(sheet) else { fail TestFail { msg: "missing columns" } }
+    let .Some(rows) = f.doc.rows(sheet) else { fail TestFail { msg: "missing rows" } }
+    let ev = f.run(test_human(), .AddTable {
+        sheet
+        name: "Lines"
+        columns: [columns[0], columns[1]]
+        column_names: ["Quantity", "Price"]
+        header_row: .Some(rows[0])
+        rows: [rows[1], rows[2]]
+    })?
+    let .AddTable { table, .. } = ev.operation else { fail TestFail { msg: "expected AddTable" } }
+    let _ = f.run(test_human(), .AddRows { sheet, count: 2, at: 0, table: .Some(table) })?
+    assert f.doc.table(table).map { move t => t.rows.len() } == .Some(4)
+    let _ = f.run(test_human(), .DeleteColumns { sheet, columns: [columns[0]] })?
+    assert f.doc.table(table).map { move t => t.columns } == .Some([columns[1]])
+    assert f.doc.columns(sheet).map { move cs => cs.len() } == .Some(2)
+    let _ = f.run(test_human(), .RenameTable { table, name: "Order lines" })?
+    assert f.fail(test_human(), .AddTable {
+        sheet
+        name: "Order lines"
+        columns: [columns[1]]
+        column_names: ["Price"]
+        header_row: .None
+        rows: []
+    })? == .DuplicateName("Order lines")
+    assert Document.replay(f.events.view_of())?.digest() == f.doc.digest()
+}
+
+test "column inference reports values without coercing mixed data" {
+    let f = Fixture.new()?
+    let sheet: SheetId = f.sheet
+    let .Some(columns) = f.doc.columns(sheet) else { fail TestFail { msg: "missing columns" } }
+    assert f.doc.inferred_column_type(sheet, columns[0]) == .Some(.Empty)
+    f.set("A1", 4.0)?
+    let _ = f.formula("A2", "=A1*2")?
+    assert f.doc.inferred_column_type(sheet, columns[0]) == .Some(.Number)
+
+    let _ = f.run(test_human(), .SetValue { sheet, a1: "B1", value: .Text("four") })?
+    let _ = f.run(test_human(), .SetValue { sheet, a1: "B2", value: .Boolean(true) })?
+    assert f.doc.inferred_column_type(sheet, columns[1]) == .Some(.Mixed)
+    assert f.fail(test_human(), .SetColumnType { sheet, column: columns[1], column_type: .Text })? == .TypeMismatch { column: columns[1], expected: .Text }
+    assert f.doc.inferred_column_type(sheet, columns[1]) == .Some(.Mixed)
+
+    let _ = f.run(test_human(), .SetColumnType { sheet, column: columns[2], column_type: .DateSerial })?
+    f.set("C1", 45_000.0)?
+    let _ = f.formula("C2", "=C1+1")?
+    assert f.doc.column_type(sheet, columns[2]) == .Some(.DateSerial)
+    assert f.doc.inferred_column_type(sheet, columns[2]) == .Some(.DateSerial)
+    let replayed = Document.replay(f.events.view_of())?
+    assert replayed.inferred_column_type(sheet, columns[1]) == .Some(.Mixed)
+    assert replayed.digest() == f.doc.digest()
+}
+
+test "structured references and computed columns follow table rows" {
+    let f = Fixture.new()?
+    let sheet: SheetId = f.sheet
+    let .Some(columns) = f.doc.columns(sheet) else { fail TestFail { msg: "missing columns" } }
+    let .Some(rows) = f.doc.rows(sheet) else { fail TestFail { msg: "missing rows" } }
+    let _ = f.run(test_human(), .AddColumns { sheet, count: 1, at: columns.len() })?
+    f.set("A2", 2.0)?
+    f.set("B2", 4.0)?
+    f.set("A3", 3.0)?
+    f.set("B3", 5.0)?
+    let ev = f.run(test_human(), .AddTable {
+        sheet
+        name: "Lines"
+        columns: columns.clone()
+        column_names: ["Quantity", "Price", "Total"]
+        header_row: .Some(rows[0])
+        rows: [rows[1], rows[2]]
+    })?
+    let .AddTable { table, .. } = ev.operation else { fail TestFail { msg: "expected AddTable" } }
+    let _ = f.run(test_human(), .SetComputedColumn { table, column: columns[2], source: "=[@Quantity]*[@Price]" })?
+    assert f.value("C2")? == .Number(8.0)
+    assert f.value("C3")? == .Number(15.0)
+    let _ = f.formula("D1", "=SUM(Lines[Total])")?
+    assert f.value("D1")? == .Number(23.0)
+
+    let added = f.run(test_human(), .AddRows { sheet, count: 1, at: 3, table: .Some(table) })?
+    let .AddRows { computed, rebound, .. } = added.operation else { fail TestFail { msg: "expected AddRows" } }
+    assert computed.len() == 1
+    assert rebound.len() == 3
+    f.set("A4", 6.0)?
+    f.set("B4", 7.0)?
+    assert f.value("C4")? == .Number(42.0)
+    assert f.value("D1")? == .Number(65.0)
+
+    let _ = f.run(test_human(), .RenameTable { table, name: "Order lines" })?
+    assert f.value("D1")? == .Number(65.0)
+    let replayed = Document.replay(f.events.view_of())?
+    assert replayed.digest() == f.doc.digest()
+    assert replayed.value(replayed.resolve_a1(sheet, "D1")?) == .Number(65.0)
+}
+
+test "branches checks watches and snapshots round trip" {
+    let f = Fixture.new()?
+    let sheet: SheetId = f.sheet
+    f.set("A1", 5.0)?
+    let _ = f.formula("A2", "=A1*2")?
+    let _ = f.formula("A3", "=A2>=10")?
+    let chk_ev = f.run(test_human(), .AddCheck {
+        name: "doubled"
+        sheet
+        a1: "A3"
+        severity: .Error
+        message: "A2 must be at least 10"
+    })?
+    let .AddCheck { check, .. } = chk_ev.operation else { fail TestFail { msg: "expected AddCheck" } }
+    let watch_ev = f.run(test_human(), .WatchOutput { name: "total", sheet, a1: "A2" })?
+    let .WatchOutput { watch, .. } = watch_ev.operation else { fail TestFail { msg: "expected WatchOutput" } }
+    assert f.doc.check_results()[0].passed
+    f.set("A1", 1.0)?
+    let results = f.doc.check_results()
+    assert results.len() == 1
+    assert !results[0].passed
+    assert results[0].check == check
+    assert results[0].severity == .Error
+
+    let a2 = f.doc.resolve_a1(sheet, "A2")?
+    let a1 = f.doc.resolve_a1(sheet, "A1")?
+    let .Some(lin) = f.doc.lineage(a2) else { fail TestFail { msg: "missing lineage" } }
+    assert lin.kind == .Computed
+    assert lin.inputs == [a1]
+    assert f.doc.lineage(a1).map { move l => l.kind } == .Some(.Entered)
+    assert f.doc.watches.lookup(watch).map { move w => w.cell } == .Some(a2)
+
+    let snap = f.doc.snapshot()
+    let rebuilt = Document.from_snapshot(snap)?
+    assert rebuilt.digest() == f.doc.digest()
+    assert rebuilt.value(a2) == .Number(2.0)
+    let json: str = std.json.encode(snap)
+    let decoded: Snapshot = std.json.decode<Snapshot>(json)?
+    assert Document.from_snapshot(decoded)?.digest() == rebuilt.digest()
+    let tampered: Snapshot = snap.clone()
+    tampered.name = "Other"
+    assert Document.from_snapshot(tampered)?.digest() != rebuilt.digest()
+
+    let fork_ev = f.doc.fork("agent-work", test_agent(), 9_000)?
+    let main_branch: BranchId = f.doc.branch
+    f.doc.apply(fork_ev)?
+    f.events.push(fork_ev.clone())
+    assert f.doc.branch != main_branch
+    assert f.doc.branches.len() == 2
+    let stale = Event.new(f.doc.head, main_branch, test_human(), 9_001, .Tick { tick: 1, at: 1 })
+    let stale_res: Result<(), ApplyError> = try f.doc.apply(stale)
+    assert stale_res is .Err(.BranchMismatch)
+    f.set("A1", 7.0)?
+    let replayed = Document.replay(f.events.view_of())?
+    assert replayed.digest() == f.doc.digest()
+    assert replayed.branch == f.doc.branch
+
+    let nope = CheckId.from_seed("nope")
+    assert f.fail(test_human(), .RemoveCheck { check: nope })? == .UnknownCheck(nope)
+    let _ = f.run(test_human(), .RemoveCheck { check })?
+    assert f.doc.check_results().len() == 0
+    assert (Operation.SetValue { cell: a1, value: .Blank }).touches() == [.Cell { cell: a1 }]
+}
+
+test "sparse view indexes follow structural edits and snapshot restore" {
+    let f = Fixture.new()?
+    let sheet: SheetId = f.sheet
+    let _ = f.run(test_human(), .SetValue { sheet, a1: "B2", value: .Number(7.0) })?
+    let _ = f.run(test_human(), .SetValue { sheet, a1: "A1", value: .Text("label") })?
+    let target = f.doc.resolve_a1(sheet, "B2")?
+    let _ = f.run(test_human(), .AddRows { sheet, count: 3, at: 1, table: .None })?
+    let _ = f.run(test_human(), .AddColumns { sheet, count: 2, at: 1 })?
+    assert f.doc.project_a1(target) == .Some("D5")
+
+    let view1 = f.doc.cells_in_view(sheet)
+    assert view1.len() == 2
+    assert f.doc.project_a1(view1[0]) == .Some("A1")
+    assert f.doc.project_a1(view1[1]) == .Some("D5")
+
+    let _ = f.run(test_human(), .SetValue { sheet, a1: "C3", value: .Blank })?
+    assert f.doc.cells_in_view(sheet).len() == 3
+    let _ = f.run(test_human(), .ClearCell { sheet, a1: "C3" })?
+    let .Some(all_rows) = f.doc.rows(sheet) else { fail TestFail { msg: "missing rows" } }
+    let .Some(all_cols) = f.doc.columns(sheet) else { fail TestFail { msg: "missing cols" } }
+    let _ = f.run(test_human(), .DeleteRows { sheet, rows: [all_rows[1], all_rows[2], all_rows[3]] })?
+    let _ = f.run(test_human(), .DeleteColumns { sheet, columns: [all_cols[1], all_cols[2]] })?
+    assert f.doc.project_a1(target) == .Some("B2")
+    let restored = Document.from_snapshot(f.doc.snapshot())?
+    let replayed = Document.replay(f.events.view_of())?
+    assert restored.digest() == f.doc.digest()
+    assert replayed.digest() == f.doc.digest()
+}
+
+test "hard formula behaviors with today and now" {
+    let f = Fixture.new()?
+    let _ = f.formula("A1", "=TODAY()")?
+    let _ = f.formula("B1", "=NOW()")?
+    assert f.value("A1")? == .Error("#N/A")
+    let _ = f.run(test_human(), .Tick { at: 0 })?
+    assert f.value("A1")? == .Number(25_569.0)
+    assert f.value("B1")? == .Number(25_569.0)
+    let _ = f.run(test_human(), .Tick { at: 43_200_000 })?
+    assert f.value("B1")? == .Number(25_569.5)
+    assert Document.replay(f.events.view_of())?.digest() == f.doc.digest()
+    let restored = Document.from_snapshot(f.doc.snapshot())?
+    assert restored.digest() == f.doc.digest()
+    assert restored.value(f.doc.resolve_a1(f.sheet, "A1")?) == .Number(25_569.0)
+}
+
+test "compact range bindings protect blank references and keep limit" {
+    let f = Fixture.new()?
+    let sheet: SheetId = f.sheet
+    let _ = f.formula("C1", "=SUM(A1:B2)")?
+    let reader = f.doc.resolve_a1(sheet, "C1")?
+    let .Some(rows) = f.doc.rows(sheet) else { fail TestFail { msg: "missing rows" } }
+    let .Some(cols) = f.doc.columns(sheet) else { fail TestFail { msg: "missing cols" } }
+    assert f.doc.range_dependents.len() == 1
+    assert f.doc.dependents.len() == 0
+    assert f.fail(test_human(), .DeleteRows { sheet, rows: [rows[1]] })? == .ReferencedByFormula(reader)
+    assert f.fail(test_human(), .DeleteColumns { sheet, columns: [cols[0]] })? == .ReferencedByFormula(reader)
+    let too_many: Result<CompiledFormula, ApplyError> = try f.doc.compile_formula(sheet, "=SUM(A1:A10001)")
+    assert too_many == .Err(.TooManyReferences)
+
+    // Clearing releases range dependents.
+    let _ = f.run(test_human(), .ClearCell { sheet, a1: "C1" })?
+    assert f.doc.range_dependents.len() == 0
+}
+
+test "formula projection rewrites A1 references across structural moves" {
+    let f = Fixture.new()?
+    let sheet: SheetId = f.sheet
+    f.set("A1", 10.0)?
+    f.set("B2", 20.0)?
+    let ev1 = f.formula("C1", r"=SUM($A$1:B2)+$B2")?
+    let .SetFormula { cell: c1, formula: f1 } = ev1.operation else { fail TestFail { msg: "expected SetFormula" } }
+    assert f.doc.project_formula(c1, f1) == .Some(r"=SUM($A$1:B2)+$B2")
+
+    // Insert 2 rows at top and 1 col at left: A1->B3, B2->C4
+    let _ = f.run(test_human(), .AddRows { sheet, count: 2, at: 0, table: .None })?
+    let _ = f.run(test_human(), .AddColumns { sheet, count: 1, at: 0 })?
+    assert f.doc.project_formula(c1, f1) == .Some(r"=SUM($B$3:C4)+$C4")
+
+    // Cross-sheet rename updates projected sheet qualifier.
+    let s2_ev = f.run(test_human(), .AddSheet { name: "Data" })?
+    let .AddSheet { sheet: s2, .. } = s2_ev.operation else { fail TestFail { msg: "expected AddSheet" } }
+    let _ = f.run(test_human(), .AddColumns { sheet: s2, count: 1, at: 0 })?
+    let _ = f.run(test_human(), .AddRows { sheet: s2, count: 1, at: 0, table: .None })?
+    let _ = f.run(test_human(), .SetValue { sheet: s2, a1: "A1", value: .Number(9.0) })?
+    let ev2 = f.formula("A1", "=Data!A1*3")?
+    let .SetFormula { cell: ca1, formula: f2 } = ev2.operation else { fail TestFail { msg: "expected SetFormula" } }
+    let _ = f.run(test_human(), .RenameSheet { sheet: s2, name: "Q1's Data" })?
+    assert f.doc.project_formula(ca1, f2) == .Some("='Q1''s Data'!A1*3")
+
+    // Reordering rows so the range A1:B2 becomes non-contiguous yields .None.
+    let .Some(rows) = f.doc.rows(sheet) else { fail TestFail { msg: "missing rows" } }
+    let reordered: Vec<RowId> = [rows[0], rows[2], rows[1], rows[3], rows[4]]
+    let _ = f.run(test_human(), .ReorderRows { sheet, rows: move reordered })?
+    assert f.doc.project_formula(c1, f1) == .None
+}
+
+test "presentation styles dimensions merges visibility and structural updates" {
+    let f = Fixture.new()?
+    let sheet: SheetId = f.sheet
+    let .Some(rows) = f.doc.rows(sheet) else { fail TestFail { msg: "missing rows" } }
+    let .Some(cols) = f.doc.columns(sheet) else { fail TestFail { msg: "missing cols" } }
+
+    let pres = SheetPresentation.default()
+    let style = CellStyle.default()
+    style.bold = true
+    style.foreground = .Some("#112233")
+    style.number_format = "#,##0.00"
+    let a1 = CellRef { sheet, row: rows[0], column: cols[0] }
+    pres.set_cell_style(a1, move style)
+    pres.set_cell_note(a1, "header note")
+    pres.set_row_height(rows[0], 32.0)
+    pres.set_column_width(cols[0], 140.0)
+    pres.merges.push(Region { rows: [rows[0], rows[1]], columns: [cols[0], cols[1]] })
+    pres.frozen_rows = 1
+    pres.show_grid_lines = false
+    pres.hidden = true
+
+    let _ = f.run(test_human(), .SetPresentation { sheet, presentation: move pres })?
+    let stored = f.doc.presentation(sheet)?
+    assert stored.row_height(rows[0]) == .Some(32.0)
+    assert stored.column_width(cols[0]) == .Some(140.0)
+    assert stored.frozen_rows == 1
+    assert !stored.show_grid_lines
+    assert stored.hidden
+
+    // Writing to a non-anchor cell inside a merge is rejected transactionally.
+    assert f.fail(test_human(), .SetValue { sheet, a1: "B1", value: .Number(5.0) })? is .InvalidPresentation(_)
+    // Writing to the anchor cell succeeds.
+    f.set("A1", 99.0)?
+    assert f.value("A1")? == .Number(99.0)
+
+    // Inserting a row inside the merge expands the merge region.
+    let _ = f.run(test_human(), .AddRows { sheet, count: 1, at: 1, table: .None })?
+    let after_insert = f.doc.presentation(sheet)?
+    assert after_insert.merges[0].rows.len() == 3
+
+    // Invalid style color is rejected without mutating state.
+    let bad = SheetPresentation.default()
+    let bad_style = CellStyle.default()
+    bad_style.foreground = .Some("not-hex")
+    bad.set_cell_style(a1, move bad_style)
+    assert f.fail(test_human(), .SetPresentation { sheet, presentation: move bad })? is .InvalidPresentation(_)
+
+    // Deleting a row that breaks the merge drops the merge cleanly.
+    let .Some(cur_rows) = f.doc.rows(sheet) else { fail TestFail { msg: "missing rows" } }
+    let _ = f.run(test_human(), .DeleteRows { sheet, rows: [cur_rows[1]] })?
+    let after_del = f.doc.presentation(sheet)?
+    assert after_del.merges.len() == 0
+    assert Document.replay(f.events.view_of())?.digest() == f.doc.digest()
+    assert Document.from_snapshot(f.doc.snapshot())?.digest() == f.doc.digest()
+}
+
+test "identities are deterministic and text safe" {
+    let seed = std.bytes.of_str("seed")
+    let a = ObjectId.derive(seed.view_of(), "row", 1)
+    let b = ObjectId.derive(seed.view_of(), "row", 1)
+    let c = ObjectId.derive(seed.view_of(), "row", 2)
+    let d = ObjectId.derive(seed.view_of(), "column", 1)
+    assert a == b
+    assert a != c
+    assert a != d
+    assert a.to_hex().len() == 32
+    assert ObjectId.parse(a.to_hex()) == .Some(a)
+    assert ObjectId.parse("zz") == .None
+    assert parse_a1(r"$B$3") == .Some((2, 1))
+    assert parse_a1("AA10") == .Some((9, 26))
+    assert parse_a1("A0") == .None
+    assert parse_a1("1A") == .None
+    assert column_letters(0) == "A"
+    assert column_letters(25) == "Z"
+    assert column_letters(26) == "AA"
+    assert column_letters(701) == "ZZ"
+    assert column_letters(702) == "AAA"
+}
+
+priv fn gen_core_ops(mut t: std.Tape) -> Vec<u64> {
+    t.vec<u64>(10u64, |mut inner: std.Tape| -> u64 { inner.uint_span(0u64, 599u64) })
+}
+
+priv fn run_core_sequence(ops: Vec<u64>, via_snapshot: bool) -> str {
+    let f_opt: Option<Fixture> = try Fixture.new()
+    let .Some(f) = move f_opt else { return "init_err" }
+    let _ = try f.formula("C1", "=SUM(A1:B3)")
+    for op in ops {
+        let kind: u64 = op % 4u64
+        let val: f64 = ((op / 4u64) % 100u64).to_f64() - 25.0
+        if kind == 0u64 {
+            let _ = try f.set("A1", val)
+        } else if kind == 1u64 {
+            let _ = try f.set("B2", val)
+        } else if kind == 2u64 {
+            let _ = try f.run(test_human(), .AddRows { sheet: f.sheet, count: 1, at: 1, table: .None })
+        } else {
+            let _ = try f.run(test_human(), .AddColumns { sheet: f.sheet, count: 1, at: 1 })
+        }
+    }
+    if via_snapshot {
+        let .Ok(snap_doc) = (try Document.from_snapshot(f.doc.snapshot())) else { return "snap_err" }
+        let .Ok(replay_doc) = (try Document.replay(f.events.view_of())) else { return "replay_err" }
+        if snap_doc.digest() != replay_doc.digest() { return "snap_replay_mismatch" }
+        snap_doc.digest()
+    } else {
+        f.doc.digest()
+    }
+}
+
+priv fn core_live_digest(ops: Vec<u64>) -> str {
+    run_core_sequence(ops, false)
+}
+
+priv fn core_snapshot_and_replay_digest(ops: Vec<u64>) -> str {
+    run_core_sequence(ops, true)
+}
+
+test "core verify: A1 coordinate roundtrip and snapshot/replay equivalence" {
+    verify.property(verify.TrialOptions { name: "a1_coord_roundtrip", trials: 250u64 }) { mut t =>
+        let row: u64 = t.uint_span(0u64, 50_000u64)
+        let col: u64 = t.uint_span(0u64, 16_383u64)
+        let r1: u64 = row + 1
+        let a1: str = "${column_letters(col)}$r1"
+        parse_a1(a1) == .Some((row, col))
+    }
+    verify.compare<Vec<u64>, str>(
+        verify.TrialOptions { name: "document_snapshot_replay_equivalence", trials: 60u64 },
+        gen_core_ops,
+        core_live_digest,
+        core_snapshot_and_replay_digest,
+    )
+}

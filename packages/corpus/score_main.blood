@@ -1,0 +1,7 @@
+/// Standalone `omasheets-xlsx-score` helper.
+namespace omasheets.xlsx_score
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    omasheets.corpus.run_score_cli(args.view_of())
+}

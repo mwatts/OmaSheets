@@ -1,0 +1,285 @@
+/// Unix-socket JSON-line daemon (`serve`) and CLI client (`call`) for `omasheets-service`.
+namespace omasheets.service
+
+pub const SERVICE_USAGE: str = "usage:\n  omasheets-service serve [--runtime-dir DIR] [--once]\n  omasheets-service call [--runtime-dir DIR] [REQUEST_JSON]"
+pub const TOKEN_BYTES: u64 = 32
+
+pub fn constant_time_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let acc: u8 = 0
+    for i in 0..a.len() {
+        acc = acc | (a[i] ^ b[i])
+    }
+    acc == 0
+}
+
+priv fn random_hex_token() -> str needs { std.sys.Random } fails { ServiceError } {
+    let raw: Vec<u8> = std.sys.Random.bytes(TOKEN_BYTES) catch {
+        e => fail ServiceError.new("random_error", std.text.show(e))
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(TOKEN_BYTES * 2)
+    for b in raw {
+        out.push_byte(hex.byte((b >> 4).to_u64()))
+        out.push_byte(hex.byte((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn resolve_runtime_dir(explicit: Option<str>) -> str needs { std.sys.Env } fails { ServiceError } {
+    let base: str = match explicit {
+        .Some(d) => d.clone()
+        .None => std.sys.Env.var("XDG_RUNTIME_DIR")
+            ?? std.sys.Env.var("TMPDIR")
+            ?? fail ServiceError.new("runtime_dir", "XDG_RUNTIME_DIR is not set; pass --runtime-dir")
+    }
+    std.path.join(base, "omasheets")
+}
+
+priv fn read_line_from_socket(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+) -> Option<str> needs { std.sys.Net } fails { ServiceError } {
+    loop {
+        // Check if buf already contains '\n'
+        let nl_pos: Option<u64> = .None
+        for i in 0..buf.len() {
+            if buf.view_of()[i] == '\n' {
+                nl_pos = .Some(i)
+                break
+            }
+        }
+        if nl_pos is .Some(pos) {
+            let line_bytes: Vec<u8> = Vec.with_capacity(pos)
+            for i in 0..pos { line_bytes.push(buf.view_of()[i]) }
+            let rem_start: u64 = pos + 1
+            let rem = std.bytes.Bytes.with_capacity(buf.len() - rem_start)
+            for i in rem_start..buf.len() { rem.push_byte(buf.view_of()[i]) }
+            buf = move rem
+            let line: str = std.text.from_utf8(line_bytes) catch {
+                _ => fail ServiceError.new("invalid_utf8", "request line is not valid UTF-8")
+            }
+            return .Some(line.trim())
+        }
+        if buf.len() >= MAX_LINE_BYTES {
+            fail ServiceError.new("line_too_large", "request line exceeds the 4 MiB limit")
+        }
+        let avail: u64 = MAX_LINE_BYTES - buf.len()
+        let chunk: u64 = if avail < 8192 { avail } else { 8192 }
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, chunk) catch {
+            e => fail ServiceError.new("socket_read", std.text.show(e))
+        }
+        if n == 0 {
+            if buf.len() == 0 { return .None }
+            fail ServiceError.new("truncated_line", "connection closed before newline")
+        }
+    }
+}
+
+priv fn send_line(fd: std.os.Fd, line: str) needs { std.sys.Net } fails { ServiceError } {
+    let out: str = "$line\n"
+    let bytes: Vec<u8> = std.bytes.of_str(out)
+    std.sys.Net.send(fd, bytes.view_of()) catch {
+        e => fail ServiceError.new("socket_write", std.text.show(e))
+    }
+}
+
+/// Handles one authenticated JSON-line stream connection (used by `serve` and unit tests).
+pub fn serve_stream(
+    fd: std.os.Fd,
+    token: str,
+    mut svc: Service,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, omasheets.store.EventStoreBackend } fails { ServiceError } {
+    let rx = std.bytes.Bytes.new()
+    let presented: Option<str> = read_line_from_socket(fd, mut rx)?
+    let token_bytes: Vec<u8> = std.bytes.of_str(token)
+    let auth_ok: bool = match presented {
+        .Some(p) => constant_time_equal(std.bytes.of_str(p).view_of(), token_bytes.view_of())
+        .None => false
+    }
+    if !auth_ok {
+        let env = Envelope {
+            ok: false
+            response: .None
+            error: .Some(ServiceError.new("unauthorized", "session token missing or wrong"))
+        }
+        send_line(fd, std.json.encode(env))?
+        return
+    }
+    while read_line_from_socket(fd, mut rx)? is .Some(line) {
+        if line.is_empty() { continue }
+        let env: Envelope = match (try std.json.decode<Request>(line)) {
+            .Ok(req) => match (try svc.handle(req)) {
+                .Ok(resp) => Envelope { ok: true, response: .Some(move resp), error: .None }
+                .Err(err) => Envelope { ok: false, response: .None, error: .Some(move err) }
+            }
+            .Err(bad) => Envelope {
+                ok: false
+                response: .None
+                error: .Some(ServiceError.new("invalid_request", bad.format()))
+            }
+        }
+        send_line(fd, std.json.encode(env))?
+    }
+}
+
+pub fn serve_unix(
+    directory: str,
+    once: bool,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix, omasheets.store.EventStoreBackend } fails { ServiceError } {
+    std.sys.Fs.make_dir_all(directory) catch {
+        e => fail ServiceError.new("runtime_dir", std.text.show(e))
+    }
+    let lock_path: str = std.path.join(directory, "native.lock")
+    let lock_opt: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path(lock_path, .Exclusive) catch {
+        e => fail ServiceError.new("runtime_lock", std.text.show(e))
+    }
+    let .Some(lock) = move lock_opt else {
+        fail ServiceError.new("already_running", "another omasheets-service instance holds $lock_path")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let token: str = random_hex_token()?
+    let tok_path: str = std.path.join(directory, "native.token")
+    let sock_path: str = std.path.join(directory, "native.sock")
+    let tok_line: str = "$token\n"
+    std.sys.Fs.write(tok_path, std.bytes.of_str(tok_line)) catch {
+        e => fail ServiceError.new("token_write", std.text.show(e))
+    }
+    if (try std.sys.Fs.remove(sock_path)) is .Err(_) {}
+    let listener: std.os.Fd = std.sys.Unix.listen(sock_path, 32) catch {
+        e => fail ServiceError.new("socket_listen", std.text.show(e))
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let svc = Service.new()
+    std.sys.Stdio.eprintln("omasheets-service: listening on $sock_path")
+    loop {
+        let conn: std.os.Fd = std.sys.Unix.accept(listener) catch {
+            e => {
+                std.sys.Stdio.eprintln("omasheets-service: accept failed: ${std.text.show(e)}")
+                continue
+            }
+        }
+        let res = try serve_stream(conn, token, mut svc)
+        std.sys.Net.close_quiet(move conn)
+        if res is .Err(e) {
+            std.sys.Stdio.eprintln("omasheets-service: connection failed: ${e.message}")
+        }
+        if once { break }
+    }
+    svc.close_all()
+    if (try std.sys.Fs.remove(sock_path)) is .Err(_) {}
+    if (try std.sys.Fs.remove(tok_path)) is .Err(_) {}
+}
+
+pub fn call_unix(
+    directory: str,
+    request_json: str,
+) -> Envelope needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { ServiceError } {
+    let tok_path: str = std.path.join(directory, "native.token")
+    let sock_path: str = std.path.join(directory, "native.sock")
+    let token: str = (std.sys.Fs.read_text(tok_path) catch {
+        std.sys.IoError { .. } => fail ServiceError.new("token_read", "cannot read $tok_path")
+        std.Malformed { .. } => fail ServiceError.new("token_read", "invalid UTF-8 in $tok_path")
+    }).trim()
+    let fd: std.os.Fd = std.sys.Unix.connect(sock_path) catch {
+        e => fail ServiceError.new("socket_connect", std.text.show(e))
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    send_line(fd, token)?
+    send_line(fd, request_json.trim())?
+    if (try std.sys.Net.shutdown_write(fd)) is .Err(_) {}
+    let rx = std.bytes.Bytes.new()
+    let .Some(reply) = read_line_from_socket(fd, mut rx)? else {
+        fail ServiceError.new("empty_reply", "service closed connection without replying")
+    }
+    std.json.decode<Envelope>(reply) catch {
+        e => fail ServiceError.new("invalid_reply", e.format())
+    }
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let line: str = "$s\n"
+    if (try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(line).view_of())) is .Err(_) {}
+}
+
+pub fn run_service_cli(
+    args: [str],
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix, omasheets.store.EventStoreBackend } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(SERVICE_USAGE)
+        return 1
+    }
+    let cmd = args[0]
+    if cmd == "serve" {
+        let dir_opt: Option<str> = .None
+        let once: bool = false
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--once" {
+                once = true
+                i += 1
+            } else if args[i] == "--runtime-dir" && i + 1 < args.len() {
+                dir_opt = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                std.sys.Stdio.eprintln(SERVICE_USAGE)
+                return 1
+            }
+        }
+        let dir: str = try { resolve_runtime_dir(dir_opt)? } catch {
+            e => { std.sys.Stdio.eprintln("omasheets-service: ${e.message}"); return 1 }
+        }
+        match (try serve_unix(dir, once)) {
+            .Ok(_) => 0
+            .Err(e) => { std.sys.Stdio.eprintln("omasheets-service: ${e.message}"); 1 }
+        }
+    } else if cmd == "call" {
+        let dir_opt: Option<str> = .None
+        let payload_opt: Option<str> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--runtime-dir" && i + 1 < args.len() {
+                dir_opt = .Some(args[i + 1].clone())
+                i += 2
+            } else if payload_opt is .None {
+                payload_opt = .Some(args[i].clone())
+                i += 1
+            } else {
+                std.sys.Stdio.eprintln(SERVICE_USAGE)
+                return 1
+            }
+        }
+        let dir: str = try { resolve_runtime_dir(dir_opt)? } catch {
+            e => { std.sys.Stdio.eprintln("omasheets-service: ${e.message}"); return 1 }
+        }
+        let payload: str = match move payload_opt {
+            .Some(p) => move p
+            .None => {
+                let b = std.sys.Stdio.read_all_bytes(16 * 1024 * 1024) catch {
+                    e => { std.sys.Stdio.eprintln("omasheets-service: stdin read failed: ${std.text.show(e)}"); return 1 }
+                }
+                b.to_str() ?? ""
+            }
+        }
+        match (try call_unix(dir, payload)) {
+            .Ok(env) => {
+                let raw = std.json.encode(env)
+                let pretty = (try std.json.format_pretty(raw)).ok() ?? raw
+                write_stdout_line(pretty)
+                if env.ok { 0 } else { 2 }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("omasheets-service: ${e.message}")
+                1
+            }
+        }
+    } else {
+        std.sys.Stdio.eprintln(SERVICE_USAGE)
+        1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Unix, omasheets.store.EventStoreBackend } {
+    let args = std.os.args()
+    run_service_cli(args.view_of())
+}

@@ -1,0 +1,820 @@
+namespace omasheets.store
+
+priv struct StoredEvent {
+    pub seq: i64
+    pub event: omasheets.core.Event
+}
+
+/// Linear single-file event store handle with branch caching, snapshot acceleration,
+/// semantic branch diffs, and human-gated merges.
+///
+/// Declared `linear` so every opened or created store must be explicitly consumed by
+/// `EventStore.close(move store)` or `EventStore.close_quiet(move store)`.
+pub linear struct EventStore {
+    pub path: str
+    pub snapshot_interval: u64
+    pub documents: Map<omasheets.core.BranchId, omasheets.core.Document>
+    pub load_reports: Map<omasheets.core.BranchId, LoadReport>
+}
+
+priv fn make_event_row(event: omasheets.core.Event) -> EventRow fails { StoreError } {
+    if !event.verify() {
+        fail StoreError.CorruptLog("event id does not match its bytes")
+    }
+    EventRow {
+        id: event.id.to_hex()
+        parent: event.parent.map { move p => p.to_hex() }
+        branch: event.branch.to_hex()
+        actor_kind: event.actor.kind.as_str()
+        actor_id: event.actor.id.clone()
+        timestamp: event.timestamp
+        canonical: event.canonical_json()
+    }
+}
+
+priv fn decode_event_json(canonical: str) -> omasheets.core.Event fails { StoreError } {
+    try { std.json.decode<omasheets.core.Event>(canonical)? } catch {
+        e => fail StoreError.Json(e.format())
+    }
+}
+
+priv fn decode_snapshot_json(payload: str) -> omasheets.core.Snapshot fails { StoreError } {
+    try { std.json.decode<omasheets.core.Snapshot>(payload)? } catch {
+        e => fail StoreError.Json(e.format())
+    }
+}
+
+/// Creates a new store file holding a freshly created document.
+pub fn EventStore.create(
+    path: str,
+    document: omasheets.core.DocumentId,
+    name: str,
+    actor: omasheets.core.Actor,
+    timestamp: i64,
+) -> EventStore needs { EventStoreBackend } fails { StoreError } {
+    let created = try {
+        omasheets.core.Document.create(document, name, actor, timestamp)?
+    } catch {
+        e => fail StoreError.Apply(e)
+    }
+    let state: omasheets.core.Document = move created.0
+    let event: omasheets.core.Event = move created.1
+    let ev_row: EventRow = make_event_row(event)?
+    let main_row = BranchRow {
+        id: state.branch.to_hex()
+        name: "main"
+        parent: .None
+        base_event: .None
+        head: .Some(event.id.to_hex())
+    }
+    EventStoreBackend.init_store(path, ev_row, main_row)?
+    let docs: Map<omasheets.core.BranchId, omasheets.core.Document> = Map.new()
+    docs.insert(state.branch, move state)
+    EventStore {
+        path: path.clone()
+        snapshot_interval: DEFAULT_SNAPSHOT_INTERVAL
+        documents: move docs
+        load_reports: Map.new()
+    }
+}
+
+/// Opens an existing store, migrating older schemas forward and verifying format.
+pub fn EventStore.open(path: str) -> EventStore needs { EventStoreBackend } fails { StoreError } {
+    let _ = EventStoreBackend.verify_and_migrate(path)?
+    EventStore {
+        path: path.clone()
+        snapshot_interval: DEFAULT_SNAPSHOT_INTERVAL
+        documents: Map.new()
+        load_reports: Map.new()
+    }
+}
+
+pub fn EventStore.set_snapshot_interval(mut store: EventStore, interval: u64)
+    requires interval >= 1
+{
+    store.snapshot_interval = interval
+}
+
+pub fn EventStore.schema_version(store: EventStore) -> i64 needs { EventStoreBackend } fails { StoreError } {
+    EventStoreBackend.schema_version(store.path)?
+}
+
+pub fn EventStore.branches(store: EventStore) -> Vec<str> needs { EventStoreBackend } fails { StoreError } {
+    let rows: Vec<BranchRow> = EventStoreBackend.list_branches(store.path)?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(r.name.clone()) }
+    move out
+}
+
+pub fn EventStore.branch_names(store: EventStore) -> Vec<str> needs { EventStoreBackend } fails { StoreError } {
+    store.branches()?
+}
+
+pub fn EventStore.branch_id(store: EventStore, name: str) -> omasheets.core.BranchId needs { EventStoreBackend } fails { StoreError } {
+    let .Some(row) = EventStoreBackend.find_branch_by_name(store.path, name)? else {
+        fail StoreError.UnknownBranch(name.clone())
+    }
+    match omasheets.core.BranchId.parse(row.id) {
+        .Some(id) => id
+        .None => fail StoreError.CorruptLog("bad branch id ${row.id}")
+    }
+}
+
+priv fn EventStore.branch_name(store: EventStore, branch: omasheets.core.BranchId) -> str needs { EventStoreBackend } fails { StoreError } {
+    let hex: str = branch.to_hex()
+    let .Some(row) = EventStoreBackend.find_branch_by_id(store.path, hex)? else {
+        fail StoreError.UnknownBranch(hex)
+    }
+    move row.name
+}
+
+/// Discards cached documents so the next access reloads from disk.
+pub fn EventStore.evict(mut store: EventStore) {
+    store.documents = Map.new()
+    store.load_reports = Map.new()
+}
+
+pub fn EventStore.load_report(store: EventStore, branch: omasheets.core.BranchId) -> Option<LoadReport> {
+    store.load_reports.lookup(branch)
+}
+
+priv fn stored_events_monotonic(events: [StoredEvent]) -> bool {
+    for i in 1..events.len() {
+        if events[i].seq <= events[i - 1].seq { return false }
+    }
+    true
+}
+
+priv fn EventStore.chain_after(
+    store: EventStore,
+    branch: omasheets.core.BranchId,
+    after: i64,
+) -> Vec<StoredEvent> needs { EventStoreBackend } fails { StoreError }
+    requires after >= 0
+    ensures { rows => stored_events_monotonic(rows.view_of()) }
+{
+    let lineage: Vec<(omasheets.core.BranchId, Option<str>)> = []
+    let cursor: Option<omasheets.core.BranchId> = .Some(branch)
+    while cursor is .Some(current) {
+        let hex: str = current.to_hex()
+        let .Some(row) = EventStoreBackend.find_branch_by_id(store.path, hex)? else {
+            fail StoreError.UnknownBranch(hex)
+        }
+        lineage.push((current, row.base_event.clone()))
+        cursor = match row.parent {
+            .Some(parent_hex) => match omasheets.core.BranchId.parse(parent_hex) {
+                .Some(pid) => .Some(pid)
+                .None => fail StoreError.CorruptLog("bad branch id $parent_hex")
+            }
+            .None => .None
+        }
+        if lineage.len() > 1_024 {
+            fail StoreError.CorruptLog("branch ancestry too deep")
+        }
+    }
+    lineage.reverse()
+    let events: Vec<StoredEvent> = []
+    for i in 0..lineage.len() {
+        let current: omasheets.core.BranchId = lineage[i].0
+        let through: i64 = if i + 1 < lineage.len() {
+            match lineage[i + 1].1 {
+                .Some(base_hex) => {
+                    let .Some(seq) = EventStoreBackend.event_seq(store.path, base_hex, current.to_hex())? else {
+                        fail StoreError.CorruptLog("missing fork base event $base_hex")
+                    }
+                    seq
+                }
+                .None => std.i64.MAX
+            }
+        } else {
+            std.i64.MAX
+        }
+        let rows: Vec<StoredEventRow> = EventStoreBackend.load_events_range(store.path, current.to_hex(), after, through)?
+        for r in rows {
+            events.push(StoredEvent {
+                seq: r.seq
+                event: decode_event_json(r.canonical)?
+            })
+        }
+    }
+    move events
+}
+
+priv fn EventStore.chain(store: EventStore, branch: omasheets.core.BranchId) -> Vec<StoredEvent> needs { EventStoreBackend } fails { StoreError } {
+    store.chain_after(branch, 0)?
+}
+
+/// Returns all events in the ancestry chain of `branch`.
+pub fn EventStore.events(store: EventStore, branch: omasheets.core.BranchId) -> Vec<omasheets.core.Event> needs { EventStoreBackend } fails { StoreError } {
+    let stored: Vec<StoredEvent> = store.chain(branch)?
+    let out: Vec<omasheets.core.Event> = Vec.with_capacity(stored.len())
+    for item in stored { out.push(item.event.clone()) }
+    move out
+}
+
+priv fn EventStore.load_from_disk(
+    store: EventStore,
+    branch: omasheets.core.BranchId,
+) -> (omasheets.core.Document, LoadReport) needs { EventStoreBackend } fails { StoreError } {
+    let name: str = store.branch_name(branch)?
+    let snap_opt: Option<SnapshotRow> = EventStoreBackend.latest_snapshot(store.path, branch.to_hex())?
+    let load_path: LoadPath = .FullReplay
+    if snap_opt is .Some(snap) {
+        let after: i64 = if snap.seq > 0 { snap.seq - 1 } else { 0 }
+        let tail: Vec<StoredEvent> = store.chain_after(branch, after)?
+        let snap_res: Result<omasheets.core.Snapshot, StoreError> = try decode_snapshot_json(snap.payload)
+        let restored: Option<omasheets.core.Document> = match snap_res {
+            .Ok(parsed_snap) => {
+                let doc_res: Result<omasheets.core.Document, omasheets.core.ApplyError> = try omasheets.core.Document.from_snapshot(parsed_snap)
+                match doc_res {
+                    .Ok(doc) => {
+                        let tail_ok: bool = tail.len() > 0
+                            && tail[0].seq == snap.seq
+                            && tail[0].event.verify()
+                            && doc.head == .Some(tail[0].event.id)
+                        if doc.digest() == snap.digest && doc.branch == branch && tail_ok {
+                            .Some(move doc)
+                        } else {
+                            .None
+                        }
+                    }
+                    .Err(_) => .None
+                }
+            }
+            .Err(_) => .None
+        }
+        if restored is .Some(doc) {
+            let replayed: u64 = 0
+            for i in 1..tail.len() {
+                try { doc.apply(tail[i].event)? } catch { e => fail StoreError.Apply(e) }
+                replayed += 1
+            }
+            let report = LoadReport {
+                branch: move name
+                path: .SnapshotPlusTail
+                events_replayed: replayed
+                event_count: doc.event_count
+                head: doc.head
+                digest: doc.digest()
+            }
+            return (move doc, move report)
+        }
+        load_path = .SnapshotRejected
+    }
+    let stored: Vec<StoredEvent> = store.chain(branch)?
+    if stored.len() == 0 { fail StoreError.CorruptLog("branch has no events") }
+    let evs: Vec<omasheets.core.Event> = Vec.with_capacity(stored.len())
+    for item in stored { evs.push(item.event.clone()) }
+    let doc: omasheets.core.Document = try {
+        omasheets.core.Document.replay(evs.view_of())?
+    } catch {
+        e => fail StoreError.Apply(e)
+    }
+    let report = LoadReport {
+        branch: move name
+        path: load_path
+        events_replayed: evs.len()
+        event_count: doc.event_count
+        head: doc.head
+        digest: doc.digest()
+    }
+    (move doc, move report)
+}
+
+/// Loads (or returns the cached) document at `branch`'s head.
+pub fn EventStore.load_document(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+) -> omasheets.core.Document needs { EventStoreBackend } fails { StoreError } {
+    if !store.documents.contains(branch) {
+        let loaded = store.load_from_disk(branch)?
+        store.documents.insert(branch, move loaded.0)
+        store.load_reports.insert(branch, move loaded.1)
+    }
+    match store.documents.lookup(branch) {
+        .Some(doc) => move doc
+        .None => fail StoreError.UnknownBranch(branch.to_hex())
+    }
+}
+
+pub fn EventStore.document(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+) -> omasheets.core.Document needs { EventStoreBackend } fails { StoreError } {
+    store.load_document(branch)?
+}
+
+priv fn EventStore.persist(
+    store: EventStore,
+    branch: omasheets.core.BranchId,
+    events: [omasheets.core.Event],
+) needs { EventStoreBackend } fails { StoreError } {
+    if events.len() == 0 { return }
+    let rows: Vec<EventRow> = Vec.with_capacity(events.len())
+    for ev in events { rows.push(make_event_row(ev)?) }
+    let last_head: str = events[events.len() - 1].id.to_hex()
+    EventStoreBackend.append_events_tx(store.path, branch.to_hex(), rows.view_of(), last_head)?
+}
+
+priv fn EventStore.maybe_snapshot(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+) needs { EventStoreBackend } fails { StoreError } {
+    let .Some(doc) = store.documents.get_view(branch) else { return }
+    let count: u64 = doc.event_count
+    let ckpt: u64 = EventStoreBackend.max_snapshot_event_count(store.path, branch.to_hex())?
+    if count >= ckpt && count - ckpt >= store.snapshot_interval {
+        store.save_snapshot(branch)?
+    }
+}
+
+/// Materialises the branch head as a cache entry.
+pub fn EventStore.save_snapshot(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+) needs { EventStoreBackend } fails { StoreError } {
+    let doc: omasheets.core.Document = store.load_document(branch)?
+    let .Some(head) = doc.head else { return }
+    let head_hex: str = head.to_hex()
+    let .Some(seq) = EventStoreBackend.event_seq_any(store.path, head_hex)? else {
+        fail StoreError.UnknownEvent(head)
+    }
+    let snap = SnapshotRow {
+        branch: branch.to_hex()
+        seq
+        head: move head_hex
+        event_count: doc.event_count.to_i64()
+        digest: doc.digest()
+        payload: std.json.encode(doc.snapshot())
+    }
+    EventStoreBackend.save_snapshot_tx(store.path, snap)?
+}
+
+pub fn EventStore.write_snapshot(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+) needs { EventStoreBackend } fails { StoreError } {
+    store.save_snapshot(branch)?
+}
+
+/// Consumes the linear `EventStore` handle, writing snapshots for every cached
+/// branch and checkpointing the WAL.
+pub fn EventStore.close(move store: EventStore) needs { EventStoreBackend } fails { StoreError } {
+    let cached: Vec<omasheets.core.BranchId> = []
+    for id in store.documents.keys_view() { cached.push(id) }
+    let save_err: Option<StoreError> = .None
+    for b in cached {
+        if (try store.save_snapshot(b)) is .Err(e) && save_err is .None {
+            save_err = .Some(move e)
+        }
+    }
+    let path: str = store.path.clone()
+    let EventStore { path: _, snapshot_interval: _, documents: _, load_reports: _ } = move store
+    if save_err is .Some(err) {
+        fail err
+    }
+    EventStoreBackend.checkpoint(path)?
+}
+
+/// Consumes the linear `EventStore` handle quietly for `defer EventStore.close_quiet(move store)`.
+pub fn EventStore.close_quiet(move store: EventStore) needs { EventStoreBackend } {
+    if (try EventStore.close(move store)) is .Err(_) {}
+}
+
+priv fn EventStore.try_cache_snapshot(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+    force: bool,
+) -> bool needs { EventStoreBackend } {
+    let res: Result<(), StoreError> = if force {
+        try store.save_snapshot(branch)
+    } else {
+        try store.maybe_snapshot(branch)
+    }
+    res.is_ok()
+}
+
+/// Resolves and appends one command on `branch`. Durable when returned; on error nothing is written.
+pub fn EventStore.append(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+    actor: omasheets.core.Actor,
+    timestamp: i64,
+    command: omasheets.core.Command,
+) -> omasheets.core.Event needs { EventStoreBackend } fails { StoreError } {
+    let staged: omasheets.core.Document = store.load_document(branch)?
+    let event: omasheets.core.Event = try {
+        staged.command(actor, timestamp, command)?
+    } catch {
+        e => fail StoreError.Apply(e)
+    }
+    let slice: [omasheets.core.Event; 1] = [event.clone()]
+    let persist_res: Result<(), StoreError> = try store.persist(branch, slice)
+    if persist_res is .Err(e) {
+        let _ = store.documents.remove(branch)
+        let _ = store.load_reports.remove(branch)
+        fail e
+    }
+    store.documents.insert(branch, move staged)
+    let _ = store.load_reports.remove(branch)
+    // Snapshot is a cache only; ignore failure after durable commit.
+    let _ = store.try_cache_snapshot(branch, false)
+    move event
+}
+
+/// Resolves and appends a command sequence in one database transaction.
+pub fn EventStore.append_batch(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+    actor: omasheets.core.Actor,
+    timestamp: i64,
+    commands: [omasheets.core.Command],
+) -> Vec<omasheets.core.Event> needs { EventStoreBackend } fails { StoreError } {
+    if commands.len() == 0 { return [] }
+    if commands.len() == 1 {
+        let ev: omasheets.core.Event = store.append(branch, actor, timestamp, commands[0])?
+        return [move ev]
+    }
+    let staged: omasheets.core.Document = store.load_document(branch)?
+    let defer_calc: bool = for cmd in commands {
+        let is_edit: bool = cmd is .SetValue { .. } | .SetFormula { .. } | .ClearCell { .. }
+        if !is_edit { break false }
+    } else { true }
+    if defer_calc { staged.begin_bulk() }
+    let events: Vec<omasheets.core.Event> = Vec.with_capacity(commands.len())
+    for cmd in commands {
+        let ev: omasheets.core.Event = try {
+            staged.command(actor, timestamp, cmd)?
+        } catch {
+            e => fail StoreError.Apply(e)
+        }
+        events.push(move ev)
+    }
+    if defer_calc { staged.end_bulk() }
+    store.persist(branch, events.view_of())?
+    store.documents.insert(branch, move staged)
+    let _ = store.load_reports.remove(branch)
+    let _ = store.try_cache_snapshot(branch, false)
+    move events
+}
+
+/// Validates and atomically persists already-resolved events on one branch.
+pub fn EventStore.append_events(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+    events: [omasheets.core.Event],
+) needs { EventStoreBackend } fails { StoreError } {
+    if events.len() == 0 { return }
+    let staged: omasheets.core.Document = store.load_document(branch)?
+    let deferred: bool = false
+    for ev in events {
+        let edit: bool = ev.operation is .SetValue { .. } | .SetFormula { .. } | .ClearCell { .. }
+        if deferred && !edit { staged.end_bulk() }
+        if !deferred && edit { staged.begin_bulk() }
+        deferred = edit
+        if ev.branch != branch {
+            fail StoreError.Apply(.BranchMismatch)
+        }
+        try { staged.apply(ev)? } catch { e => fail StoreError.Apply(e) }
+        if staged.branch != branch {
+            fail StoreError.Apply(.BranchMismatch)
+        }
+    }
+    if deferred { staged.end_bulk() }
+    store.persist(branch, events)?
+    store.documents.insert(branch, move staged)
+    let _ = store.load_reports.remove(branch)
+    let _ = store.try_cache_snapshot(branch, false)
+}
+
+/// Forks `from` at its head into a new named branch.
+pub fn EventStore.create_branch(
+    mut store: EventStore,
+    from: omasheets.core.BranchId,
+    name: str,
+    actor: omasheets.core.Actor,
+    timestamp: i64,
+) -> omasheets.core.BranchId needs { EventStoreBackend } fails { StoreError } {
+    let empty: [omasheets.core.Command; 0] = []
+    store.create_branch_with_commands(from, name, actor, timestamp, empty)?
+}
+
+/// Validates the complete proposal before recording either the branch or its edits.
+pub fn EventStore.create_branch_with_commands(
+    mut store: EventStore,
+    from: omasheets.core.BranchId,
+    name: str,
+    actor: omasheets.core.Actor,
+    timestamp: i64,
+    commands: [omasheets.core.Command],
+) -> omasheets.core.BranchId needs { EventStoreBackend } fails { StoreError } {
+    if commands.len() > MAX_MERGE_EVENTS {
+        fail StoreError.TooManyEvents(commands.len())
+    }
+    if EventStoreBackend.find_branch_by_name(store.path, name)?.is_some() {
+        fail StoreError.DuplicateBranch(name.clone())
+    }
+    let doc: omasheets.core.Document = store.load_document(from)?
+    let fork_ev: omasheets.core.Event = try {
+        doc.fork(name, actor, timestamp)?
+    } catch {
+        e => fail StoreError.Apply(e)
+    }
+    try { doc.apply(fork_ev)? } catch { e => fail StoreError.Apply(e) }
+    let branch: omasheets.core.BranchId = doc.branch
+    let rows: Vec<EventRow> = Vec.with_capacity(1 + commands.len())
+    rows.push(make_event_row(fork_ev)?)
+    for cmd in commands {
+        let ev: omasheets.core.Event = try {
+            doc.command(actor, timestamp, cmd)?
+        } catch {
+            e => fail StoreError.Apply(e)
+        }
+        rows.push(make_event_row(ev)?)
+    }
+    let b_row = BranchRow {
+        id: branch.to_hex()
+        name: name.clone()
+        parent: .Some(from.to_hex())
+        base_event: fork_ev.parent.map { move p => p.to_hex() }
+        head: doc.head.map { move h => h.to_hex() }
+    }
+    EventStoreBackend.create_branch_tx(store.path, b_row, rows.view_of())?
+    store.documents.insert(branch, move doc)
+    branch
+}
+
+pub fn EventStore.check(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+) -> Vec<omasheets.core.CheckResult> needs { EventStoreBackend } fails { StoreError } {
+    let doc: omasheets.core.Document = store.load_document(branch)?
+    doc.check_results()
+}
+
+pub fn EventStore.lineage(
+    mut store: EventStore,
+    branch: omasheets.core.BranchId,
+    cell: omasheets.core.CellRef,
+) -> Option<omasheets.core.Lineage> needs { EventStoreBackend } fails { StoreError } {
+    let doc: omasheets.core.Document = store.load_document(branch)?
+    doc.lineage(cell)
+}
+
+priv fn EventStore.base_event(
+    store: EventStore,
+    source: omasheets.core.BranchId,
+) -> omasheets.core.EventId needs { EventStoreBackend } fails { StoreError } {
+    let hex: str = source.to_hex()
+    let .Some(row) = EventStoreBackend.find_branch_by_id(store.path, hex)? else {
+        fail StoreError.UnknownBranch(hex)
+    }
+    let .Some(base_hex) = row.base_event else { fail StoreError.UnknownBranch(hex) }
+    match omasheets.core.EventId.parse(base_hex) {
+        .Some(id) => id
+        .None => fail StoreError.CorruptLog("bad base_event id $base_hex")
+    }
+}
+
+priv fn EventStore.events_since(
+    store: EventStore,
+    branch: omasheets.core.BranchId,
+    base: omasheets.core.EventId,
+) -> Vec<omasheets.core.Event> needs { EventStoreBackend } fails { StoreError } {
+    let chain: Vec<StoredEvent> = store.chain(branch)?
+    let pos: Option<u64> = .None
+    for i in 0..chain.len() {
+        if chain[i].event.id == base { pos = .Some(i); break }
+    }
+    let .Some(start) = pos else { fail StoreError.UnknownEvent(base) }
+    let count: u64 = chain.len() - (start + 1)
+    if count > MAX_MERGE_EVENTS { fail StoreError.TooManyEvents(count) }
+    let out: Vec<omasheets.core.Event> = Vec.with_capacity(count)
+    for i in (start + 1)..chain.len() {
+        out.push(chain[i].event.clone())
+    }
+    move out
+}
+
+priv fn EventStore.merge_bases(
+    mut store: EventStore,
+    source: omasheets.core.BranchId,
+    target: omasheets.core.BranchId,
+) -> (omasheets.core.EventId, omasheets.core.EventId) needs { EventStoreBackend } fails { StoreError } {
+    let fork: omasheets.core.EventId = store.base_event(source)?
+    let target_doc: omasheets.core.Document = store.load_document(target)?
+    let i: u64 = target_doc.merges.len()
+    while i > 0 {
+        i -= 1
+        if target_doc.merges[i].source == source {
+            return (target_doc.merges[i].source_head, target_doc.merges[i].recorded.event)
+        }
+    }
+    (fork, fork)
+}
+
+priv fn summarise_events(events: [omasheets.core.Event]) -> Vec<OperationSummary> {
+    let out: Vec<OperationSummary> = []
+    for ev in events {
+        if ev.operation is .CreateBranch { .. } { continue }
+        out.push(OperationSummary {
+            event: ev.id
+            actor: ev.actor.clone()
+            timestamp: ev.timestamp
+            operation: ev.operation.label()
+            touches: ev.operation.touches()
+        })
+    }
+    move out
+}
+
+priv fn conflicts_between(
+    source: [omasheets.core.Event],
+    target: [omasheets.core.Event],
+) -> Vec<omasheets.core.Touch> {
+    let s_set: Set<omasheets.core.Touch> = Set.new()
+    for ev in source {
+        for t in ev.operation.touches() {
+            if !(t is .Document) { let _ = s_set.insert(t) }
+        }
+    }
+    let t_set: Set<omasheets.core.Touch> = Set.new()
+    for ev in target {
+        for t in ev.operation.touches() {
+            if !(t is .Document) { let _ = t_set.insert(t) }
+        }
+    }
+    let out: Vec<omasheets.core.Touch> = []
+    for t in s_set.items_view() {
+        if t_set.contains(t) { out.push(t) }
+    }
+    out.sort()
+    move out
+}
+
+/// Semantic comparison of `source` against `target` since their last common point.
+pub fn EventStore.diff_branches(
+    mut store: EventStore,
+    source: omasheets.core.BranchId,
+    target: omasheets.core.BranchId,
+) -> BranchDiff needs { EventStoreBackend } fails { StoreError } {
+    let bases = store.merge_bases(source, target)?
+    let source_events: Vec<omasheets.core.Event> = store.events_since(source, bases.0)?
+    let target_events: Vec<omasheets.core.Event> = store.events_since(target, bases.1)?
+    let conflicts: Vec<omasheets.core.Touch> = conflicts_between(source_events.view_of(), target_events.view_of())
+    let source_doc: omasheets.core.Document = store.load_document(source)?
+    let target_doc: omasheets.core.Document = store.load_document(target)?
+    let watch_ids: Vec<omasheets.core.WatchId> = []
+    for wid in target_doc.watches.keys_view() { watch_ids.push(wid) }
+    watch_ids.sort()
+    let watched_changes: Vec<WatchedChange> = []
+    for wid in watch_ids {
+        if target_doc.watches.get_view(wid) is .Some(rec) {
+            let before: omasheets.core.CellValue = target_doc.value(rec.cell)
+            let after: omasheets.core.CellValue = source_doc.value(rec.cell)
+            if before != after {
+                watched_changes.push(WatchedChange {
+                    watch: wid
+                    name: rec.name.clone()
+                    cell: rec.cell
+                    before: move before
+                    after: move after
+                })
+            }
+        }
+    }
+    BranchDiff {
+        source: store.branch_name(source)?
+        target: store.branch_name(target)?
+        base: bases.0
+        source_operations: summarise_events(source_events.view_of())
+        target_operations: summarise_events(target_events.view_of())
+        watched_changes: move watched_changes
+        conflicts: move conflicts
+        source_checks: source_doc.check_results()
+    }
+}
+
+/// Prospective combined state without appending events or changing either branch.
+pub fn EventStore.preview_merge(
+    mut store: EventStore,
+    source: omasheets.core.BranchId,
+    target: omasheets.core.BranchId,
+) -> omasheets.core.Document needs { EventStoreBackend } fails { StoreError } {
+    let bases = store.merge_bases(source, target)?
+    let events: Vec<omasheets.core.Event> = store.events_since(source, bases.0)?
+    let candidate: omasheets.core.Document = store.load_document(target)?
+    for original in events {
+        if original.operation is .CreateBranch { .. } { continue }
+        let ev = omasheets.core.Event.new(
+            candidate.head,
+            candidate.branch,
+            original.actor,
+            original.timestamp,
+            original.operation.clone(),
+        )
+        try { candidate.apply(ev)? } catch { e => fail StoreError.Apply(e) }
+    }
+    move candidate
+}
+
+/// Replays `source` onto `target` with human-only merge gate, check gate, and conflict gate.
+pub fn EventStore.merge_branch(
+    mut store: EventStore,
+    source: omasheets.core.BranchId,
+    target: omasheets.core.BranchId,
+    approver: omasheets.core.Actor,
+    timestamp: i64,
+) -> MergeReport needs { EventStoreBackend } fails { StoreError } {
+    if approver.kind != .Human {
+        fail StoreError.Unauthorized("merge requires a human approver, not ${approver.kind.as_str()}")
+    }
+    let diff: BranchDiff = store.diff_branches(source, target)?
+    let failed_src: Vec<omasheets.core.CheckResult> = []
+    for res in diff.source_checks {
+        if res.severity == .Error && !res.passed { failed_src.push(res.clone()) }
+    }
+    if failed_src.len() > 0 { fail StoreError.ChecksFailed(move failed_src) }
+    if diff.conflicts.len() > 0 { fail StoreError.Conflicts(diff.conflicts.clone()) }
+    let since: Vec<omasheets.core.Event> = store.events_since(source, diff.base)?
+    let source_events: Vec<omasheets.core.Event> = []
+    for ev in since {
+        if !(ev.operation is .CreateBranch { .. }) { source_events.push(ev.clone()) }
+    }
+    if source_events.len() == 0 { fail StoreError.NothingToMerge }
+    let source_doc: omasheets.core.Document = store.load_document(source)?
+    let .Some(source_head) = source_doc.head else { fail StoreError.NothingToMerge }
+    let candidate: omasheets.core.Document = store.load_document(target)?
+    let replayed: Vec<omasheets.core.Event> = Vec.with_capacity(source_events.len())
+    let replayed_ids: Vec<omasheets.core.EventId> = Vec.with_capacity(source_events.len())
+    for original in source_events {
+        let ev = omasheets.core.Event.new(
+            candidate.head,
+            candidate.branch,
+            original.actor,
+            original.timestamp,
+            original.operation.clone(),
+        )
+        try { candidate.apply(ev)? } catch { e => fail StoreError.Apply(e) }
+        replayed_ids.push(ev.id)
+        replayed.push(move ev)
+    }
+    let failed_cand: Vec<omasheets.core.CheckResult> = []
+    for res in candidate.check_results() {
+        if res.severity == .Error && !res.passed { failed_cand.push(res.clone()) }
+    }
+    if failed_cand.len() > 0 { fail StoreError.ChecksFailed(move failed_cand) }
+    let record_ev = omasheets.core.Event.new(
+        candidate.head,
+        candidate.branch,
+        approver,
+        timestamp,
+        .RecordMerge {
+            source
+            source_head
+            replayed: replayed_ids.clone()
+        },
+    )
+    try { candidate.apply(record_ev)? } catch { e => fail StoreError.Apply(e) }
+    let all: Vec<omasheets.core.Event> = move replayed
+    all.push(record_ev.clone())
+    store.persist(target, all.view_of())?
+    let digest: str = candidate.digest()
+    store.documents.insert(target, move candidate)
+    let _ = store.load_reports.remove(target)
+    let _ = store.try_cache_snapshot(target, true)
+    MergeReport {
+        source: store.branch_name(source)?
+        target: store.branch_name(target)?
+        replayed: move replayed_ids
+        record: record_ev.id
+        digest: move digest
+    }
+}
+
+/// Verifies format metadata, event hashes, and full replay of every branch.
+pub fn EventStore.check_integrity(store: EventStore) -> bool needs { EventStoreBackend } fails { StoreError } {
+    let _ = EventStoreBackend.verify_and_migrate(store.path)?
+    let branches: Vec<BranchRow> = EventStoreBackend.list_branches(store.path)?
+    if branches.len() == 0 { return false }
+    for b in branches {
+        let .Some(bid) = omasheets.core.BranchId.parse(b.id) else {
+            fail StoreError.CorruptLog("invalid branch id ${b.id}")
+        }
+        let evs: Vec<omasheets.core.Event> = store.events(bid)?
+        if evs.len() == 0 { return false }
+        for ev in evs {
+            if !ev.verify() { return false }
+        }
+        let doc: omasheets.core.Document = try {
+            omasheets.core.Document.replay(evs.view_of())?
+        } catch {
+            e => fail StoreError.Apply(e)
+        }
+        if b.head is .Some(head_hex) {
+            let expected = doc.head.map { move h => h.to_hex() }
+            if expected != .Some(head_hex.clone()) { return false }
+        }
+    }
+    true
+}

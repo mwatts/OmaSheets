@@ -1,0 +1,10 @@
+/// Reusable pure-Blood spreadsheet reader (Blood port of calamine) over pkg/zip and pkg/xml.
+Package {
+    name: "calamine"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

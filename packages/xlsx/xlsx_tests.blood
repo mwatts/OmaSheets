@@ -1,0 +1,148 @@
+namespace omasheets.xlsx
+
+priv fn make_test_package(
+    dangling: [(str, str)],
+    defined_names: str,
+    extra_cells: str,
+    extra_rows: str,
+    chartsheet: bool,
+) -> Vec<u8> {
+    let chart_sheet_entry: str = if chartsheet {
+        "<sheet name=\"Chart\" sheetId=\"2\" r:id=\"rId2\"/>"
+    } else {
+        ""
+    }
+    let chart_rel: str = if chartsheet {
+        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet\" Target=\"chartsheets/sheet1.xml\"/>"
+    } else {
+        ""
+    }
+    let chart_override: str = if chartsheet {
+        "<Override PartName=\"/xl/chartsheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml\"/>"
+    } else {
+        ""
+    }
+    let dsheets = std.bytes.Bytes.new()
+    for d in dangling {
+        let dn = d.0
+        let did = d.1
+        dsheets.push_str("<sheet name=\"$dn\" sheetId=\"9\" state=\"veryHidden\" r:id=\"$did\"/>")
+    }
+    let ds_str: str = dsheets.to_str() ?? ""
+    let archive = zip.Archive.new()
+    let ct: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>$chart_override</Types>"
+    let root_rels: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    let wb: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/>$chart_sheet_entry$ds_str</sheets><definedNames>$defined_names</definedNames></workbook>"
+    let wb_rels: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>$chart_rel</Relationships>"
+    let chart_xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><chartsheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheetPr/><sheetViews><sheetView workbookViewId=\"0\"/></sheetViews></chartsheet>"
+    let sheet1: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"><v>2</v></c>$extra_cells</row><row r=\"2\"><c r=\"A2\"><v>3</v></c></row><row r=\"3\"><c r=\"A3\"><f>A1+A2</f><v>5</v></c></row>$extra_rows</sheetData></worksheet>"
+
+    let _ = try archive.put("[Content_Types].xml", std.bytes.of_str(ct).view_of(), .Deflated)
+    let _ = try archive.put("_rels/.rels", std.bytes.of_str(root_rels).view_of(), .Deflated)
+    let _ = try archive.put("xl/workbook.xml", std.bytes.of_str(wb).view_of(), .Deflated)
+    let _ = try archive.put("xl/_rels/workbook.xml.rels", std.bytes.of_str(wb_rels).view_of(), .Deflated)
+    let _ = try archive.put("xl/chartsheets/sheet1.xml", std.bytes.of_str(chart_xml).view_of(), .Deflated)
+    let _ = try archive.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet1).view_of(), .Deflated)
+    archive.to_bytes()
+}
+
+test "defined names keep sheet scope and xml entities" {
+    assert unescape_xml("&lt;&#65;&#x42;&bogus;&amp") == "<AB&bogus;&amp"
+    let xml = "<definedName name=\"Total\">Data!$$A$$3</definedName><definedName name=\"Total\" localSheetId=\"0\" hidden=\"1\">Data!$$A$$1</definedName><definedName name=\"Joined\" comment=\"a &amp; b\">Data!$$A$$1&amp;\"x\"</definedName><definedName name=\"Orphan\" localSheetId=\"7\">Data!$$A$$1</definedName><definedName name=\"Empty\"/>"
+    let bytes = make_test_package(
+        [],
+        xml,
+        "<c r=\"B1\"><f>Total*10</f><v>20</v></c><c r=\"C1\" t=\"str\"><f>Joined</f><v>2x</v></c>",
+        "",
+        false,
+    )
+    let imp = import_xlsx_bytes(bytes.view_of(), ImportLimits.default())?
+    assert imp.workbook.value(omasheets.calc.CellId.new(0, 0, 1)) == .Number(20.0)
+    assert imp.workbook.value(omasheets.calc.CellId.new(0, 0, 2)) == .Text("2x")
+    let p = imp.parity()
+    assert p.stored_values_matched == 3
+    assert p.stored_values_mismatched == 0
+    assert imp.sheets[0].rows == 3
+    assert imp.sheets[0].columns == 3
+}
+
+test "dangling sheets skipped in memory and reported" {
+    let bytes = make_test_package(
+        [("Module1", ""), ("Code", "rId7")],
+        "<definedName name=\"Total\">Data!$$A$$3</definedName>",
+        "",
+        "",
+        false,
+    )
+    let imp = import_xlsx_bytes(bytes.view_of(), ImportLimits.default())?
+    assert imp.sheets.len() == 1
+    assert imp.skipped_sheets.len() == 2
+    assert imp.skipped_sheets[0] == "Module1"
+    assert imp.skipped_sheets[1] == "Code"
+    assert imp.workbook.value(omasheets.calc.CellId.new(0, 2, 0)) == .Number(5.0)
+}
+
+test "chartsheets import as empty sheets" {
+    let bytes = make_test_package([], "", "", "", true)
+    let imp = import_xlsx_bytes(bytes.view_of(), ImportLimits.default())?
+    assert imp.sheets.len() == 2
+    assert imp.sheets[1].name == "Chart"
+    assert imp.parity().stored_values_matched == 1
+}
+
+test "shared formulas expand from anchor cell" {
+    let rows = "<row r=\"4\"><c r=\"A4\"><v>7</v></c><c r=\"B4\"><v>11</v></c></row><row r=\"5\"><c r=\"A5\"><f>A4*10</f><v>70</v></c><c r=\"B5\"><f t=\"shared\" ref=\"A5:B6\" si=\"0\">B4*2</f><v>22</v></c></row><row r=\"6\"><c r=\"A6\"><f t=\"shared\" si=\"0\"/><v>140</v></c><c r=\"B6\"><f t=\"shared\" si=\"0\"/><v>44</v></c></row>"
+    let bytes = make_test_package([], "", "", rows, false)
+    let imp = import_xlsx_bytes(bytes.view_of(), ImportLimits.default())?
+    assert imp.workbook.value(omasheets.calc.CellId.new(0, 4, 0)) == .Number(70.0)
+    assert imp.workbook.value(omasheets.calc.CellId.new(0, 4, 1)) == .Number(22.0)
+    assert imp.workbook.value(omasheets.calc.CellId.new(0, 5, 0)) == .Number(140.0)
+    assert imp.workbook.value(omasheets.calc.CellId.new(0, 5, 1)) == .Number(44.0)
+    assert imp.parity().formula_cells_loaded == 5
+    assert imp.parity().stored_values_matched == 5
+    assert imp.parity().stored_values_mismatched == 0
+}
+
+test "matrix database and reference index formulas match caches" {
+    let cells = "<c r=\"B1\"><f>MMULT(TRANSPOSE(A1:A2),A1:A2)</f><v>13</v></c><c r=\"C1\"><f>INDEX(TRANSPOSE({1,2,3;4,5,6}),3,2)</f><v>6</v></c><c r=\"D1\"><f>DAVERAGE({\"Kind\",\"Value\";\"A\",10;\"B\",50;\"A\",20},\"Value\",{\"Kind\";\"=A\"})</f><v>15</v></c><c r=\"E1\"><f>SUM(A1:INDEX(A1:A2,2))</f><v>5</v></c><c r=\"F1\"><f>MATCH(3,INDEX(A1:A2,0),0)</f><v>2</v></c>"
+    let bytes = make_test_package([], "", cells, "", false)
+    let imp = import_xlsx_bytes(bytes.view_of(), ImportLimits.default())?
+    let rep = imp.report()
+    assert rep.formula_cells_loaded == 6
+    assert rep.stored_values_matched == 6
+    assert rep.stored_values_mismatched == 0
+    let json_text: str = std.json.encode(rep)
+    assert json_text.contains("\"stored_values_matched\":6")
+}
+
+test "reference and syntax diagnostics report fixed classes" {
+    let cells = "<c r=\"B1\"><f>SUM(A1:2)</f><v>0</v></c><c r=\"C1\"><f>SUM(Data!A)</f><v>0</v></c><c r=\"D1\"><f>SUM(1;2)</f><v>3</v></c><c r=\"E1\"><f>1+1</f><v>9</v></c>"
+    let bytes = make_test_package([], "", cells, "", false)
+    let rep = import_xlsx_bytes(bytes.view_of(), ImportLimits.default())?.report()
+    assert rep.reference_failure_kinds.lookup("numeric_range_endpoint") == .Some(1)
+    assert rep.reference_failure_kinds.lookup("column_without_row") == .Some(1)
+    assert rep.syntax_failure_tokens.lookup("semicolon") == .Some(1)
+    assert rep.mismatch_value_kinds.lookup("number -> number") == .Some(1)
+}
+
+test "export xlsx round trips through importer with exact calc parity" {
+    let sheets: Vec<ExportSheet> = [
+        ExportSheet {
+            name: "Summary"
+            cells: [
+                ExportCell { row: 0, column: 0, value: .Number(12.0), formula: .None }
+                ExportCell { row: 1, column: 0, value: .Number(30.0), formula: .None }
+                ExportCell { row: 2, column: 0, value: .Number(42.0), formula: .Some("=SUM(A1:A2)") }
+                ExportCell { row: 0, column: 1, value: .Text("Total"), formula: .None }
+            ]
+        }
+    ]
+    let bytes = export_xlsx_bytes(sheets.view_of())?
+    let imp = import_xlsx_bytes(bytes.view_of(), ImportLimits.default())?
+    assert imp.sheets.len() == 1
+    assert imp.sheets[0].name == "Summary"
+    assert imp.workbook.value(omasheets.calc.CellId.new(0, 2, 0)) == .Number(42.0)
+    assert imp.workbook.value(omasheets.calc.CellId.new(0, 0, 1)) == .Text("Total")
+    assert imp.parity().stored_values_matched == 1
+    assert imp.parity().stored_values_mismatched == 0
+}

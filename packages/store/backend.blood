@@ -1,0 +1,817 @@
+namespace omasheets.store
+
+/// Storage backend capability for OmaSheets single-file event stores.
+pub service EventStoreBackend default EventStoreBackend.Bsqlite {
+    fn init_store(path: str, first_event: EventRow, main_branch: BranchRow) fails { StoreError }
+    fn verify_and_migrate(path: str) -> i64 fails { StoreError }
+    fn schema_version(path: str) -> i64 fails { StoreError }
+    fn list_branches(path: str) -> Vec<BranchRow> fails { StoreError }
+    fn find_branch_by_name(path: str, name: str) -> Option<BranchRow> fails { StoreError }
+    fn find_branch_by_id(path: str, id: str) -> Option<BranchRow> fails { StoreError }
+    fn event_seq(path: str, id: str, branch: str) -> Option<i64> fails { StoreError }
+    fn event_seq_any(path: str, id: str) -> Option<i64> fails { StoreError }
+    fn load_events_range(path: str, branch: str, after_seq: i64, through_seq: i64) -> Vec<StoredEventRow> fails { StoreError }
+    fn append_events_tx(path: str, branch_id: str, events: [EventRow], new_head: str) fails { StoreError }
+    fn create_branch_tx(path: str, branch: BranchRow, events: [EventRow]) fails { StoreError }
+    fn latest_snapshot(path: str, branch_id: str) -> Option<SnapshotRow> fails { StoreError }
+    fn max_snapshot_event_count(path: str, branch_id: str) -> u64 fails { StoreError }
+    fn save_snapshot_tx(path: str, snap: SnapshotRow) fails { StoreError }
+    fn checkpoint(path: str) fails { StoreError }
+    fn exec_sql(path: str, sql: str) fails { StoreError }
+    fn query_i64(path: str, sql: str) -> Option<i64> fails { StoreError }
+}
+
+// ---------------------------------------------------------------------------
+// bsqlite helpers
+// ---------------------------------------------------------------------------
+
+priv fn sql_err(e: bsqlite.Error) -> StoreError {
+    .Sqlite(bsqlite.error_text(e))
+}
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(s))
+}
+
+priv fn val_opt_text(opt: Option<str>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(s) => .Text(std.bytes.of_str(s))
+        .None => .Null
+    }
+}
+
+priv fn cell_str(row: bsqlite.OutRow, col: u64) -> str fails { StoreError } {
+    if col >= row.vals.len() { fail StoreError.CorruptLog("missing column $col") }
+    match row.vals[col] {
+        .Text(bs) => try { std.text.from_utf8(bs)? } catch { _ => fail StoreError.CorruptLog("invalid utf-8 in text column") }
+        .Int(n) => "$n"
+        _ => fail StoreError.CorruptLog("expected text column at $col")
+    }
+}
+
+priv fn cell_opt_str(row: bsqlite.OutRow, col: u64) -> Option<str> fails { StoreError } {
+    if col >= row.vals.len() { fail StoreError.CorruptLog("missing column $col") }
+    match row.vals[col] {
+        .Null => .None
+        .Text(bs) => {
+            let s: str = try { std.text.from_utf8(bs)? } catch { _ => fail StoreError.CorruptLog("invalid utf-8 in text column") }
+            .Some(move s)
+        }
+        _ => fail StoreError.CorruptLog("expected nullable text column at $col")
+    }
+}
+
+priv fn cell_i64(row: bsqlite.OutRow, col: u64) -> i64 fails { StoreError } {
+    if col >= row.vals.len() { fail StoreError.CorruptLog("missing column $col") }
+    match row.vals[col] {
+        .Int(n) => n
+        .Text(bs) => {
+            let s: str = try { std.text.from_utf8(bs)? } catch { _ => fail StoreError.CorruptLog("invalid integer text") }
+            let parsed: Option<i64> = try std.num.parse_i64(s)
+            match parsed {
+                .Some(n) => n
+                .None => fail StoreError.CorruptLog("invalid integer text")
+            }
+        }
+        _ => fail StoreError.CorruptLog("expected integer column at $col")
+    }
+}
+
+priv fn open_configured(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { StoreError } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail sql_err(e) }
+    let cfg: Result<bsqlite.Outcome, bsqlite.Error> = try db.exec(
+        "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;\nPRAGMA foreign_keys = ON;",
+    )
+    if cfg is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail sql_err(e)
+    }
+    move db
+}
+
+priv fn insert_event_row(mut db: bsqlite.Database, row: EventRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: [bsqlite.OwnedVal; 7] = [
+        val_text(row.id),
+        val_opt_text(row.parent),
+        val_text(row.branch),
+        val_text(row.actor_kind),
+        val_text(row.actor_id),
+        .Int(row.timestamp),
+        val_text(row.canonical),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO events (id, parent, branch, actor_kind, actor_id, timestamp, canonical) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params,
+    )?
+}
+
+priv fn read_schema_ver(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let rows = try {
+        db.query("SELECT value FROM meta WHERE key = 'schema_version'")?
+    } catch {
+        e => fail sql_err(e)
+    }
+    if rows.is_empty() { fail StoreError.UnsupportedSchema(-1) }
+    let .Some(r) = rows.get(0) else { fail StoreError.UnsupportedSchema(-1) }
+    let text: str = cell_str(r.to_owned(), 0)?
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    match parsed {
+        .Some(v) => v
+        .None => fail StoreError.UnsupportedSchema(-1)
+    }
+}
+
+priv fn read_format_marker(mut db: bsqlite.Database) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let rows = try {
+        db.query("SELECT value FROM meta WHERE key = 'format'")?
+    } catch {
+        e => fail sql_err(e)
+    }
+    if rows.is_empty() { return .None }
+    let .Some(r) = rows.get(0) else { return .None }
+    .Some(cell_str(r.to_owned(), 0)?)
+}
+
+priv fn decode_branch_row(r: bsqlite.OutRow) -> BranchRow fails { StoreError } {
+    BranchRow {
+        id: cell_str(r, 0)?
+        name: cell_str(r, 1)?
+        parent: cell_opt_str(r, 2)?
+        base_event: cell_opt_str(r, 3)?
+        head: cell_opt_str(r, 4)?
+    }
+}
+
+priv fn acquire_store_lock(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let lock_path: str = "$path.lock"
+    std.sys.Fs.lock_path_within(lock_path, std.time.millis(5000), .Exclusive) catch {
+        e => fail StoreError.Sqlite("could not acquire store lock $lock_path: ${std.text.show(e)}")
+    }
+}
+
+priv fn bsqlite_init_store(
+    path: str,
+    first_event: EventRow,
+    main_branch: BranchRow,
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let lock = acquire_store_lock(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch {
+        e => fail StoreError.Sqlite(std.text.show(e))
+    }
+    if exists {
+        fail StoreError.CorruptLog("refusing to replace existing file $path")
+    }
+    let db = open_configured(path)?
+    defer bsqlite.Database.close(move db)
+    let schema_sql: str =
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\nCREATE TABLE events (\n    seq INTEGER PRIMARY KEY,\n    id TEXT NOT NULL UNIQUE,\n    parent TEXT,\n    branch TEXT NOT NULL,\n    actor_kind TEXT NOT NULL,\n    actor_id TEXT NOT NULL,\n    timestamp INTEGER NOT NULL,\n    canonical TEXT NOT NULL\n);\nCREATE INDEX events_branch_seq ON events (branch, seq);\nCREATE TABLE branches (\n    id TEXT PRIMARY KEY,\n    name TEXT NOT NULL UNIQUE,\n    parent TEXT,\n    base_event TEXT,\n    head TEXT\n);\nCREATE TABLE snapshots (\n    branch TEXT NOT NULL,\n    seq INTEGER NOT NULL,\n    head TEXT NOT NULL,\n    event_count INTEGER NOT NULL,\n    digest TEXT NOT NULL,\n    payload TEXT NOT NULL,\n    PRIMARY KEY (branch, seq)\n);"
+    let _ = try { db.exec(schema_sql)? } catch { e => fail sql_err(e) }
+    let _ = try {
+        db.transaction_immediate { mut tx =>
+            let meta_params: [bsqlite.OwnedVal; 2] = [val_text("$SCHEMA_VERSION"), val_text(FORMAT_MARKER)]
+            let _ = tx.exec_params(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1), ('format', ?2)",
+                meta_params,
+            )?
+            insert_event_row(mut tx, first_event)?
+            let b_params: [bsqlite.OwnedVal; 3] = [
+                val_text(main_branch.id),
+                val_text(main_branch.name),
+                val_opt_text(main_branch.head),
+            ]
+            let _ = tx.exec_params(
+                "INSERT INTO branches (id, name, parent, base_event, head) VALUES (?1, ?2, NULL, NULL, ?3)",
+                b_params,
+            )?
+        }?
+    } catch {
+        e => fail sql_err(e)
+    }
+}
+
+priv fn bsqlite_verify_and_migrate(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
+        _ => fail StoreError.NotADocumentStore(path.clone())
+    }
+    if st.kind != .File {
+        fail StoreError.NotADocumentStore(path.clone())
+    }
+    let lock = acquire_store_lock(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let db = open_configured(path)?
+    defer bsqlite.Database.close(move db)
+    let meta_rows = try {
+        db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'")?
+    } catch {
+        e => fail sql_err(e)
+    }
+    let has_meta: bool = match meta_rows.get(0) {
+        .Some(r) => cell_i64(r.to_owned(), 0)? > 0
+        .None => false
+    }
+    if !has_meta {
+        fail StoreError.NotADocumentStore(path.clone())
+    }
+    let version: i64 = (try read_schema_ver(mut db)).ok() ?? 0
+    while version < SCHEMA_VERSION {
+        if version == 0 {
+            let mig_sql: str =
+                "CREATE INDEX IF NOT EXISTS events_branch_seq ON events (branch, seq);\nINSERT OR REPLACE INTO meta (key, value) VALUES ('format', '$FORMAT_MARKER');\nINSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '$SCHEMA_VERSION');"
+            let _ = try { db.exec(mig_sql)? } catch { e => fail sql_err(e) }
+        } else {
+            fail StoreError.UnsupportedSchema(version)
+        }
+        version += 1
+    }
+    if version > SCHEMA_VERSION {
+        fail StoreError.UnsupportedSchema(version)
+    }
+    let found: Option<str> = read_format_marker(mut db)?
+    match found {
+        .Some(marker) if marker == FORMAT_MARKER => version
+        other => fail StoreError.WrongFormat { path: path.clone(), found: move other }
+    }
+}
+
+/// Pure-Blood SQLite 3 backend layer powered by `pkg/bsqlite` with `linear` `std.sys.Fs.Lock` write serialization.
+pub layer EventStoreBackend.Bsqlite: EventStoreBackend needs { std.sys.Fs, std.sys.Clock } {
+    fn init_store(path: str, first_event: EventRow, main_branch: BranchRow) fails { StoreError } {
+        bsqlite_init_store(path, first_event, main_branch)?
+    }
+
+    fn verify_and_migrate(path: str) -> i64 fails { StoreError } {
+        bsqlite_verify_and_migrate(path)?
+    }
+
+    fn schema_version(path: str) -> i64 fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        read_schema_ver(mut db)?
+    }
+
+    fn list_branches(path: str) -> Vec<BranchRow> fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let rows = try {
+            db.query("SELECT id, name, parent, base_event, head FROM branches ORDER BY rowid")?
+        } catch {
+            e => fail sql_err(e)
+        }
+        let out: Vec<BranchRow> = Vec.with_capacity(rows.len())
+        for i in 0..rows.len() {
+            if rows.get(i) is .Some(r) {
+                out.push(decode_branch_row(r.to_owned())?)
+            }
+        }
+        move out
+    }
+
+    fn find_branch_by_name(path: str, name: str) -> Option<BranchRow> fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let params: [bsqlite.OwnedVal; 1] = [val_text(name)]
+        let rows = try {
+            db.query_params("SELECT id, name, parent, base_event, head FROM branches WHERE name = ?1", params)?
+        } catch {
+            e => fail sql_err(e)
+        }
+        match rows.get(0) {
+            .Some(r) => .Some(decode_branch_row(r.to_owned())?)
+            .None => .None
+        }
+    }
+
+    fn find_branch_by_id(path: str, id: str) -> Option<BranchRow> fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let params: [bsqlite.OwnedVal; 1] = [val_text(id)]
+        let rows = try {
+            db.query_params("SELECT id, name, parent, base_event, head FROM branches WHERE id = ?1", params)?
+        } catch {
+            e => fail sql_err(e)
+        }
+        match rows.get(0) {
+            .Some(r) => .Some(decode_branch_row(r.to_owned())?)
+            .None => .None
+        }
+    }
+
+    fn event_seq(path: str, id: str, branch: str) -> Option<i64> fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let params: [bsqlite.OwnedVal; 2] = [val_text(id), val_text(branch)]
+        let rows = try {
+            db.query_params("SELECT seq FROM events WHERE id = ?1 AND branch = ?2", params)?
+        } catch {
+            e => fail sql_err(e)
+        }
+        match rows.get(0) {
+            .Some(r) => .Some(cell_i64(r.to_owned(), 0)?)
+            .None => .None
+        }
+    }
+
+    fn event_seq_any(path: str, id: str) -> Option<i64> fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let params: [bsqlite.OwnedVal; 1] = [val_text(id)]
+        let rows = try {
+            db.query_params("SELECT seq FROM events WHERE id = ?1", params)?
+        } catch {
+            e => fail sql_err(e)
+        }
+        match rows.get(0) {
+            .Some(r) => .Some(cell_i64(r.to_owned(), 0)?)
+            .None => .None
+        }
+    }
+
+    fn load_events_range(path: str, branch: str, after_seq: i64, through_seq: i64) -> Vec<StoredEventRow> fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let params: [bsqlite.OwnedVal; 3] = [val_text(branch), .Int(after_seq), .Int(through_seq)]
+        let rows = try {
+            db.query_params(
+                "SELECT seq, canonical FROM events WHERE branch = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
+                params,
+            )?
+        } catch {
+            e => fail sql_err(e)
+        }
+        let out: Vec<StoredEventRow> = Vec.with_capacity(rows.len())
+        for i in 0..rows.len() {
+            if rows.get(i) is .Some(r) {
+                let owned = r.to_owned()
+                let seq: i64 = cell_i64(owned, 0)?
+                let canonical: str = cell_str(owned, 1)?
+                out.push(StoredEventRow { seq, canonical: move canonical })
+            }
+        }
+        move out
+    }
+
+    fn append_events_tx(path: str, branch_id: str, events: [EventRow], new_head: str) fails { StoreError } {
+        let lock = acquire_store_lock(path)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let changed: i64 = try {
+            db.transaction_immediate { mut tx =>
+                for ev in events {
+                    insert_event_row(mut tx, ev)?
+                }
+                let params: [bsqlite.OwnedVal; 2] = [val_text(new_head), val_text(branch_id)]
+                tx.exec_params("UPDATE branches SET head = ?1 WHERE id = ?2", params)?
+            }?
+        } catch {
+            e => fail sql_err(e)
+        }
+        if changed != 1 {
+            fail StoreError.UnknownBranch(branch_id.clone())
+        }
+    }
+
+    fn create_branch_tx(path: str, branch: BranchRow, events: [EventRow]) fails { StoreError } {
+        let lock = acquire_store_lock(path)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = try {
+            db.transaction_immediate { mut tx =>
+                for ev in events {
+                    insert_event_row(mut tx, ev)?
+                }
+                let params: [bsqlite.OwnedVal; 5] = [
+                    val_text(branch.id),
+                    val_text(branch.name),
+                    val_opt_text(branch.parent),
+                    val_opt_text(branch.base_event),
+                    val_opt_text(branch.head),
+                ]
+                let _ = tx.exec_params(
+                    "INSERT INTO branches (id, name, parent, base_event, head) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params,
+                )?
+            }?
+        } catch {
+            e => fail sql_err(e)
+        }
+    }
+
+    fn latest_snapshot(path: str, branch_id: str) -> Option<SnapshotRow> fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let params: [bsqlite.OwnedVal; 1] = [val_text(branch_id)]
+        let rows = try {
+            db.query_params(
+                "SELECT seq, head, event_count, digest, payload FROM snapshots WHERE branch = ?1 ORDER BY seq DESC LIMIT 1",
+                params,
+            )?
+        } catch {
+            e => fail sql_err(e)
+        }
+        match rows.get(0) {
+            .Some(r) => {
+                let owned = r.to_owned()
+                .Some(SnapshotRow {
+                    branch: branch_id.clone()
+                    seq: cell_i64(owned, 0)?
+                    head: cell_str(owned, 1)?
+                    event_count: cell_i64(owned, 2)?
+                    digest: cell_str(owned, 3)?
+                    payload: cell_str(owned, 4)?
+                })
+            }
+            .None => .None
+        }
+    }
+
+    fn max_snapshot_event_count(path: str, branch_id: str) -> u64 fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let params: [bsqlite.OwnedVal; 1] = [val_text(branch_id)]
+        let rows = try {
+            db.query_params(
+                "SELECT COALESCE(MAX(event_count), 0) FROM snapshots WHERE branch = ?1",
+                params,
+            )?
+        } catch {
+            e => fail sql_err(e)
+        }
+        match rows.get(0) {
+            .Some(r) => {
+                let v: i64 = cell_i64(r.to_owned(), 0)?
+                if v > 0 { v.to_u64() } else { 0 }
+            }
+            .None => 0
+        }
+    }
+
+    fn save_snapshot_tx(path: str, snap: SnapshotRow) fails { StoreError } {
+        let lock = acquire_store_lock(path)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = try {
+            db.transaction_immediate { mut tx =>
+                let ins: [bsqlite.OwnedVal; 6] = [
+                    val_text(snap.branch),
+                    .Int(snap.seq),
+                    val_text(snap.head),
+                    .Int(snap.event_count),
+                    val_text(snap.digest),
+                    val_text(snap.payload),
+                ]
+                let _ = tx.exec_params(
+                    "INSERT OR REPLACE INTO snapshots (branch, seq, head, event_count, digest, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    ins,
+                )?
+                let del: [bsqlite.OwnedVal; 2] = [val_text(snap.branch), .Int(snap.seq)]
+                let _ = tx.exec_params("DELETE FROM snapshots WHERE branch = ?1 AND seq < ?2", del)?
+            }?
+        } catch {
+            e => fail sql_err(e)
+        }
+    }
+
+    fn checkpoint(path: str) fails { StoreError } {
+        let lock = acquire_store_lock(path)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = try { db.exec("PRAGMA wal_checkpoint(TRUNCATE);")? } catch { e => fail sql_err(e) }
+    }
+
+    fn exec_sql(path: str, sql: str) fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = try { db.exec(sql)? } catch { e => fail sql_err(e) }
+    }
+
+    fn query_i64(path: str, sql: str) -> Option<i64> fails { StoreError } {
+        let db = open_configured(path)?
+        defer bsqlite.Database.close(move db)
+        let rows = try { db.query(sql)? } catch { e => fail sql_err(e) }
+        match rows.get(0) {
+            .Some(r) => .Some(cell_i64(r.to_owned(), 0)?)
+            .None => .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-memory EventStoreBackend layer (zero filesystem / SQLite I/O for fast tests)
+// ---------------------------------------------------------------------------
+
+priv struct MemEventRecord {
+    seq: i64
+    id: str
+    branch: str
+    canonical: str
+}
+
+priv struct MemStore {
+    schema_version: i64
+    next_seq: i64
+    branches: Vec<BranchRow>
+    events: Vec<MemEventRecord>
+    snapshots: Vec<SnapshotRow>
+}
+
+priv struct MemBackendState {
+    stores: Map<str, MemStore>
+}
+
+priv fn MemBackendState.empty() -> MemBackendState {
+    MemBackendState { stores: Map.new() }
+}
+
+priv fn mem_store_or_missing(state: MemBackendState, path: str) -> view MemStore fails { StoreError } {
+    match state.stores.get_view(path) {
+        .Some(st) => st
+        .None => fail StoreError.NotADocumentStore("memory store not found at $path")
+    }
+}
+
+priv fn mem_take_store(mut state: MemBackendState, path: str) -> MemStore fails { StoreError } {
+    match state.stores.remove(path) {
+        .Some(st) => move st
+        .None => fail StoreError.NotADocumentStore("memory store not found at $path")
+    }
+}
+
+/// Pure in-memory `EventStoreBackend` layer for zero-disk deterministic tests.
+pub layer EventStoreBackend.Memory: EventStoreBackend {
+    let state: Shared<Mutex<MemBackendState>> = Shared.new_mutex(MemBackendState.empty())
+
+    fn init_store(path: str, first_event: EventRow, main_branch: BranchRow) fails { StoreError } {
+        let res: Result<(), StoreError> = state.with_mutex { mut s =>
+            if s.stores.contains(path) {
+                return .Err(StoreError.Sqlite("store already exists at $path"))
+            }
+            let first = MemEventRecord {
+                seq: 1
+                id: first_event.id.clone()
+                branch: first_event.branch.clone()
+                canonical: first_event.canonical.clone()
+            }
+            let ms = MemStore {
+                schema_version: SCHEMA_VERSION
+                next_seq: 2
+                branches: [main_branch.clone()]
+                events: [move first]
+                snapshots: []
+            }
+            s.stores.insert(path.clone(), move ms)
+            .Ok(())
+        }
+        match move res { .Ok(_) => (), .Err(e) => fail e }
+    }
+
+    fn verify_and_migrate(path: str) -> i64 fails { StoreError } {
+        let res: Result<i64, StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_store_or_missing(s, path)?
+                if st.schema_version > SCHEMA_VERSION {
+                    fail StoreError.UnsupportedSchema(st.schema_version)
+                }
+                st.schema_version
+            }
+        }
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn schema_version(path: str) -> i64 fails { StoreError } {
+        let res: Result<i64, StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_store_or_missing(s, path)?
+                st.schema_version
+            }
+        }
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn list_branches(path: str) -> Vec<BranchRow> fails { StoreError } {
+        let res: Result<Vec<BranchRow>, StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_store_or_missing(s, path)?
+                let out: Vec<BranchRow> = Vec.with_capacity(st.branches.len())
+                for b in st.branches { out.push(b.clone()) }
+                move out
+            }
+        }
+        match move res { .Ok(v) => move v, .Err(e) => fail e }
+    }
+
+    fn find_branch_by_name(path: str, name: str) -> Option<BranchRow> fails { StoreError } {
+        let res: Result<Option<BranchRow>, StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_store_or_missing(s, path)?
+                let found: Option<BranchRow> = for b in st.branches {
+                    if b.name == name { break .Some(b.clone()) }
+                } else { .None }
+                move found
+            }
+        }
+        match move res { .Ok(v) => move v, .Err(e) => fail e }
+    }
+
+    fn find_branch_by_id(path: str, id: str) -> Option<BranchRow> fails { StoreError } {
+        let res: Result<Option<BranchRow>, StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_store_or_missing(s, path)?
+                let found: Option<BranchRow> = for b in st.branches {
+                    if b.id == id { break .Some(b.clone()) }
+                } else { .None }
+                move found
+            }
+        }
+        match move res { .Ok(v) => move v, .Err(e) => fail e }
+    }
+
+    fn event_seq(path: str, id: str, branch: str) -> Option<i64> fails { StoreError } {
+        let res: Result<Option<i64>, StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_store_or_missing(s, path)?
+                for ev in st.events {
+                    if ev.id == id && ev.branch == branch { break .Some(ev.seq) }
+                } else { .None }
+            }
+        }
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn event_seq_any(path: str, id: str) -> Option<i64> fails { StoreError } {
+        let res: Result<Option<i64>, StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_store_or_missing(s, path)?
+                for ev in st.events {
+                    if ev.id == id { break .Some(ev.seq) }
+                } else { .None }
+            }
+        }
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn load_events_range(path: str, branch: str, after_seq: i64, through_seq: i64) -> Vec<StoredEventRow> fails { StoreError } {
+        let res: Result<Vec<StoredEventRow>, StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_store_or_missing(s, path)?
+                let out: Vec<StoredEventRow> = []
+                for ev in st.events {
+                    if ev.branch == branch && ev.seq > after_seq && ev.seq <= through_seq {
+                        out.push(StoredEventRow { seq: ev.seq, canonical: ev.canonical.clone() })
+                    }
+                }
+                move out
+            }
+        }
+        match move res { .Ok(v) => move v, .Err(e) => fail e }
+    }
+
+    fn append_events_tx(path: str, branch_id: str, events: [EventRow], new_head: str) fails { StoreError } {
+        let res: Result<(), StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_take_store(mut s, path)?
+                let found: bool = for i in 0..st.branches.len() {
+                    if st.branches[i].id == branch_id { break true }
+                } else { false }
+                if !found {
+                    s.stores.insert(path.clone(), move st)
+                    fail StoreError.UnknownBranch(branch_id.clone())
+                }
+                for ev in events {
+                    let seq: i64 = st.next_seq
+                    st.next_seq += 1
+                    st.events.push(MemEventRecord {
+                        seq
+                        id: ev.id.clone()
+                        branch: ev.branch.clone()
+                        canonical: ev.canonical.clone()
+                    })
+                }
+                for i in 0..st.branches.len() {
+                    if st.branches[i].id == branch_id {
+                        let prev = st.branches[i].clone()
+                        st.branches[i] = BranchRow {
+                            id: prev.id
+                            name: prev.name
+                            parent: prev.parent
+                            base_event: prev.base_event
+                            head: .Some(new_head.clone())
+                        }
+                        break
+                    }
+                }
+                s.stores.insert(path.clone(), move st)
+            }
+        }
+        match move res { .Ok(_) => (), .Err(e) => fail e }
+    }
+
+    fn create_branch_tx(path: str, branch: BranchRow, events: [EventRow]) fails { StoreError } {
+        let res: Result<(), StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_take_store(mut s, path)?
+                for b in st.branches {
+                    if b.name == branch.name {
+                        s.stores.insert(path.clone(), move st)
+                        fail StoreError.DuplicateBranch(branch.name.clone())
+                    }
+                }
+                st.branches.push(branch.clone())
+                for ev in events {
+                    let seq: i64 = st.next_seq
+                    st.next_seq += 1
+                    st.events.push(MemEventRecord {
+                        seq
+                        id: ev.id.clone()
+                        branch: ev.branch.clone()
+                        canonical: ev.canonical.clone()
+                    })
+                }
+                s.stores.insert(path.clone(), move st)
+            }
+        }
+        match move res { .Ok(_) => (), .Err(e) => fail e }
+    }
+
+    fn latest_snapshot(path: str, branch_id: str) -> Option<SnapshotRow> fails { StoreError } {
+        let res: Result<Option<SnapshotRow>, StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_store_or_missing(s, path)?
+                let best: Option<SnapshotRow> = .None
+                for sn in st.snapshots {
+                    if sn.branch == branch_id {
+                        let take: bool = match best {
+                            .None => true
+                            .Some(prev) => sn.seq > prev.seq
+                        }
+                        if take { best = .Some(sn.clone()) }
+                    }
+                }
+                move best
+            }
+        }
+        match move res { .Ok(v) => move v, .Err(e) => fail e }
+    }
+
+    fn max_snapshot_event_count(path: str, branch_id: str) -> u64 fails { StoreError } {
+        let res: Result<u64, StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_store_or_missing(s, path)?
+                let best: i64 = 0
+                for sn in st.snapshots {
+                    if sn.branch == branch_id && sn.event_count > best {
+                        best = sn.event_count
+                    }
+                }
+                if best > 0 { best.to_u64() } else { 0 }
+            }
+        }
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn save_snapshot_tx(path: str, snap: SnapshotRow) fails { StoreError } {
+        let res: Result<(), StoreError> = state.with_mutex { mut s =>
+            try {
+                let st = mem_take_store(mut s, path)?
+                let kept: Vec<SnapshotRow> = []
+                for sn in st.snapshots {
+                    if !(sn.branch == snap.branch && sn.seq <= snap.seq) {
+                        kept.push(sn.clone())
+                    }
+                }
+                kept.push(snap.clone())
+                st.snapshots = move kept
+                s.stores.insert(path.clone(), move st)
+            }
+        }
+        match move res { .Ok(_) => (), .Err(e) => fail e }
+    }
+
+    fn checkpoint(path: str) fails { StoreError } {
+        let res: Result<(), StoreError> = state.with_mutex { mut s =>
+            try { let _ = mem_store_or_missing(s, path)? }
+        }
+        match move res { .Ok(_) => (), .Err(e) => fail e }
+    }
+
+    fn exec_sql(path: str, _sql: str) fails { StoreError } {
+        let res: Result<(), StoreError> = state.with_mutex { mut s =>
+            try { let _ = mem_store_or_missing(s, path)? }
+        }
+        match move res { .Ok(_) => (), .Err(e) => fail e }
+    }
+
+    fn query_i64(path: str, _sql: str) -> Option<i64> fails { StoreError } {
+        let res: Result<Option<i64>, StoreError> = state.with_mutex { mut s =>
+            try {
+                let _ = mem_store_or_missing(s, path)?
+                .None
+            }
+        }
+        match move res { .Ok(v) => v, .Err(e) => fail e }
+    }
+}

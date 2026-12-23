@@ -1,0 +1,197 @@
+namespace omasheets.store
+
+// Command-line primitives over a single `.omasheets` store: `replay`,
+// `check`, `branch`, `diff` and `merge`. Every mutation is attributed to a
+// human actor named on the command line.
+
+priv const USAGE: str =
+    "usage:\n  omasheets-store replay FILE [--branch NAME]\n  omasheets-store check FILE [--branch NAME]\n  omasheets-store branch FILE NAME --from BRANCH --actor NAME\n  omasheets-store diff FILE SOURCE [--target NAME]\n  omasheets-store merge FILE SOURCE [--target NAME] --approved-by NAME"
+
+priv struct CliError {
+    pub msg: str
+}
+
+priv fn flag_value(args: [str], flag: str) -> Option<str> fails { CliError } {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1 < args.len() {
+                return .Some(args[i + 1].clone())
+            }
+            fail CliError { msg: "$flag needs a value" }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn check_flags(args: [str], allowed: [str]) fails { CliError } {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg.starts_with("--") {
+            let ok: bool = for a in allowed {
+                if a == arg { break true }
+            } else { false }
+            if !ok { fail CliError { msg: USAGE } }
+            i += 2
+        } else {
+            fail CliError { msg: USAGE }
+        }
+    }
+}
+
+priv fn parse_human(name_opt: Option<str>) -> omasheets.core.Actor fails { CliError } {
+    let .Some(name) = name_opt else { fail CliError { msg: USAGE } }
+    if name.trim().is_empty() || omasheets.core.char_count(name) > omasheets.core.MAX_ACTOR_ID_CHARS {
+        fail CliError { msg: "actor names must be 1-128 characters" }
+    }
+    omasheets.core.Actor.new(.Human, name)
+}
+
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } fails { CliError } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1)
+    buf.push_str(text)
+    buf.push_byte(10)
+    try { std.sys.Stdio.write_out_no_sigpipe(buf.view_of())? } catch {
+        e => fail CliError { msg: std.text.show(e) }
+    }
+}
+
+priv fn pretty_json<T: std.Json>(val: T) -> str fails { CliError } {
+    let compact: str = std.json.encode(val)
+    try { std.json.format_pretty(compact)? } catch {
+        e => fail CliError { msg: e.format() }
+    }
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+priv fn resolve_branch(
+    store: EventStore,
+    name: Option<str>,
+) -> omasheets.core.BranchId needs { EventStoreBackend } fails { CliError } {
+    let target: str = name ?? "main"
+    try { store.branch_id(target)? } catch {
+        e => fail CliError { msg: e.message() }
+    }
+}
+
+priv fn slice_tail(args: [str], from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if from < args.len() {
+        for i in from..args.len() { out.push(args[i].clone()) }
+    }
+    move out
+}
+
+priv fn run_cli(args: [str]) -> bool needs { EventStoreBackend, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    if args.len() < 2 { fail CliError { msg: USAGE } }
+    let cmd: str = args[0]
+    let file: str = args[1]
+    let rest: Vec<str> = slice_tail(args, 2)
+    let store: EventStore = try { EventStore.open(file)? } catch {
+        e => fail CliError { msg: e.message() }
+    }
+    defer EventStore.close_quiet(move store)
+    if cmd == "replay" {
+        let allowed: [str; 1] = ["--branch"]
+        check_flags(rest.view_of(), allowed)?
+        let branch = resolve_branch(store, flag_value(rest.view_of(), "--branch")?)?
+        store.evict()
+        let _ = try { store.load_document(branch)? } catch { e => fail CliError { msg: e.message() } }
+        let .Some(report) = store.load_report(branch) else {
+            fail CliError { msg: "missing load report" }
+        }
+        write_stdout_line(pretty_json(report)?)?
+        return true
+    }
+    if cmd == "check" {
+        let allowed: [str; 1] = ["--branch"]
+        check_flags(rest.view_of(), allowed)?
+        let branch = resolve_branch(store, flag_value(rest.view_of(), "--branch")?)?
+        let results = try { store.check(branch)? } catch { e => fail CliError { msg: e.message() } }
+        write_stdout_line(pretty_json(results)?)?
+        for r in results {
+            if r.severity == .Error && !r.passed { return false }
+        }
+        return true
+    }
+    if cmd == "branch" {
+        if rest.len() == 0 || rest[0].starts_with("--") { fail CliError { msg: USAGE } }
+        let name: str = rest[0]
+        let flags: Vec<str> = slice_tail(rest.view_of(), 1)
+        let allowed: [str; 2] = ["--from", "--actor"]
+        check_flags(flags.view_of(), allowed)?
+        let from = resolve_branch(store, flag_value(flags.view_of(), "--from")?)?
+        let actor = parse_human(flag_value(flags.view_of(), "--actor")?)?
+        let branch = try {
+            store.create_branch(from, name, actor, wall_ms())?
+        } catch {
+            e => fail CliError { msg: e.message() }
+        }
+        let id_hex: str = branch.to_hex()
+        write_stdout_line("{\"branch\": \"$name\", \"id\": \"$id_hex\"}")?
+        return true
+    }
+    if cmd == "diff" {
+        if rest.len() == 0 || rest[0].starts_with("--") { fail CliError { msg: USAGE } }
+        let source_name: str = rest[0]
+        let flags: Vec<str> = slice_tail(rest.view_of(), 1)
+        let allowed: [str; 1] = ["--target"]
+        check_flags(flags.view_of(), allowed)?
+        let source = resolve_branch(store, .Some(source_name.clone()))?
+        let target = resolve_branch(store, flag_value(flags.view_of(), "--target")?)?
+        let diff = try { store.diff_branches(source, target)? } catch { e => fail CliError { msg: e.message() } }
+        write_stdout_line(pretty_json(diff)?)?
+        return true
+    }
+    if cmd == "merge" {
+        if rest.len() == 0 || rest[0].starts_with("--") { fail CliError { msg: USAGE } }
+        let source_name: str = rest[0]
+        let flags: Vec<str> = slice_tail(rest.view_of(), 1)
+        let allowed: [str; 2] = ["--target", "--approved-by"]
+        check_flags(flags.view_of(), allowed)?
+        let source = resolve_branch(store, .Some(source_name.clone()))?
+        let target = resolve_branch(store, flag_value(flags.view_of(), "--target")?)?
+        let approver = parse_human(flag_value(flags.view_of(), "--approved-by")?)?
+        let merge_res: Result<MergeReport, StoreError> = try store.merge_branch(source, target, approver, wall_ms())
+        match merge_res {
+            .Ok(report) => {
+                write_stdout_line(pretty_json(report)?)?
+                return true
+            }
+            .Err(.ChecksFailed(results)) => {
+                write_stdout_line(pretty_json(results)?)?
+                fail CliError { msg: "merge refused: error-severity checks failed on the source branch" }
+            }
+            .Err(.Conflicts(touches)) => {
+                write_stdout_line(pretty_json(touches)?)?
+                fail CliError { msg: "merge refused: conflicting objects need explicit resolution" }
+            }
+            .Err(err) => fail CliError { msg: err.message() }
+        }
+    }
+    fail CliError { msg: USAGE }
+}
+
+/// Runs the `omasheets-store` CLI with explicit arguments; returns process exit code.
+pub fn store_cli_main(args: [str]) -> u8 needs { EventStoreBackend, std.sys.Clock, std.sys.Stdio } {
+    try {
+        if run_cli(args)? { 0 } else { 2 }
+    } catch {
+        CliError { msg } => {
+            std.sys.Stdio.eprintln("omasheets-store: $msg")
+            1
+        }
+    }
+}
+
+/// Runs the `omasheets-store` CLI using the `EventStoreBackend.Bsqlite` layer.
+pub fn run_store_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    provide { EventStoreBackend.Bsqlite } {
+        store_cli_main(args)
+    }
+}

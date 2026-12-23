@@ -1,0 +1,1176 @@
+/// Pure-Blood `.xlsx` workbook and worksheet reader over `pkg/zip` and `pkg/xml`.
+namespace calamine
+
+/// Sheet kind determined from `xl/_rels/workbook.xml.rels` relationship type.
+@derive(Copy, Eq, Hash, Show)
+pub enum SheetKind {
+    Worksheet
+    ChartSheet
+    DialogSheet
+    MacroSheet
+}
+
+/// Metadata for a single sheet declared in `xl/workbook.xml`.
+@derive(Eq, Show)
+pub struct SheetMeta {
+    pub name: str
+    pub sheet_id: u32
+    pub rel_id: str
+    pub target: str
+    pub kind: SheetKind
+}
+
+@derive(Copy, Eq, Show)
+priv enum CellFormat {
+    Other
+    DateTime
+    TimeDelta
+}
+
+priv struct RelEntry {
+    target: str
+    rel_type: str
+}
+
+/// An opened `.xlsx` workbook backed by an in-memory `zip.Archive`.
+pub struct Xlsx {
+    priv archive: zip.Archive
+    priv zip_opts: zip.Options
+    priv sheets: Vec<SheetMeta>
+    priv shared_strings: Vec<str>
+    priv cell_formats: Vec<CellFormat>
+    priv date_1904: bool
+}
+
+priv fn map_zip_err(e: zip.Error) -> XlsxError {
+    XlsxError.Zip(std.text.show(e))
+}
+
+priv fn map_xml_err(e: xml.Error) -> XlsxError {
+    XlsxError.Xml(std.text.show(e))
+}
+
+priv fn normalize_zip_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let i: u64 = 0
+    while i < path.len() && (path.byte(i) == '/' || path.byte(i) == '\\') {
+        i += 1
+    }
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '\\' {
+            out.push_byte('/')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? path.clone()
+}
+
+priv fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + ('a' - 'A') } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + ('a' - 'A') } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        let cs = s.byte(off + i)
+        let ct = suffix.byte(i)
+        let ls = if cs >= 'A' && cs <= 'Z' { cs + ('a' - 'A') } else { cs }
+        let lt = if ct >= 'A' && ct <= 'Z' { ct + ('a' - 'A') } else { ct }
+        if ls != lt {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains_ascii_ci(s: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > s.len() {
+        return false
+    }
+    let limit = s.len() - needle.len()
+    for off in 0..=limit {
+        let matched = for j in 0..needle.len() {
+            let cs = s.byte(off + j)
+            let cn = needle.byte(j)
+            let ls = if cs >= 'A' && cs <= 'Z' { cs + ('a' - 'A') } else { cs }
+            let ln = if cn >= 'A' && cn <= 'Z' { cn + ('a' - 'A') } else { cn }
+            if ls != ln {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_zip_entry(archive: zip.Archive, path: str) -> Option<u64> {
+    if archive.find(path) is .Some(idx) {
+        return .Some(idx)
+    }
+    let norm = normalize_zip_path(path)
+    if archive.find(norm) is .Some(idx) {
+        return .Some(idx)
+    }
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let entry_norm = normalize_zip_path(entries[i].path)
+        if str_eq_ascii_ci(entry_norm, norm) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_zip_part(
+    archive: zip.Archive,
+    opts: zip.Options,
+    path: str,
+) -> Option<Vec<u8>> fails { XlsxError } {
+    let .Some(idx) = find_zip_entry(archive, path) else {
+        return .None
+    }
+    let bytes = archive.bytes_at(idx, opts) catch { e => fail map_zip_err(e) }
+    .Some(bytes)
+}
+
+priv fn dir_of_path(path: str) -> str {
+    let norm = normalize_zip_path(path)
+    let last_slash: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(idx) {
+        let sub: view str = norm[0..idx + 1]
+        sub.to_owned()
+    } else {
+        ""
+    }
+}
+
+priv fn file_name_of_path(path: str) -> str {
+    let norm = normalize_zip_path(path)
+    let last_slash: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(idx) {
+        let sub: view str = norm[idx + 1..]
+        sub.to_owned()
+    } else {
+        norm
+    }
+}
+
+priv fn resolve_opc_target(base_dir: str, target: str) -> str {
+    let clean = target.replace("\\", "/")
+    let combined: str = if clean.starts_with("/") {
+        let tail: view str = clean[1..]
+        tail.to_owned()
+    } else {
+        "$base_dir$clean"
+    }
+    let parts = combined.split("/")
+    let stack: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." {
+            // skip
+        } else if part == ".." {
+            if !stack.is_empty() {
+                stack.truncate(stack.len() - 1)
+            }
+        } else {
+            stack.push(part.clone())
+        }
+    }
+    std.text.join(stack, "/")
+}
+
+priv fn resolve_target_in_archive(archive: zip.Archive, base_dir: str, target: str) -> str {
+    let resolved = resolve_opc_target(base_dir, target)
+    if find_zip_entry(archive, resolved) is .Some(_) {
+        return resolved
+    }
+    // Some producers emit `xl/worksheets/sheet1.xml` without a leading `/` inside `xl/_rels/workbook.xml.rels`.
+    let root_rel = resolve_opc_target("", target)
+    if find_zip_entry(archive, root_rel) is .Some(_) {
+        return root_rel
+    }
+    resolved
+}
+
+priv fn parse_root_workbook_path(archive: zip.Archive, opts: zip.Options) -> str fails { XlsxError } {
+    let .Some(raw) = read_zip_part(archive, opts, "_rels/.rels")? else {
+        return "xl/workbook.xml"
+    }
+    let utf8 = normalize_xml_utf8(raw)
+    let s = xml.Scanner.new()
+    s.push(utf8)
+    s.finish()
+    loop {
+        match s.next() catch { e => fail map_xml_err(e) } {
+            .Token { token } => {
+                if (token.kind is .StartTag || token.kind is .EmptyTag) && token.named(s.buffer(), "Relationship") {
+                    if token.attr(s.buffer(), "Type") is .Some(ty_attr) {
+                        let ty = ty_attr.value(s.buffer())
+                        if str_ends_with_ascii_ci(ty, "/officeDocument") {
+                            if token.attr(s.buffer(), "Target") is .Some(t_attr) {
+                                return resolve_opc_target("", t_attr.value(s.buffer()))
+                            }
+                        }
+                    }
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    "xl/workbook.xml"
+}
+
+priv fn xlsx_sip_key(seed: [u8]) -> std.crypto.SipKey {
+    let digest = std.hash.blake3(seed)
+    let k: [u8; 16] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11],
+        digest[12], digest[13], digest[14], digest[15],
+    ]
+    std.crypto.SipKey.from_bytes(k)
+}
+
+priv struct WorkbookRels {
+    by_id: std.SecureMap<str, RelEntry>
+    shared_strings_target: Option<str>
+    styles_target: Option<str>
+}
+
+priv fn parse_workbook_rels(
+    archive: zip.Archive,
+    opts: zip.Options,
+    wb_dir: str,
+    rels_path: str,
+    sip_key: std.crypto.SipKey,
+) -> WorkbookRels fails { XlsxError } {
+    let by_id: std.SecureMap<str, RelEntry> = std.SecureMap.with_key(sip_key)
+    let shared_strings_target: Option<str> = .None
+    let styles_target: Option<str> = .None
+    let .Some(raw) = read_zip_part(archive, opts, rels_path)? else {
+        return WorkbookRels { by_id, shared_strings_target, styles_target }
+    }
+    let utf8 = normalize_xml_utf8(raw)
+    let s = xml.Scanner.new()
+    s.push(utf8)
+    s.finish()
+    loop {
+        match s.next() catch { e => fail map_xml_err(e) } {
+            .Token { token } => {
+                if (token.kind is .StartTag || token.kind is .EmptyTag) && token.named(s.buffer(), "Relationship") {
+                    let id = if token.attr(s.buffer(), "Id") is .Some(a) { a.value(s.buffer()) } else { "" }
+                    let target = if token.attr(s.buffer(), "Target") is .Some(a) { a.value(s.buffer()) } else { "" }
+                    let rel_type = if token.attr(s.buffer(), "Type") is .Some(a) { a.value(s.buffer()) } else { "" }
+                    if !id.is_empty() {
+                        if str_ends_with_ascii_ci(rel_type, "/sharedStrings") {
+                            shared_strings_target = .Some(resolve_target_in_archive(archive, wb_dir, target))
+                        } else if str_ends_with_ascii_ci(rel_type, "/styles") {
+                            styles_target = .Some(resolve_target_in_archive(archive, wb_dir, target))
+                        }
+                        by_id.insert(move id, RelEntry { target, rel_type })
+                    }
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    WorkbookRels { by_id, shared_strings_target, styles_target }
+}
+
+priv fn classify_sheet_kind(rel_type: str, target: str) -> SheetKind {
+    if str_ends_with_ascii_ci(rel_type, "/chartsheet") || str_contains_ascii_ci(rel_type, "chartsheet") {
+        .ChartSheet
+    } else if str_ends_with_ascii_ci(rel_type, "/dialogsheet") || str_contains_ascii_ci(rel_type, "dialogsheet") {
+        .DialogSheet
+    } else if str_ends_with_ascii_ci(rel_type, "/macrosheet") || str_contains_ascii_ci(rel_type, "macrosheet") {
+        .MacroSheet
+    } else if str_contains_ascii_ci(target, "chartsheets/") {
+        .ChartSheet
+    } else if str_contains_ascii_ci(target, "dialogsheets/") {
+        .DialogSheet
+    } else if str_contains_ascii_ci(target, "macrosheets/") {
+        .MacroSheet
+    } else {
+        .Worksheet
+    }
+}
+
+priv struct ParsedWorkbookXml {
+    sheets: Vec<SheetMeta>
+    date_1904: bool
+}
+
+priv fn parse_workbook_xml(
+    archive: zip.Archive,
+    opts: zip.Options,
+    wb_path: str,
+    wb_dir: str,
+    rels: std.SecureMap<str, RelEntry>,
+) -> ParsedWorkbookXml fails { XlsxError } {
+    let .Some(raw) = read_zip_part(archive, opts, wb_path)? else {
+        fail XlsxError.Malformed("missing workbook part: $wb_path")
+    }
+    let utf8 = normalize_xml_utf8(raw)
+    let s = xml.Scanner.new()
+    s.push(utf8)
+    s.finish()
+    let sheets: Vec<SheetMeta> = []
+    let date_1904 = false
+    loop {
+        match s.next() catch { e => fail map_xml_err(e) } {
+            .Token { token } => {
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    if token.named(s.buffer(), "workbookPr") {
+                        if token.attr(s.buffer(), "date1904") is .Some(a) {
+                            let val = a.value(s.buffer())
+                            if val == "1" || str_eq_ascii_ci(val, "true") {
+                                date_1904 = true
+                            }
+                        }
+                    } else if token.named(s.buffer(), "sheet") {
+                        let name = if token.attr(s.buffer(), "name") is .Some(a) {
+                            decode_excel_escapes(a.value(s.buffer()))
+                        } else {
+                            ""
+                        }
+                        let sheet_id: u32 = if token.attr(s.buffer(), "sheetId") is .Some(a) {
+                            std.num.parse_u32(a.value(s.buffer())) ?? 0
+                        } else {
+                            0
+                        }
+                        let rel_id = if token.attr_qualified(s.buffer(), "r:id") is .Some(a) {
+                            a.value(s.buffer())
+                        } else if token.attr(s.buffer(), "id") is .Some(a) {
+                            a.value(s.buffer())
+                        } else {
+                            ""
+                        }
+                        if rel_id.is_empty() {
+                            fail XlsxError.RelationshipNotFound
+                        }
+                        let .Some(rel) = rels.get_view(rel_id) else {
+                            fail XlsxError.RelationshipNotFound
+                        }
+                        let target = resolve_target_in_archive(archive, wb_dir, rel.target)
+                        let kind = classify_sheet_kind(rel.rel_type, target)
+                        sheets.push(SheetMeta { name, sheet_id, rel_id, target, kind })
+                    }
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    ParsedWorkbookXml { sheets, date_1904 }
+}
+
+priv fn parse_shared_strings(
+    archive: zip.Archive,
+    opts: zip.Options,
+    path: str,
+) -> Vec<str> fails { XlsxError } {
+    let out: Vec<str> = []
+    let .Some(raw) = read_zip_part(archive, opts, path)? else {
+        return out
+    }
+    let utf8 = normalize_xml_utf8(raw)
+    let s = xml.Scanner.new()
+    s.push(utf8)
+    s.finish()
+    let in_si = false
+    let in_t = false
+    let rph_depth: u32 = 0
+    let buf = std.bytes.Bytes.new()
+    loop {
+        match s.next() catch { e => fail map_xml_err(e) } {
+            .Token { token } => {
+                match token.kind {
+                    .StartTag => {
+                        if token.named(s.buffer(), "si") {
+                            in_si = true
+                            in_t = false
+                            rph_depth = 0
+                            buf.clear()
+                        } else if in_si && token.named(s.buffer(), "rPh") {
+                            rph_depth += 1
+                        } else if in_si && rph_depth == 0 && token.named(s.buffer(), "t") {
+                            in_t = true
+                        }
+                    },
+                    .EmptyTag => {
+                        if token.named(s.buffer(), "si") {
+                            out.push("")
+                        }
+                    },
+                    .EndTag => {
+                        if token.named(s.buffer(), "t") {
+                            in_t = false
+                        } else if token.named(s.buffer(), "rPh") {
+                            if rph_depth > 0 {
+                                rph_depth -= 1
+                            }
+                        } else if token.named(s.buffer(), "si") {
+                            let text = buf.to_str() ?? ""
+                            out.push(decode_excel_escapes(text))
+                            in_si = false
+                            in_t = false
+                            rph_depth = 0
+                        }
+                    },
+                    .Text => {
+                        if in_si && in_t && rph_depth == 0 {
+                            xml.decode_into(token.content(s.buffer()), mut buf)
+                        }
+                    },
+                    .Cdata => {
+                        if in_si && in_t && rph_depth == 0 {
+                            buf.push_bytes(token.content(s.buffer()))
+                        }
+                    },
+                    .Comment | .Pi | .Declaration => {},
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    out
+}
+
+priv fn classify_custom_format(code: str) -> CellFormat {
+    let n = code.len()
+    let i: u64 = 0
+    let has_datetime = false
+    let has_timedelta = false
+    while i < n {
+        let b = code.byte(i)
+        if b == '"' {
+            i += 1
+            while i < n && code.byte(i) != '"' {
+                i += 1
+            }
+            if i < n {
+                i += 1
+            }
+        } else if b == '\\' || b == '_' || b == '*' {
+            i += 2
+        } else if b == '[' {
+            let start = i + 1
+            i += 1
+            while i < n && code.byte(i) != ']' {
+                i += 1
+            }
+            let end = i
+            if i < n {
+                i += 1
+            }
+            let inner_len = end - start
+            if inner_len >= 1 && inner_len <= 2 {
+                let first = code.byte(start)
+                let lo = if first >= 'A' && first <= 'Z' { first + ('a' - 'A') } else { first }
+                let all_same = for k in start..end {
+                    let ck = code.byte(k)
+                    let lk = if ck >= 'A' && ck <= 'Z' { ck + ('a' - 'A') } else { ck }
+                    if lk != lo {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_same && (lo == 'h' || lo == 'm' || lo == 's') {
+                    has_timedelta = true
+                }
+            }
+        } else {
+            let lo = if b >= 'A' && b <= 'Z' { b + ('a' - 'A') } else { b }
+            if lo == 'y' || lo == 'd' || lo == 'h' || lo == 'm' || lo == 's' {
+                has_datetime = true
+            }
+            i += 1
+        }
+    }
+    if has_timedelta {
+        .TimeDelta
+    } else if has_datetime {
+        .DateTime
+    } else {
+        .Other
+    }
+}
+
+priv fn classify_num_fmt(num_fmt_id: u32, custom_fmts: std.SecureMap<u32, str>) -> CellFormat {
+    if custom_fmts.get_view(num_fmt_id) is .Some(code) {
+        return classify_custom_format(code.to_owned())
+    }
+    if (num_fmt_id >= 14 && num_fmt_id <= 22)
+        || (num_fmt_id >= 27 && num_fmt_id <= 36)
+        || (num_fmt_id >= 50 && num_fmt_id <= 58)
+    {
+        .DateTime
+    } else if num_fmt_id >= 45 && num_fmt_id <= 47 {
+        .TimeDelta
+    } else {
+        .Other
+    }
+}
+
+priv fn parse_styles(
+    archive: zip.Archive,
+    opts: zip.Options,
+    path: str,
+    sip_key: std.crypto.SipKey,
+) -> Vec<CellFormat> fails { XlsxError } {
+    let formats: Vec<CellFormat> = []
+    let .Some(raw) = read_zip_part(archive, opts, path)? else {
+        return formats
+    }
+    let utf8 = normalize_xml_utf8(raw)
+    let s = xml.Scanner.new()
+    s.push(utf8)
+    s.finish()
+    let custom_fmts: std.SecureMap<u32, str> = std.SecureMap.with_key(sip_key)
+    let xf_ids: Vec<u32> = []
+    let in_cell_xfs = false
+    loop {
+        match s.next() catch { e => fail map_xml_err(e) } {
+            .Token { token } => {
+                match token.kind {
+                    .StartTag => {
+                        if token.named(s.buffer(), "numFmt") {
+                            if token.attr(s.buffer(), "numFmtId") is .Some(id_a) {
+                                if token.attr(s.buffer(), "formatCode") is .Some(code_a) {
+                                    let id = std.num.parse_u32(id_a.value(s.buffer())) ?? 0
+                                    custom_fmts.insert(id, code_a.value(s.buffer()))
+                                }
+                            }
+                        } else if token.named(s.buffer(), "cellXfs") {
+                            in_cell_xfs = true
+                        } else if in_cell_xfs && token.named(s.buffer(), "xf") {
+                            let id: u32 = if token.attr(s.buffer(), "numFmtId") is .Some(a) {
+                                std.num.parse_u32(a.value(s.buffer())) ?? 0
+                            } else {
+                                0
+                            }
+                            xf_ids.push(id)
+                        }
+                    },
+                    .EmptyTag => {
+                        if token.named(s.buffer(), "numFmt") {
+                            if token.attr(s.buffer(), "numFmtId") is .Some(id_a) {
+                                if token.attr(s.buffer(), "formatCode") is .Some(code_a) {
+                                    let id = std.num.parse_u32(id_a.value(s.buffer())) ?? 0
+                                    custom_fmts.insert(id, code_a.value(s.buffer()))
+                                }
+                            }
+                        } else if in_cell_xfs && token.named(s.buffer(), "xf") {
+                            let id: u32 = if token.attr(s.buffer(), "numFmtId") is .Some(a) {
+                                std.num.parse_u32(a.value(s.buffer())) ?? 0
+                            } else {
+                                0
+                            }
+                            xf_ids.push(id)
+                        }
+                    },
+                    .EndTag => {
+                        if token.named(s.buffer(), "cellXfs") {
+                            in_cell_xfs = false
+                        }
+                    },
+                    .Text | .Cdata | .Comment | .Pi | .Declaration => {},
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    for id in xf_ids {
+        formats.push(classify_num_fmt(id, custom_fmts))
+    }
+    formats
+}
+
+/// Opens an `.xlsx` workbook from raw bytes using default ZIP limits.
+pub fn Xlsx.from_bytes(raw: [u8]) -> Xlsx fails { XlsxError } {
+    Xlsx.from_bytes_with(raw, zip.Options.default())?
+}
+
+/// Opens an `.xlsx` workbook from raw bytes using caller-supplied ZIP limits.
+pub fn Xlsx.from_bytes_with(raw: [u8], opts: zip.Options) -> Xlsx fails { XlsxError } {
+    let sip_key = xlsx_sip_key(raw)
+    let archive = zip.Archive.from_bytes_with(raw, opts) catch { e => fail map_zip_err(e) }
+    let wb_path = parse_root_workbook_path(archive, opts)?
+    let wb_dir = dir_of_path(wb_path)
+    let wb_name = file_name_of_path(wb_path)
+    let rels_path = "${wb_dir}_rels/${wb_name}.rels"
+    let rels = parse_workbook_rels(archive, opts, wb_dir, rels_path, sip_key)?
+    let parsed_wb = parse_workbook_xml(archive, opts, wb_path, wb_dir, rels.by_id)?
+    let ss_path = rels.shared_strings_target ?? "${wb_dir}sharedStrings.xml"
+    let styles_path = rels.styles_target ?? "${wb_dir}styles.xml"
+    let shared_strings = parse_shared_strings(archive, opts, ss_path)?
+    let cell_formats = parse_styles(archive, opts, styles_path, sip_key)?
+    Xlsx {
+        archive,
+        zip_opts: opts,
+        sheets: parsed_wb.sheets,
+        shared_strings,
+        cell_formats,
+        date_1904: parsed_wb.date_1904,
+    }
+}
+
+/// Returns the sheet names in workbook order.
+pub fn Xlsx.sheet_names(wb: Xlsx) -> Vec<str> {
+    let names: Vec<str> = []
+    for meta in wb.sheets {
+        names.push(meta.name.clone())
+    }
+    names
+}
+
+/// Returns borrowed metadata for every sheet in workbook order.
+pub fn Xlsx.sheet_metas(wb: Xlsx) -> [SheetMeta] {
+    wb.sheets.view_of()
+}
+
+/// Returns `true` when the workbook uses the 1904 date system (`date1904="1"` or `"true"`).
+pub fn Xlsx.is_1904(wb: Xlsx) -> bool {
+    wb.date_1904
+}
+
+/// Reads the raw uncompressed bytes of an archive part by path, if present.
+pub fn Xlsx.part_bytes(wb: Xlsx, path: str) -> Option<Vec<u8>> fails { XlsxError } {
+    read_zip_part(wb.archive, wb.zip_opts, path)?
+}
+
+/// Returns all ZIP entry paths in central-directory order.
+pub fn Xlsx.entry_names(wb: Xlsx) -> Vec<str> {
+    let entries = wb.archive.entries()
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries {
+        names.push(e.path.clone())
+    }
+    names
+}
+
+@derive(Copy, Eq, Show)
+priv enum CellTypeAttr {
+    Numeric
+    SharedString
+    Bool
+    Error
+    FormulaStr
+    InlineStr
+    IsoDate
+}
+
+@derive(Copy, Eq, Show)
+priv enum FormulaTypeAttr {
+    Normal
+    Shared
+    Array
+    DataTable
+}
+
+priv fn parse_cell_type_attr(s: str) -> CellTypeAttr {
+    match s {
+        "s" => .SharedString,
+        "b" => .Bool,
+        "e" => .Error,
+        "str" => .FormulaStr,
+        "inlineStr" => .InlineStr,
+        "d" => .IsoDate,
+        _ => .Numeric,
+    }
+}
+
+priv fn parse_formula_type_attr(s: str) -> FormulaTypeAttr {
+    match s {
+        "shared" => .Shared,
+        "array" => .Array,
+        "dataTable" => .DataTable,
+        _ => .Normal,
+    }
+}
+
+priv fn looks_like_integer(s: str) -> bool {
+    if s.is_empty() || s == "-0" {
+        return false
+    }
+    let start: u64 = if s.byte(0) == '-' || s.byte(0) == '+' { 1 } else { 0 }
+    if start >= s.len() {
+        return false
+    }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_numeric_data(
+    wb: Xlsx,
+    raw_val: str,
+    style_idx: Option<u32>,
+) -> Data fails { XlsxError } {
+    let trimmed = raw_val.trim()
+    if trimmed.is_empty() {
+        return .Empty
+    }
+    let fmt: CellFormat = if style_idx is .Some(idx) {
+        let idx64 = idx.to_u64()
+        if idx64 < wb.cell_formats.len() { wb.cell_formats[idx64] } else { .Other }
+    } else {
+        .Other
+    }
+    if fmt is .DateTime {
+        let f = std.num.parse_f64(trimmed) catch {
+            std.Malformed { .. } => fail XlsxError.Malformed("invalid datetime serial: $trimmed")
+        }
+        return .DateTime(ExcelDateTime { value: f, kind: .DateTime, is_1904: wb.date_1904 })
+    }
+    if fmt is .TimeDelta {
+        let f = std.num.parse_f64(trimmed) catch {
+            std.Malformed { .. } => fail XlsxError.Malformed("invalid timedelta serial: $trimmed")
+        }
+        return .DateTime(ExcelDateTime { value: f, kind: .TimeDelta, is_1904: wb.date_1904 })
+    }
+    if looks_like_integer(trimmed) {
+        let parsed: Option<i64> = try std.num.parse_i64(trimmed)
+        if parsed is .Some(iv) {
+            return .Int(iv)
+        }
+    }
+    let f = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => fail XlsxError.Malformed("invalid numeric value: $trimmed")
+    }
+    .Float(f)
+}
+
+/// Streams and decodes all occupied cells from the named worksheet.
+///
+/// Fails with [[XlsxError.SheetNotFound]] when `sheet_name` is unknown, and with
+/// [[XlsxError.NotAWorksheet]] for chartsheets, dialogsheets, and macrosheets.
+pub fn Xlsx.worksheet_cells(wb: Xlsx, sheet_name: str) -> Vec<CellRecord> fails { XlsxError } {
+    let found_idx: Option<u64> = .None
+    for i in 0..wb.sheets.len() {
+        if wb.sheets[i].name == sheet_name {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(sheet_idx) = found_idx else {
+        fail XlsxError.SheetNotFound(sheet_name.clone())
+    }
+    if !(wb.sheets[sheet_idx].kind is .Worksheet) {
+        fail XlsxError.NotAWorksheet(sheet_name.clone())
+    }
+    let target = wb.sheets[sheet_idx].target.clone()
+    let .Some(raw) = read_zip_part(wb.archive, wb.zip_opts, target)? else {
+        fail XlsxError.Malformed("missing worksheet part: $target")
+    }
+    let utf8 = normalize_xml_utf8(raw)
+    let s = xml.Scanner.new()
+    s.push(utf8)
+    s.finish()
+
+    let records: Vec<CellRecord> = []
+    let in_sheet_data = false
+    let next_row: u32 = 0
+    let current_row: u32 = 0
+    let next_col: u32 = 0
+
+    let in_cell = false
+    let cell_pos = CellPos { row: 0, col: 0 }
+    let cell_type: CellTypeAttr = .Numeric
+    let cell_style: Option<u32> = .None
+
+    let has_v = false
+    let in_v = false
+    let v_buf = std.bytes.Bytes.new()
+
+    let has_f = false
+    let in_f = false
+    let f_type: FormulaTypeAttr = .Normal
+    let f_si: Option<u64> = .None
+    let f_ref: Option<str> = .None
+    let f_buf = std.bytes.Bytes.new()
+
+    let has_is = false
+    let in_is = false
+    let in_is_t = false
+    let is_rph_depth: u32 = 0
+    let is_buf = std.bytes.Bytes.new()
+
+    loop {
+        match s.next() catch { e => fail map_xml_err(e) } {
+            .Token { token } => {
+                match token.kind {
+                    .StartTag => {
+                        if !in_sheet_data {
+                            if token.named(s.buffer(), "sheetData") {
+                                in_sheet_data = true
+                            }
+                        } else if !in_cell {
+                            if token.named(s.buffer(), "row") {
+                                if token.attr(s.buffer(), "r") is .Some(a) {
+                                    let r1 = std.num.parse_u32(a.value(s.buffer())) ?? 0
+                                    if r1 >= 1 {
+                                        current_row = r1 - 1
+                                        next_row = r1
+                                    } else {
+                                        current_row = next_row
+                                        next_row += 1
+                                    }
+                                } else {
+                                    current_row = next_row
+                                    next_row += 1
+                                }
+                                next_col = 0
+                            } else if token.named(s.buffer(), "c") {
+                                in_cell = true
+                                if token.attr(s.buffer(), "r") is .Some(a) {
+                                    let r_str = a.value(s.buffer())
+                                    if r_str.is_empty() {
+                                        cell_pos = CellPos { row: current_row, col: next_col }
+                                        next_col += 1
+                                    } else {
+                                        let .Some(pos) = parse_a1_pos(r_str) else {
+                                            fail XlsxError.InvalidCellRef(r_str)
+                                        }
+                                        cell_pos = pos
+                                        current_row = pos.row
+                                        next_col = pos.col + 1
+                                    }
+                                } else {
+                                    cell_pos = CellPos { row: current_row, col: next_col }
+                                    next_col += 1
+                                }
+                                cell_type = if token.attr(s.buffer(), "t") is .Some(a) {
+                                    parse_cell_type_attr(a.value(s.buffer()))
+                                } else {
+                                    .Numeric
+                                }
+                                cell_style = if token.attr(s.buffer(), "s") is .Some(a) {
+                                    let parsed: Option<u32> = try std.num.parse_u32(a.value(s.buffer()))
+                                    parsed
+                                } else {
+                                    .None
+                                }
+                                has_v = false
+                                in_v = false
+                                v_buf.clear()
+                                has_f = false
+                                in_f = false
+                                f_type = .Normal
+                                f_si = .None
+                                f_ref = .None
+                                f_buf.clear()
+                                has_is = false
+                                in_is = false
+                                in_is_t = false
+                                is_rph_depth = 0
+                                is_buf.clear()
+                            }
+                        } else {
+                            // Inside `<c>`
+                            if token.named(s.buffer(), "v") {
+                                has_v = true
+                                in_v = true
+                                v_buf.clear()
+                            } else if token.named(s.buffer(), "f") {
+                                has_f = true
+                                in_f = true
+                                f_buf.clear()
+                                f_type = if token.attr(s.buffer(), "t") is .Some(a) {
+                                    parse_formula_type_attr(a.value(s.buffer()))
+                                } else {
+                                    .Normal
+                                }
+                                f_si = if token.attr(s.buffer(), "si") is .Some(a) {
+                                    let parsed: Option<u64> = try std.num.parse_u64(a.value(s.buffer()))
+                                    parsed
+                                } else {
+                                    .None
+                                }
+                                f_ref = if token.attr(s.buffer(), "ref") is .Some(a) {
+                                    .Some(a.value(s.buffer()))
+                                } else {
+                                    .None
+                                }
+                            } else if token.named(s.buffer(), "is") {
+                                has_is = true
+                                in_is = true
+                                in_is_t = false
+                                is_rph_depth = 0
+                                is_buf.clear()
+                            } else if in_is && token.named(s.buffer(), "rPh") {
+                                is_rph_depth += 1
+                            } else if in_is && is_rph_depth == 0 && token.named(s.buffer(), "t") {
+                                in_is_t = true
+                            }
+                        }
+                    },
+                    .EmptyTag => {
+                        if in_sheet_data && !in_cell {
+                            if token.named(s.buffer(), "row") {
+                                if token.attr(s.buffer(), "r") is .Some(a) {
+                                    let r1 = std.num.parse_u32(a.value(s.buffer())) ?? 0
+                                    if r1 >= 1 {
+                                        current_row = r1 - 1
+                                        next_row = r1
+                                    } else {
+                                        current_row = next_row
+                                        next_row += 1
+                                    }
+                                } else {
+                                    current_row = next_row
+                                    next_row += 1
+                                }
+                                next_col = 0
+                            } else if token.named(s.buffer(), "c") {
+                                if token.attr(s.buffer(), "r") is .Some(a) {
+                                    let r_str = a.value(s.buffer())
+                                    if !r_str.is_empty() {
+                                        if parse_a1_pos(r_str) is .Some(pos) {
+                                            current_row = pos.row
+                                            next_col = pos.col + 1
+                                        }
+                                    } else {
+                                        next_col += 1
+                                    }
+                                } else {
+                                    next_col += 1
+                                }
+                            }
+                        } else if in_cell {
+                            if token.named(s.buffer(), "v") {
+                                has_v = true
+                                v_buf.clear()
+                            } else if token.named(s.buffer(), "f") {
+                                has_f = true
+                                f_buf.clear()
+                                f_type = if token.attr(s.buffer(), "t") is .Some(a) {
+                                    parse_formula_type_attr(a.value(s.buffer()))
+                                } else {
+                                    .Normal
+                                }
+                                f_si = if token.attr(s.buffer(), "si") is .Some(a) {
+                                    let parsed: Option<u64> = try std.num.parse_u64(a.value(s.buffer()))
+                                    parsed
+                                } else {
+                                    .None
+                                }
+                                f_ref = if token.attr(s.buffer(), "ref") is .Some(a) {
+                                    .Some(a.value(s.buffer()))
+                                } else {
+                                    .None
+                                }
+                            } else if token.named(s.buffer(), "is") {
+                                has_is = true
+                                is_buf.clear()
+                            }
+                        }
+                    },
+                    .EndTag => {
+                        if in_cell {
+                            if token.named(s.buffer(), "v") {
+                                in_v = false
+                            } else if token.named(s.buffer(), "f") {
+                                in_f = false
+                            } else if token.named(s.buffer(), "t") {
+                                in_is_t = false
+                            } else if token.named(s.buffer(), "rPh") {
+                                if is_rph_depth > 0 {
+                                    is_rph_depth -= 1
+                                }
+                            } else if token.named(s.buffer(), "is") {
+                                in_is = false
+                                in_is_t = false
+                                is_rph_depth = 0
+                            } else if token.named(s.buffer(), "c") {
+                                let value: Data = match cell_type {
+                                    .SharedString => {
+                                        if !has_v {
+                                            .Empty
+                                        } else {
+                                            let raw_v = (v_buf.to_str() ?? "").trim()
+                                            if raw_v.is_empty() {
+                                                .Empty
+                                            } else {
+                                                let idx = std.num.parse_u64(raw_v) catch {
+                                                    _ => fail XlsxError.Malformed("invalid shared string index: $raw_v")
+                                                }
+                                                let .Some(ss) = wb.shared_strings.get_view(idx) else {
+                                                    fail XlsxError.Malformed("shared string index out of bounds: $idx")
+                                                }
+                                                .String(ss.to_owned())
+                                            }
+                                        }
+                                    },
+                                    .Bool => {
+                                        if !has_v {
+                                            .Empty
+                                        } else {
+                                            let raw_v = (v_buf.to_str() ?? "").trim()
+                                            if raw_v.is_empty() {
+                                                .Empty
+                                            } else if raw_v == "1" || str_eq_ascii_ci(raw_v, "true") {
+                                                .Bool(true)
+                                            } else if raw_v == "0" || str_eq_ascii_ci(raw_v, "false") {
+                                                .Bool(false)
+                                            } else {
+                                                fail XlsxError.Malformed("invalid boolean cell value: $raw_v")
+                                            }
+                                        }
+                                    },
+                                    .Error => {
+                                        if !has_v {
+                                            .Empty
+                                        } else {
+                                            let raw_v = (v_buf.to_str() ?? "").trim()
+                                            if raw_v.is_empty() {
+                                                .Empty
+                                            } else {
+                                                let .Some(err) = CellErrorType.parse(raw_v) else {
+                                                    fail XlsxError.Malformed("unknown cell error: $raw_v")
+                                                }
+                                                .Error(err)
+                                            }
+                                        }
+                                    },
+                                    .FormulaStr => {
+                                        if has_v {
+                                            .String(decode_excel_escapes(v_buf.to_str() ?? ""))
+                                        } else {
+                                            .Empty
+                                        }
+                                    },
+                                    .InlineStr => {
+                                        if has_is {
+                                            .String(decode_excel_escapes(is_buf.to_str() ?? ""))
+                                        } else if has_v {
+                                            .String(decode_excel_escapes(v_buf.to_str() ?? ""))
+                                        } else {
+                                            .Empty
+                                        }
+                                    },
+                                    .IsoDate => {
+                                        if !has_v {
+                                            .Empty
+                                        } else {
+                                            let raw_v = (v_buf.to_str() ?? "").trim()
+                                            if raw_v.is_empty() { .Empty } else { .DateTimeIso(raw_v) }
+                                        }
+                                    },
+                                    .Numeric => {
+                                        if !has_v {
+                                            .Empty
+                                        } else {
+                                            parse_numeric_data(wb, v_buf.to_str() ?? "", cell_style)?
+                                        }
+                                    },
+                                }
+
+                                let formula: Option<XlsxFormulaMetadata> = if has_f {
+                                    let f_text = f_buf.to_str() ?? ""
+                                    match f_type {
+                                        .Shared => {
+                                            let si = f_si ?? 0
+                                            if !f_text.is_empty() || f_ref.is_some() {
+                                                .Some(.Shared {
+                                                    shared_index: si,
+                                                    formula: f_text,
+                                                    ref_range: f_ref.clone(),
+                                                })
+                                            } else {
+                                                .Some(.SharedDerived(si))
+                                            }
+                                        },
+                                        .Array => {
+                                            .Some(.Array {
+                                                formula: f_text,
+                                                ref_range: f_ref.clone(),
+                                            })
+                                        },
+                                        .DataTable => .None,
+                                        .Normal => {
+                                            if f_text.is_empty() { .None } else { .Some(.Normal(f_text)) }
+                                        },
+                                    }
+                                } else {
+                                    .None
+                                }
+
+                                if !value.is_empty() || formula.is_some() {
+                                    records.push(CellRecord {
+                                        pos: cell_pos,
+                                        value,
+                                        formula,
+                                    })
+                                }
+                                in_cell = false
+                            }
+                        } else if in_sheet_data && token.named(s.buffer(), "sheetData") {
+                            in_sheet_data = false
+                        }
+                    },
+                    .Text => {
+                        if in_v {
+                            xml.decode_into(token.content(s.buffer()), mut v_buf)
+                        } else if in_f {
+                            xml.decode_into(token.content(s.buffer()), mut f_buf)
+                        } else if in_is && in_is_t && is_rph_depth == 0 {
+                            xml.decode_into(token.content(s.buffer()), mut is_buf)
+                        }
+                    },
+                    .Cdata => {
+                        if in_v {
+                            v_buf.push_bytes(token.content(s.buffer()))
+                        } else if in_f {
+                            f_buf.push_bytes(token.content(s.buffer()))
+                        } else if in_is && in_is_t && is_rph_depth == 0 {
+                            is_buf.push_bytes(token.content(s.buffer()))
+                        }
+                    },
+                    .Comment | .Pi | .Declaration => {},
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    records
+}

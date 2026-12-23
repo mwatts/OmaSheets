@@ -1,0 +1,889 @@
+/// In-process local OmaSheets service handling native documents, branches,
+/// agent proposals/review, CSV export (`pkg/csv`), and XLSX import/export.
+namespace omasheets.service
+
+@derive(Copy)
+pub struct Service {
+    pub last_ts: i64
+}
+
+pub fn Service.new() -> Service {
+    Service { last_ts: 0 }
+}
+
+priv fn Service.next_timestamp(mut svc: Service) -> i64 needs { std.sys.Clock } {
+    let wall: i64 = std.sys.Clock.wall().ns / 1_000_000
+    let ts: i64 = if wall > svc.last_ts { wall } else { svc.last_ts + 1 }
+    svc.last_ts = ts
+    ts
+}
+
+pub fn document_revision(doc: omasheets.core.Document) -> str {
+    let head_hex: str = match doc.head {
+        .Some(h) => h.to_hex()
+        .None => "none"
+    }
+    let dig: str = doc.digest()
+    let count: u64 = doc.event_count
+    "v1:$count:$head_hex:$dig"
+}
+
+priv fn map_store_err(e: omasheets.store.StoreError) -> ServiceError {
+    match e {
+        .UnknownBranch(b) => ServiceError.new("unknown_branch", "unknown branch $b")
+        .DuplicateBranch(b) => ServiceError.new("duplicate_branch", "branch $b already exists")
+        .Unauthorized(m) => ServiceError.new("human_approval_required", m)
+        .ChecksFailed(cs) => ServiceError.new("failing_checks", "${cs.len()} check(s) failed")
+        .Conflicts(cs) => ServiceError.new("merge_conflict", "${cs.len()} branch conflict(s) detected")
+        .NothingToMerge => ServiceError.new("nothing_to_merge", "branch has no new events to merge")
+        .Apply(ae) => ServiceError.new("apply_error", std.text.show(ae))
+        .CorruptLog(m) => ServiceError.new("corrupt_log", m)
+        .NotADocumentStore(m) => ServiceError.new("not_a_document_store", m)
+        .UnsupportedSchema(v) => ServiceError.new("unsupported_schema", "unsupported schema version $v")
+        .UnknownEvent(id) => ServiceError.new("unknown_event", "unknown event ${id.to_hex()}")
+        .Sqlite(m) => ServiceError.new("sql_error", m)
+        .Json(m) => ServiceError.new("json_error", m)
+        .TooManyEvents(n) => ServiceError.new("merge_too_large", "merge has $n events")
+        .WrongFormat { path, .. } => ServiceError.new("wrong_format", "wrong format at $path")
+    }
+}
+
+priv fn validate_actor(actor: omasheets.core.Actor) fails { ServiceError } {
+    let id: str = actor.id.trim()
+    if id.is_empty() || id.len() > MAX_ACTOR_CHARS {
+        fail ServiceError.new("invalid_actor", "actor id must be 1..=$MAX_ACTOR_CHARS bytes")
+    }
+}
+
+priv fn enforce_branch_write_policy(branch_name: str, actor: omasheets.core.Actor) fails { ServiceError } {
+    validate_actor(actor)?
+    if branch_name == MAIN_BRANCH && (actor.kind == .Agent || actor.kind == .ModelAssisted) {
+        fail ServiceError.new(
+            "agent_main_forbidden",
+            "agents may not append directly to main; create a branch or proposal instead",
+        )
+    }
+}
+
+priv fn resolve_sheet(doc: omasheets.core.Document, name: str) -> omasheets.core.SheetId fails { ServiceError } {
+    for sid in doc.sheet_order {
+        if doc.sheet_name(sid) is .Some(sn) && sn == name {
+            return sid
+        }
+    }
+    fail ServiceError.new("unknown_sheet", "unknown sheet $name")
+}
+
+priv fn build_document_summary(
+    mut store: omasheets.store.EventStore,
+    branch_name: str,
+) -> DocumentSummary needs { omasheets.store.EventStoreBackend } fails { ServiceError } {
+    let bid = store.branch_id(branch_name) catch { e => fail map_store_err(e) }
+    let doc = store.document(bid) catch { e => fail map_store_err(e) }
+    let branches = store.branches() catch { e => fail map_store_err(e) }
+    let load = store.load_report(bid)
+    let sheets: Vec<SheetSummary> = []
+    for sid in doc.sheet_order {
+        let sname: str = doc.sheet_name(sid) ?? ""
+        let rows: Vec<omasheets.core.RowId> = doc.rows(sid) ?? []
+        let cols: Vec<omasheets.core.ColumnId> = doc.columns(sid) ?? []
+        let cells: Vec<omasheets.core.CellRef> = doc.cells_in_view(sid)
+        let inferred_map = doc.inferred_column_types(sid)
+        let col_types: Vec<ColumnSummary> = []
+        for cidx in 0..cols.len() {
+            let cid = cols[cidx]
+            let decl: omasheets.core.ColumnType = doc.column_type(sid, cid) ?? .Any
+            let inf: omasheets.core.InferredColumnType = inferred_map.lookup(cid) ?? .Empty
+            col_types.push(ColumnSummary {
+                id: cid
+                position: cidx
+                declared: decl
+                inferred: inf
+            })
+        }
+        sheets.push(SheetSummary {
+            id: sid
+            name: move sname
+            rows: rows.len()
+            columns: cols.len()
+            cells: cells.len()
+            column_types: move col_types
+        })
+    }
+    DocumentSummary {
+        id: doc.id
+        name: doc.name.clone()
+        branch: branch_name.clone()
+        branches: move branches
+        head: doc.head
+        event_count: doc.event_count
+        digest: doc.digest()
+        revision: document_revision(doc)
+        sheets: move sheets
+        checks: doc.checks.len()
+        watches: doc.watches.len()
+        load: move load
+    }
+}
+
+priv fn cell_report(doc: omasheets.core.Document, cell: omasheets.core.CellRef) -> CellReport {
+    CellReport {
+        cell
+        a1: doc.project_a1(cell)
+        value: doc.value(cell)
+        state: doc.cell(cell)
+    }
+}
+
+priv fn cell_value_text(v: omasheets.core.CellValue) -> str {
+    match v {
+        .Blank => ""
+        .Number(n) => "$n"
+        .Text(s) => s.clone()
+        .Boolean(b) => if b { "TRUE" } else { "FALSE" }
+        .Error(e) => e.clone()
+    }
+}
+
+priv fn cell_value_to_calc(v: omasheets.core.CellValue) -> omasheets.calc.Value {
+    match v {
+        .Blank => .Blank
+        .Number(n) => .Number(n)
+        .Text(s) => .Text(s.clone())
+        .Boolean(b) => .Boolean(b)
+        .Error(e) => {
+            if e == "#DIV/0!" { .Error(.DivisionByZero) }
+            else if e == "#N/A" { .Error(.NotAvailable) }
+            else if e == "#NAME?" { .Error(.InvalidName) }
+            else if e == "#NULL!" { .Error(.NullIntersection) }
+            else if e == "#NUM!" { .Error(.InvalidNumber) }
+            else if e == "#REF!" { .Error(.InvalidReference) }
+            else { .Error(.InvalidValue) }
+        }
+    }
+}
+
+priv fn looks_like_formula_injection(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b: u8 = s.byte(0)
+    b == '=' || b == '+' || b == '-' || b == '@' || b == '\t' || b == '\r'
+}
+
+priv fn write_new_output(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ServiceError } {
+    let exists: bool = (try std.sys.Fs.exists(path)).ok() ?? false
+    if exists {
+        fail ServiceError.new("output_exists", "refusing to overwrite existing file $path")
+    }
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail ServiceError.new("io_error", std.text.show(e))
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes { out.push(b) }
+    std.sys.Fs.write(path, out) catch {
+        e => fail ServiceError.new("io_error", std.text.show(e))
+    }
+}
+
+priv fn open_store(
+    path: str,
+) -> omasheets.store.EventStore needs { omasheets.store.EventStoreBackend } fails { ServiceError } {
+    omasheets.store.EventStore.open(path) catch { e => fail map_store_err(e) }
+}
+
+pub fn Service.close_all(mut svc: Service) {
+    let _ = svc
+}
+
+priv fn export_csv_doc(
+    doc: omasheets.core.Document,
+    branch_name: str,
+    sheet_name: str,
+    output: str,
+) -> CsvExportManifest needs { std.sys.Fs } fails { ServiceError } {
+    let sid = resolve_sheet(doc, sheet_name)?
+    let rows = doc.rows(sid) ?? []
+    let cols = doc.columns(sid) ?? []
+    if rows.len() > 0 && cols.len() > MAX_CSV_EXPORT_CELLS / rows.len() {
+        fail ServiceError.new("export_too_large", "CSV export exceeds $MAX_CSV_EXPORT_CELLS cells")
+    }
+    let opts = csv.Options.rfc4180()
+    let buf = std.bytes.Bytes.new()
+    let formula_cells: u64 = 0
+    let inj_cells: u64 = 0
+    for r in 0..rows.len() {
+        for c in 0..cols.len() {
+            if c > 0 { buf.push_byte(',') }
+            let cref = omasheets.core.CellRef { sheet: sid, row: rows[r], column: cols[c] }
+            if doc.cell(cref) is .Some(st) {
+                if st.input is .Formula { .. } { formula_cells += 1 }
+            }
+            let val = doc.value(cref)
+            let text: str = cell_value_text(val)
+            if val is .Text(_) && looks_like_formula_injection(text) {
+                inj_cells += 1
+            }
+            let field_bytes: Vec<u8> = std.bytes.of_str(text)
+            csv.write_field(mut buf, field_bytes.view_of(), opts)
+        }
+        buf.push_str("\r\n")
+    }
+    write_new_output(output, buf.view_of())?
+    CsvExportManifest {
+        format: "csv"
+        output: output.clone()
+        branch: branch_name.clone()
+        sheet: sid
+        sheet_name: sheet_name.clone()
+        rows: rows.len()
+        columns: cols.len()
+        document_digest: doc.digest()
+        formula_cells
+        potential_formula_injection_cells: inj_cells
+        limitations: ["CSV exports calculated values only; formulas, styles, and multi-sheet structure are omitted."]
+    }
+}
+
+priv fn export_xlsx_doc(
+    doc: omasheets.core.Document,
+    branch_name: str,
+    output: str,
+) -> XlsxExportManifest needs { std.sys.Fs } fails { ServiceError } {
+    let export_sheets: Vec<omasheets.xlsx.ExportSheet> = []
+    let sheet_manifests: Vec<XlsxExportSheetManifest> = []
+    let total_cells: u64 = 0
+    let formula_cells: u64 = 0
+    let preserved: u64 = 0
+    let flattened: u64 = 0
+    for sid in doc.sheet_order {
+        let sname: str = doc.sheet_name(sid) ?? "Sheet"
+        let rows = doc.rows(sid) ?? []
+        let cols = doc.columns(sid) ?? []
+        if rows.len() > 0 && cols.len() > MAX_XLSX_EXPORT_CELLS / rows.len() {
+            fail ServiceError.new("export_too_large", "XLSX export exceeds $MAX_XLSX_EXPORT_CELLS cells")
+        }
+        total_cells += rows.len() * cols.len()
+        if total_cells > MAX_XLSX_EXPORT_CELLS {
+            fail ServiceError.new("export_too_large", "XLSX export exceeds $MAX_XLSX_EXPORT_CELLS cells")
+        }
+        let ecells: Vec<omasheets.xlsx.ExportCell> = []
+        for r in 0..rows.len() {
+            for c in 0..cols.len() {
+                let cref = omasheets.core.CellRef { sheet: sid, row: rows[r], column: cols[c] }
+                let val = doc.value(cref)
+                let f_opt: Option<str> = .None
+                if doc.cell(cref) is .Some(st) {
+                    if st.input is .Formula { formula } {
+                        formula_cells += 1
+                        match doc.project_formula(cref, formula) {
+                            .Some(proj) => {
+                                preserved += 1
+                                f_opt = .Some(move proj)
+                            }
+                            .None => {
+                                flattened += 1
+                            }
+                        }
+                    }
+                }
+                if !(val is .Blank) || f_opt.is_some() {
+                    ecells.push(omasheets.xlsx.ExportCell {
+                        row: r.to_u32()
+                        column: c.to_u32()
+                        value: cell_value_to_calc(val)
+                        formula: move f_opt
+                    })
+                }
+            }
+        }
+        sheet_manifests.push(XlsxExportSheetManifest {
+            id: sid
+            name: sname.clone()
+            rows: rows.len()
+            columns: cols.len()
+        })
+        export_sheets.push(omasheets.xlsx.ExportSheet { name: move sname, cells: move ecells })
+    }
+    let bytes = omasheets.xlsx.export_xlsx_bytes(export_sheets.view_of()) catch {
+        e => fail ServiceError.new("export_xlsx", std.text.show(e))
+    }
+    write_new_output(output, bytes.view_of())?
+    let lims: Vec<str> = []
+    if flattened > 0 {
+        lims.push("$flattened formula(s) could not be projected to A1 and were exported as calculated values.")
+    }
+    XlsxExportManifest {
+        format: "xlsx"
+        output: output.clone()
+        branch: branch_name.clone()
+        document_digest: doc.digest()
+        sheets: move sheet_manifests
+        formula_cells
+        formula_cells_preserved: preserved
+        formula_cells_flattened: flattened
+        limitations: move lims
+    }
+}
+
+priv fn import_xlsx_into_store(
+    source_path: str,
+    output_path: str,
+    actor: omasheets.core.Actor,
+    name_opt: Option<str>,
+    ts: i64,
+) -> ImportXlsxManifest needs { std.sys.Fs, omasheets.store.EventStoreBackend } fails { ServiceError } {
+    validate_actor(actor)?
+    let exists: bool = (try std.sys.Fs.exists(output_path)).ok() ?? false
+    if exists {
+        fail ServiceError.new("output_exists", "refusing to overwrite existing native file $output_path")
+    }
+    let raw_bytes = std.sys.Fs.read_regular_bounded(source_path, MAX_NATIVE_IMPORT_BYTES) catch {
+        e => fail ServiceError.new("import_xlsx", std.text.show(e))
+    }
+    let limits = omasheets.xlsx.ImportLimits {
+        max_sheets: MAX_NATIVE_IMPORT_SHEETS
+        max_cells: MAX_NATIVE_IMPORT_CELLS
+        max_formulas: MAX_NATIVE_IMPORT_FORMULAS
+    }
+    let imp = omasheets.xlsx.import_xlsx_bytes(raw_bytes.view_of(), limits) catch {
+        e => fail ServiceError.new("import_xlsx", e.message())
+    }
+    let doc_name: str = name_opt ?? "Imported Workbook"
+    let doc_id = omasheets.core.DocumentId.from_seed("$output_path:$ts")
+    let store = omasheets.store.EventStore.create(output_path, doc_id, doc_name, actor, ts) catch {
+        e => fail map_store_err(e)
+    }
+    defer omasheets.store.EventStore.close_quiet(move store)
+    let main_id = store.branch_id(MAIN_BRANCH) catch { e => fail map_store_err(e) }
+    let sheet_ids: Vec<omasheets.core.SheetId> = []
+    let sheet_manifests: Vec<ImportedSheetManifest> = []
+    let cur_ts: i64 = ts
+    for sh in imp.sheets {
+        cur_ts += 1
+        let ev = store.append(main_id, actor, cur_ts, .AddSheet { name: sh.name.clone() }) catch {
+            e => fail map_store_err(e)
+        }
+        let .AddSheet { sheet: sid, .. } = ev.operation else {
+            fail ServiceError.new("internal", "AddSheet did not yield AddSheet")
+        }
+        let ncols: u64 = if sh.columns > 0 { sh.columns } else { 1 }
+        let nrows: u64 = if sh.rows > 0 { sh.rows } else { 1 }
+        cur_ts += 1
+        let _ = store.append(main_id, actor, cur_ts, .AddColumns { sheet: sid, count: ncols, at: 0 }) catch {
+            e => fail map_store_err(e)
+        }
+        cur_ts += 1
+        let _ = store.append(main_id, actor, cur_ts, .AddRows { sheet: sid, count: nrows, at: 0, table: .None }) catch {
+            e => fail map_store_err(e)
+        }
+        sheet_ids.push(sid)
+        sheet_manifests.push(ImportedSheetManifest {
+            id: sid
+            name: sh.name.clone()
+            rows: nrows
+            columns: ncols
+        })
+    }
+    // Load literal values first, then formulas
+    let cmds: Vec<omasheets.core.Command> = []
+    for src in imp.source_cells {
+        let sidx: u64 = src.cell.sheet.to_u64()
+        if sidx >= sheet_ids.len() { continue }
+        let sid = sheet_ids[sidx]
+        let a1: str = "${omasheets.calc.column_letters(src.cell.column)}${src.cell.row + 1}"
+        if src.formula is .None {
+            let lit: omasheets.core.Literal = match src.stored {
+                .Blank => .Blank
+                .Number(n) => .Number(n)
+                .Text(s) => .Text(s.clone())
+                .Boolean(b) => .Boolean(b)
+                .Error(_) => continue
+            }
+            cmds.push(.SetValue { sheet: sid, a1: move a1, value: move lit })
+        }
+    }
+    if cmds.len() > 0 {
+        let pos: u64 = 0
+        while pos < cmds.len() {
+            let end: u64 = if pos + MAX_COMMAND_BATCH < cmds.len() { pos + MAX_COMMAND_BATCH } else { cmds.len() }
+            let chunk: Vec<omasheets.core.Command> = []
+            for k in pos..end { chunk.push(cmds[k].clone()) }
+            cur_ts += 1
+            let _ = store.append_batch(main_id, actor, cur_ts, chunk.view_of()) catch {
+                e => fail map_store_err(e)
+            }
+            pos = end
+        }
+    }
+    for src in imp.source_cells {
+        let .Some(formula) = src.formula else { continue }
+        let sidx: u64 = src.cell.sheet.to_u64()
+        if sidx >= sheet_ids.len() { continue }
+        let sid = sheet_ids[sidx]
+        let a1: str = "${omasheets.calc.column_letters(src.cell.column)}${src.cell.row + 1}"
+        let fsrc: str = if formula.starts_with("=") { formula.clone() } else { "=$formula" }
+        cur_ts += 1
+        let f_res = try store.append(main_id, actor, cur_ts, .SetFormula { sheet: sid, a1: a1.clone(), source: move fsrc })
+        if f_res.is_err() {
+            // Fall back to cached value when formula is unsupported
+            let lit: omasheets.core.Literal = match src.stored {
+                .Number(n) => .Number(n)
+                .Text(s) => .Text(s.clone())
+                .Boolean(b) => .Boolean(b)
+                _ => continue
+            }
+            cur_ts += 1
+            if (try store.append(main_id, actor, cur_ts, .SetValue { sheet: sid, a1: move a1, value: move lit })) is .Err(_) {
+                // Best-effort cached fallback for unsupported formula cell
+            }
+        }
+    }
+    let summary = build_document_summary(mut store, MAIN_BRANCH)?
+    let p = imp.parity()
+    let manifest = ImportXlsxManifest {
+        source: source_path.clone()
+        output: output_path.clone()
+        source_sha256: imp.source_sha256.clone()
+        date_system: imp.date_system.clone()
+        document: move summary
+        sheets: move sheet_manifests
+        formula_cells_observed: p.formula_cells_observed
+        formula_cells_loaded: p.formula_cells_loaded
+        stored_values_matched: p.stored_values_matched
+        stored_values_mismatched: p.stored_values_mismatched
+        unsupported_formulas: p.unsupported_formulas
+    }
+    move manifest
+}
+
+priv fn find_proposal_meta(
+    doc: omasheets.core.Document,
+    branch: str,
+) -> (omasheets.core.ProposalId, omasheets.core.ProposalStatus, ProposalMetadata) fails { ServiceError } {
+    let found: Option<(omasheets.core.ProposalId, omasheets.core.ProposalStatus, ProposalMetadata)> = .None
+    doc.proposals.for_each { pid, rec =>
+        if found.is_some() { return }
+        if (try std.json.decode<ProposalMetadata>(rec.description)) is .Ok(meta) {
+            if meta.native_branch == branch {
+                found = .Some((pid, rec.status, move meta))
+            }
+        }
+    }
+    match move found {
+        .Some(v) => move v
+        .None => fail ServiceError.new("invalid_proposal", "branch $branch does not contain a native agent proposal")
+    }
+}
+
+priv fn propose_native(
+    mut store: omasheets.store.EventStore,
+    expected_rev: str,
+    ts: i64,
+    proposal: Proposal,
+) -> str needs { omasheets.store.EventStoreBackend } fails { ServiceError } {
+    let encoded: str = std.json.encode(proposal)
+    if proposal.commands.len() == 0 || proposal.commands.len() > 500 || encoded.len() > 1_048_576 {
+        fail ServiceError.new("invalid_proposal", "a proposal needs 1..=500 commands within 1 MiB")
+    }
+    if proposal.goal.trim().is_empty()
+        || proposal.explanation.trim().is_empty()
+        || proposal.evidence.len() == 0
+    {
+        fail ServiceError.new("invalid_proposal", "provide non-empty goal, explanation, and evidence")
+    }
+    for cmd in proposal.commands {
+        let allowed: bool = match cmd {
+            .SetValue { .. } | .SetFormula { .. } | .ClearCell { .. } | .AddCheck { .. } | .WatchOutput { .. } => true
+            _ => false
+        }
+        if !allowed {
+            fail ServiceError.new("invalid_proposal", "native proposals support cell edits, checks, and watched outputs only")
+        }
+    }
+    let main_id = store.branch_id(MAIN_BRANCH) catch { e => fail map_store_err(e) }
+    let main_doc = store.document(main_id) catch { e => fail map_store_err(e) }
+    if document_revision(main_doc) != expected_rev {
+        fail ServiceError.new("document_changed", "workbook changed; inspect its current revision before proposing")
+    }
+    let oid = omasheets.core.ObjectId.from_seed("$expected_rev:$ts:$encoded")
+    let branch: str = "proposal-${oid.to_hex()}"
+    let meta = ProposalMetadata {
+        native_branch: branch.clone()
+        goal: proposal.goal.clone()
+        explanation: proposal.explanation.clone()
+        assumptions: proposal.assumptions.clone()
+        evidence: proposal.evidence.clone()
+    }
+    let desc: str = std.json.encode(meta)
+    let cmds: Vec<omasheets.core.Command> = [.Propose { description: move desc }]
+    for c in proposal.commands { cmds.push(c.clone()) }
+    let agent = omasheets.core.Actor.new(.Agent, "omasheets-agent")
+    let _ = store.create_branch_with_commands(main_id, branch, agent, ts, cmds.view_of()) catch {
+        e => fail map_store_err(e)
+    }
+    move branch
+}
+
+priv fn review_native(
+    mut store: omasheets.store.EventStore,
+    branch: str,
+) -> Review needs { omasheets.store.EventStoreBackend } fails { ServiceError } {
+    let source = store.branch_id(branch) catch { e => fail map_store_err(e) }
+    let target = store.branch_id(MAIN_BRANCH) catch { e => fail map_store_err(e) }
+    let src_doc = store.document(source) catch { e => fail map_store_err(e) }
+    let pinfo = find_proposal_meta(src_doc, branch)?
+    let status = pinfo.1
+    let meta = pinfo.2
+    let src_rev: str = document_revision(src_doc)
+    let diff = store.diff_branches(source, target) catch { e => fail map_store_err(e) }
+    let cand = store.preview_merge(source, target) catch { e => fail map_store_err(e) }
+    let checks = cand.check_results()
+    let tgt_doc = store.document(target) catch { e => fail map_store_err(e) }
+    let tgt_rev: str = document_revision(tgt_doc)
+    let seen: Set<omasheets.core.CellRef> = Set.new()
+    let ids: Vec<omasheets.core.CellRef> = []
+    for sid in tgt_doc.sheet_order {
+        for c in tgt_doc.cells_in_view(sid) {
+            if seen.insert(c) { ids.push(c) }
+        }
+    }
+    for sid in cand.sheet_order {
+        for c in cand.cells_in_view(sid) {
+            if seen.insert(c) { ids.push(c) }
+        }
+    }
+    let changes: Vec<CellChange> = []
+    let truncated: bool = for cell in ids {
+        let before = cell_report(tgt_doc, cell)
+        let after = cell_report(cand, cell)
+        let diff_val: bool = before.value != after.value
+        let diff_st: bool = before.state != after.state
+        if diff_val || diff_st {
+            if changes.len() >= 1_000 {
+                break true
+            }
+            let sname: str = cand.sheet_name(cell.sheet) ?? "Deleted sheet"
+            changes.push(CellChange { sheet: move sname, before: move before, after: move after })
+        }
+    } else { false }
+    let checks_ok: bool = for ch in checks {
+        if ch.severity == .Error && !ch.passed { break false }
+    } else { true }
+    let status_str: str = match status {
+        .Pending => "pending"
+        .Accepted => "accepted"
+        .Rejected => "rejected"
+    }
+    let can_approve: bool = status == .Pending && diff.conflicts.len() == 0 && checks_ok
+    Review {
+        branch: branch.clone()
+        status: move status_str
+        source_revision: move src_rev
+        target_revision: move tgt_rev
+        goal: meta.goal.clone()
+        explanation: meta.explanation.clone()
+        assumptions: meta.assumptions.clone()
+        evidence: meta.evidence.clone()
+        diff: move diff
+        checks: move checks
+        cells: move changes
+        truncated
+        unsupported_operations: []
+        can_approve
+    }
+}
+
+/// Dispatches one JSON-wire `Request` against open document stores.
+pub fn Service.handle(
+    mut svc: Service,
+    request: Request,
+) -> Response needs { std.sys.Clock, std.sys.Fs, omasheets.store.EventStoreBackend } fails { ServiceError } {
+    match request {
+        .Create { path, name, actor } => {
+            validate_actor(actor)?
+            let exists: bool = (try std.sys.Fs.exists(path)).ok() ?? false
+            if exists {
+                fail ServiceError.new("file_exists", "refusing to overwrite existing store $path")
+            }
+            let ts: i64 = svc.next_timestamp()
+            let doc_id = omasheets.core.DocumentId.from_seed("$path:$name:$ts")
+            let store = omasheets.store.EventStore.create(path, doc_id, name, actor, ts) catch {
+                e => fail map_store_err(e)
+            }
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let summary = build_document_summary(mut store, MAIN_BRANCH)?
+            .Document { document: move summary }
+        }
+        .Open { path } => {
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let summary = build_document_summary(mut store, MAIN_BRANCH)?
+            .Document { document: move summary }
+        }
+        .Close { path } => {
+            if (try omasheets.store.EventStore.open(path)) is .Ok(st) {
+                omasheets.store.EventStore.close(move st) catch { e => fail map_store_err(e) }
+            }
+            .Closed { path: path.clone() }
+        }
+        .Document { path, branch } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let summary = build_document_summary(mut store, bname)?
+            .Document { document: move summary }
+        }
+        .Revision { path, branch } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            let doc = store.document(bid) catch { e => fail map_store_err(e) }
+            let rev = document_revision(doc)
+            let dig = doc.digest()
+            let cnt = doc.event_count
+            .Revision { revision: move rev, digest: move dig, event_count: cnt }
+        }
+        .Cells { path, branch, sheet, start, limit } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            let lim: u64 = limit ?? DEFAULT_CELL_PAGE
+            if lim == 0 || lim > MAX_CELL_PAGE {
+                fail ServiceError.new("invalid_page", "limit must be 1..=$MAX_CELL_PAGE")
+            }
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            let doc = store.document(bid) catch { e => fail map_store_err(e) }
+            let sid = resolve_sheet(doc, sheet)?
+            let all_cells = doc.cells_in_view(sid)
+            let total: u64 = all_cells.len()
+            let end: u64 = if start + lim < total { start + lim } else { total }
+            let reports: Vec<CellReport> = []
+            if start < total {
+                for i in start..end { reports.push(cell_report(doc, all_cells[i])) }
+            }
+            let next: Option<u64> = if end < total { .Some(end) } else { .None }
+            .Cells { page: CellPage { sheet: sid, start, total, cells: move reports, next } }
+        }
+        .GridPage { path, branch, sheet, row_start, column_start, rows, columns } => {
+            if rows == 0 || columns == 0 || rows > MAX_GRID_PAGE_CELLS / columns {
+                fail ServiceError.new("invalid_page", "grid page must contain 1..=$MAX_GRID_PAGE_CELLS cells")
+            }
+            let bname: str = branch ?? MAIN_BRANCH
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            let doc = store.document(bid) catch { e => fail map_store_err(e) }
+            let sid = resolve_sheet(doc, sheet)?
+            let rids = doc.rows(sid) ?? []
+            let cids = doc.columns(sid) ?? []
+            let r_end: u64 = if row_start + rows < rids.len() { row_start + rows } else { rids.len() }
+            let c_end: u64 = if column_start + columns < cids.len() { column_start + columns } else { cids.len() }
+            let cells: Vec<GridCell> = []
+            for r in row_start..r_end {
+                for c in column_start..c_end {
+                    let cref = omasheets.core.CellRef { sheet: sid, row: rids[r], column: cids[c] }
+                    let val = doc.value(cref)
+                    let f_opt: Option<str> = .None
+                    if doc.cell(cref) is .Some(st) {
+                        if st.input is .Formula { formula } {
+                            f_opt = doc.project_formula(cref, formula)
+                        }
+                    }
+                    if !(val is .Blank) || f_opt.is_some() {
+                        cells.push(GridCell {
+                            row: r
+                            column: c
+                            a1: doc.project_a1(cref)
+                            value: move val
+                            formula: move f_opt
+                            note: ""
+                        })
+                    }
+                }
+            }
+            .GridPage {
+                page: GridPage { sheet: sid, row_start, column_start, rows, columns, cells: move cells }
+            }
+        }
+        .Cell { path, branch, sheet, a1 } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            let doc = store.document(bid) catch { e => fail map_store_err(e) }
+            let sid = resolve_sheet(doc, sheet)?
+            let cref = doc.resolve_a1(sid, a1) catch { e => fail ServiceError.new("invalid_a1", std.text.show(e)) }
+            let rep = cell_report(doc, cref)
+            .Cell { cell: move rep }
+        }
+        .Lineage { path, branch, sheet, a1 } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            let doc = store.document(bid) catch { e => fail map_store_err(e) }
+            let sid = resolve_sheet(doc, sheet)?
+            let cref = doc.resolve_a1(sid, a1) catch { e => fail ServiceError.new("invalid_a1", std.text.show(e)) }
+            let lin = doc.lineage(cref)
+            .Lineage { lineage: move lin }
+        }
+        .Append { path, branch, actor, command } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            enforce_branch_write_policy(bname, actor)?
+            let ts: i64 = svc.next_timestamp()
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            let ev = store.append(bid, actor, ts, command) catch { e => fail map_store_err(e) }
+            let doc = store.document(bid) catch { e => fail map_store_err(e) }
+            let rev = document_revision(doc)
+            .Appended { event: move ev, revision: move rev }
+        }
+        .AppendBatch { path, branch, actor, commands, expected_digest, expected_revision } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            enforce_branch_write_policy(bname, actor)?
+            if commands.len() == 0 || commands.len() > MAX_COMMAND_BATCH {
+                fail ServiceError.new("invalid_batch", "batch must contain 1..=$MAX_COMMAND_BATCH commands")
+            }
+            let ts: i64 = svc.next_timestamp()
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            let doc_before = store.document(bid) catch { e => fail map_store_err(e) }
+            if expected_digest is .Some(ed) && doc_before.digest() != ed {
+                fail ServiceError.new("document_changed", "expected digest mismatch")
+            }
+            if expected_revision is .Some(er) && document_revision(doc_before) != er {
+                fail ServiceError.new("document_changed", "expected revision mismatch")
+            }
+            let evs = store.append_batch(bid, actor, ts, commands.view_of()) catch { e => fail map_store_err(e) }
+            let doc_after = store.document(bid) catch { e => fail map_store_err(e) }
+            let rev = document_revision(doc_after)
+            .AppendedBatch { events: move evs, revision: move rev }
+        }
+        .Branch { path, name, from, actor } => {
+            validate_actor(actor)?
+            let from_name: str = from ?? MAIN_BRANCH
+            let ts: i64 = svc.next_timestamp()
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let from_id = store.branch_id(from_name) catch { e => fail map_store_err(e) }
+            let bid = store.create_branch(from_id, name, actor, ts) catch { e => fail map_store_err(e) }
+            .Branched { branch: name.clone(), id: bid }
+        }
+        .Check { path, branch } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            let checks = store.check(bid) catch { e => fail map_store_err(e) }
+            let passed: bool = for ch in checks {
+                if ch.severity == .Error && !ch.passed { break false }
+            } else { true }
+            .Checks { checks: move checks, passed }
+        }
+        .Diff { path, source, target } => {
+            let tname: str = target ?? MAIN_BRANCH
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let sid = store.branch_id(source) catch { e => fail map_store_err(e) }
+            let tid = store.branch_id(tname) catch { e => fail map_store_err(e) }
+            let diff = store.diff_branches(sid, tid) catch { e => fail map_store_err(e) }
+            .Diff { diff: move diff }
+        }
+        .Merge { path, source, target, approver } => {
+            validate_actor(approver)?
+            let tname: str = target ?? MAIN_BRANCH
+            let ts: i64 = svc.next_timestamp()
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let sid = store.branch_id(source) catch { e => fail map_store_err(e) }
+            let tid = store.branch_id(tname) catch { e => fail map_store_err(e) }
+            let report = store.merge_branch(sid, tid, approver, ts) catch { e => fail map_store_err(e) }
+            .Merged { report: move report }
+        }
+        .ExportCsv { path, branch, sheet, output } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            let doc = store.document(bid) catch { e => fail map_store_err(e) }
+            let manifest = export_csv_doc(doc, bname, sheet, output)?
+            .ExportedCsv { manifest: move manifest }
+        }
+        .ExportXlsx { path, branch, output } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            let doc = store.document(bid) catch { e => fail map_store_err(e) }
+            let manifest = export_xlsx_doc(doc, bname, output)?
+            .ExportedXlsx { manifest: move manifest }
+        }
+        .ImportXlsx { source, output, actor, name } => {
+            let ts: i64 = svc.next_timestamp()
+            let manifest = import_xlsx_into_store(source, output, actor, name, ts)?
+            .ImportedXlsx { manifest: move manifest }
+        }
+        .ProposeNative { path, expected_revision, proposal } => {
+            let ts: i64 = svc.next_timestamp()
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let branch = propose_native(mut store, expected_revision, ts, proposal)?
+            .Proposed { branch: move branch }
+        }
+        .ReviewNative { path, source } => {
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let rev = review_native(mut store, source)?
+            .Reviewed { review: move rev }
+        }
+        .ApproveNative { path, source, source_revision, target_revision } => {
+            let ts: i64 = svc.next_timestamp()
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let rev = review_native(mut store, source)?
+            if rev.source_revision != source_revision || rev.target_revision != target_revision {
+                fail ServiceError.new("document_changed", "proposal or main changed since review")
+            }
+            if !rev.can_approve {
+                fail ServiceError.new("cannot_approve", "proposal cannot be approved (conflicts, failing checks, or closed)")
+            }
+            let sid = store.branch_id(source) catch { e => fail map_store_err(e) }
+            let tid = store.branch_id(MAIN_BRANCH) catch { e => fail map_store_err(e) }
+            let human = omasheets.core.Actor.new(.Human, "omasheets-review")
+            let rep = store.merge_branch(sid, tid, human, ts) catch { e => fail map_store_err(e) }
+            .Approved { report: move rep }
+        }
+        .RejectNative { path, source, source_revision, reason } => {
+            let ts: i64 = svc.next_timestamp()
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let sid = store.branch_id(source) catch { e => fail map_store_err(e) }
+            let src_doc = store.document(sid) catch { e => fail map_store_err(e) }
+            if document_revision(src_doc) != source_revision {
+                fail ServiceError.new("document_changed", "proposal changed since review")
+            }
+            let pinfo = find_proposal_meta(src_doc, source)?
+            let human = omasheets.core.Actor.new(.Human, "omasheets-review")
+            let _ = store.append(sid, human, ts, .RejectProposal { proposal: pinfo.0, reason: reason.clone() }) catch {
+                e => fail map_store_err(e)
+            }
+            .Rejected { branch: source.clone() }
+        }
+        .Snapshot { path, branch } => {
+            let bname: str = branch ?? MAIN_BRANCH
+            let store = open_store(path)?
+            defer omasheets.store.EventStore.close_quiet(move store)
+            let bid = store.branch_id(bname) catch { e => fail map_store_err(e) }
+            store.save_snapshot(bid) catch { e => fail map_store_err(e) }
+            let doc = store.document(bid) catch { e => fail map_store_err(e) }
+            let dig = doc.digest()
+            .Snapshotted { branch: bname.clone(), digest: move dig }
+        }
+    }
+}

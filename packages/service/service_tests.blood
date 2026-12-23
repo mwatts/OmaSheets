@@ -1,0 +1,218 @@
+namespace omasheets.service
+
+test "service lifecycle exports csv and xlsx and enforces agent main policy" {
+    provide { std.sys.Host, omasheets.store.EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-service-test")?
+        defer std.r#test.TempDir.close(move dir)?
+        let store_path = std.path.join(dir.path(), "book.omasheets")
+        let human = omasheets.core.Actor.new(.Human, "alice")
+        let agent = omasheets.core.Actor.new(.Agent, "bot")
+        let svc = Service.new()
+
+        let r1 = svc.handle(.Create { path: store_path.clone(), name: "Budget", actor: human.clone() })?
+        assert r1 is .Document { .. }
+
+        let r2 = svc.handle(.Append {
+            path: store_path.clone()
+            branch: .None
+            actor: human.clone()
+            command: .AddSheet { name: "Sheet1" }
+        })?
+        let .Appended { event: add_ev, .. } = move r2 else { assert false; return }
+        let .AddSheet { sheet: sid, .. } = add_ev.operation else { assert false; return }
+
+        let _ = svc.handle(.AppendBatch {
+            path: store_path.clone()
+            branch: .None
+            actor: human.clone()
+            commands: [
+                .AddColumns { sheet: sid, count: 4, at: 0 }
+                .AddRows { sheet: sid, count: 4, at: 0, table: .None }
+                .SetValue { sheet: sid, a1: "A1", value: .Number(10.0) }
+                .SetValue { sheet: sid, a1: "A2", value: .Number(25.0) }
+                .SetFormula { sheet: sid, a1: "A3", source: "=SUM(A1:A2)" }
+            ]
+            expected_digest: .None
+            expected_revision: .None
+        })?
+
+        let c_rep = svc.handle(.Cell { path: store_path.clone(), branch: .None, sheet: "Sheet1", a1: "A3" })?
+        let .Cell { cell } = move c_rep else { assert false; return }
+        assert cell.value == .Number(35.0)
+
+        // Agent cannot append directly to main
+        let blocked = try svc.handle(.Append {
+            path: store_path.clone()
+            branch: .None
+            actor: agent.clone()
+            command: .SetValue { sheet: sid, a1: "A1", value: .Number(99.0) }
+        })
+        assert blocked.is_err()
+
+        // CSV export (pkg/csv)
+        let csv_path = std.path.join(dir.path(), "out.csv")
+        let csv_resp = svc.handle(.ExportCsv {
+            path: store_path.clone()
+            branch: .None
+            sheet: "Sheet1"
+            output: csv_path.clone()
+        })?
+        let .ExportedCsv { manifest: cm } = move csv_resp else { assert false; return }
+        assert cm.formula_cells == 1
+        let csv_text = std.sys.Fs.read_text(csv_path)?
+        assert csv_text.contains("35")
+
+        // XLSX export (packages/xlsx) -> re-import parity check
+        let xlsx_path = std.path.join(dir.path(), "out.xlsx")
+        let xlsx_resp = svc.handle(.ExportXlsx {
+            path: store_path.clone()
+            branch: .None
+            output: xlsx_path.clone()
+        })?
+        let .ExportedXlsx { manifest: xm } = move xlsx_resp else { assert false; return }
+        assert xm.formula_cells_preserved == 1
+
+        let native_from_xlsx = std.path.join(dir.path(), "reimported.omasheets")
+        let imp_resp = svc.handle(.ImportXlsx {
+            source: xlsx_path.clone()
+            output: native_from_xlsx.clone()
+            actor: human.clone()
+            name: .Some("RoundTrip")
+        })?
+        let .ImportedXlsx { manifest: im } = move imp_resp else { assert false; return }
+        assert im.stored_values_matched == 1
+        assert im.stored_values_mismatched == 0
+
+        // Agent proposal + human review + approval
+        let rev_resp = svc.handle(.Revision { path: store_path.clone(), branch: .None })?
+        let .Revision { revision: rev0, .. } = move rev_resp else { assert false; return }
+        let prop_resp = svc.handle(.ProposeNative {
+            path: store_path.clone()
+            expected_revision: rev0.clone()
+            proposal: Proposal {
+                goal: "Update A1"
+                explanation: "Increase first input from 10 to 50"
+                assumptions: ["Approved budget"]
+                evidence: ["Q1 memo"]
+                commands: [.SetValue { sheet: sid, a1: "A1", value: .Number(50.0) }]
+            }
+        })?
+        let .Proposed { branch: pbranch } = move prop_resp else { assert false; return }
+        let review_resp = svc.handle(.ReviewNative { path: store_path.clone(), source: pbranch.clone() })?
+        let .Reviewed { review: rv } = move review_resp else { assert false; return }
+        assert rv.can_approve
+        assert rv.cells.len() >= 1
+
+        let _ = svc.handle(.ApproveNative {
+            path: store_path.clone()
+            source: pbranch.clone()
+            source_revision: rv.source_revision.clone()
+            target_revision: rv.target_revision.clone()
+        })?
+
+        let after_rep = svc.handle(.Cell { path: store_path.clone(), branch: .None, sheet: "Sheet1", a1: "A3" })?
+        let .Cell { cell: c_after } = move after_rep else { assert false; return }
+        assert c_after.value == .Number(75.0)
+
+        svc.close_all()
+    }
+}
+
+test "unix socket stream enforces session token and serves json lines" {
+    provide { std.sys.Host, omasheets.store.EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-sock-test")?
+        defer std.r#test.TempDir.close(move dir)?
+        let store_path = std.path.join(dir.path(), "sock.omasheets")
+        let pair = std.sys.Unix.pair()?
+        let client_fd = move pair.0
+        let server_fd = move pair.1
+        defer std.sys.Net.close_quiet(move client_fd)
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        let tok = "0123456789abcdef"
+        let req = Request.Create {
+            path: store_path.clone()
+            name: "SocketBook"
+            actor: omasheets.core.Actor.new(.Human, "bob")
+        }
+        let payload: str = "$tok\n${std.json.encode(req)}\n"
+        std.sys.Net.send(client_fd, std.bytes.of_str(payload).view_of())?
+        std.sys.Net.shutdown_write(client_fd)?
+
+        let svc = Service.new()
+        serve_stream(server_fd, tok, mut svc)?
+        svc.close_all()
+
+        let rx = std.bytes.Bytes.new()
+        let reply = read_line_from_socket(client_fd, mut rx)?
+        assert reply.is_some()
+        let .Some(rline) = move reply else { assert false; return }
+        let env = std.json.decode<Envelope>(rline)?
+        assert env.ok
+    }
+}
+
+test "service runs zero-disk with MemFs, Clock.Test, and EventStoreBackend.Memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, omasheets.store.EventStoreBackend.Memory } {
+        let store_path: str = "/mem/budget.omasheets"
+        let human = omasheets.core.Actor.new(.Human, "alice")
+        let svc = Service.new()
+
+        std.sys.Clock.Test.advance(std.time.millis(10_000))
+        let r1 = svc.handle(.Create { path: store_path.clone(), name: "ZeroDisk", actor: human.clone() })?
+        assert r1 is .Document { .. }
+
+        let r2 = svc.handle(.Append {
+            path: store_path.clone()
+            branch: .None
+            actor: human.clone()
+            command: .AddSheet { name: "Sheet1" }
+        })?
+        let .Appended { event: add_ev, .. } = move r2 else { assert false; return }
+        let .AddSheet { sheet: sid, .. } = add_ev.operation else { assert false; return }
+
+        let _ = svc.handle(.AppendBatch {
+            path: store_path.clone()
+            branch: .None
+            actor: human.clone()
+            commands: [
+                .AddColumns { sheet: sid, count: 3, at: 0 }
+                .AddRows { sheet: sid, count: 3, at: 0, table: .None }
+                .SetValue { sheet: sid, a1: "A1", value: .Number(15.0) }
+                .SetValue { sheet: sid, a1: "A2", value: .Number(27.0) }
+                .SetFormula { sheet: sid, a1: "A3", source: "=SUM(A1:A2)" }
+            ]
+            expected_digest: .None
+            expected_revision: .None
+        })?
+
+        // Export CSV & XLSX into MemFs (zero real disk I/O)
+        let csv_resp = svc.handle(.ExportCsv {
+            path: store_path.clone()
+            branch: .None
+            sheet: "Sheet1"
+            output: "/mem/out.csv"
+        })?
+        assert csv_resp is .ExportedCsv { .. }
+        let csv_text = std.sys.Fs.read_text("/mem/out.csv")?
+        assert csv_text.contains("42")
+
+        let xlsx_resp = svc.handle(.ExportXlsx {
+            path: store_path.clone()
+            branch: .None
+            output: "/mem/out.xlsx"
+        })?
+        assert xlsx_resp is .ExportedXlsx { .. }
+
+        // Re-import XLSX from MemFs into a second in-memory store
+        let imp_resp = svc.handle(.ImportXlsx {
+            source: "/mem/out.xlsx"
+            output: "/mem/reimported.omasheets"
+            actor: human.clone()
+            name: .Some("MemRoundTrip")
+        })?
+        let .ImportedXlsx { manifest: im } = move imp_resp else { assert false; return }
+        assert im.stored_values_matched == 1
+        assert im.stored_values_mismatched == 0
+    }
+}

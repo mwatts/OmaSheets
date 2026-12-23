@@ -1,0 +1,362 @@
+/// Wire-compatible JSON-line Request, Response, and ServiceError types for OmaSheets Service.
+/// Parquet export is intentionally omitted.
+namespace omasheets.service
+
+pub const MAX_CELL_PAGE: u64 = 10_000
+pub const MAX_GRID_PAGE_CELLS: u64 = 10_000
+pub const MAX_COMMAND_BATCH: u64 = 1_000
+pub const MAX_CSV_EXPORT_CELLS: u64 = 10_000_000
+pub const MAX_XLSX_EXPORT_CELLS: u64 = 10_000_000
+pub const MAX_NATIVE_IMPORT_CELLS: u64 = 100_000
+pub const MAX_NATIVE_IMPORT_BYTES: u64 = 50 * 1024 * 1024
+pub const MAX_NATIVE_IMPORT_SHEETS: u64 = 64
+pub const MAX_NATIVE_IMPORT_FORMULAS: u64 = 100_000
+pub const DEFAULT_CELL_PAGE: u64 = 1_000
+pub const MAX_ACTOR_CHARS: u64 = 128
+pub const MAX_LINE_BYTES: u64 = 4 * 1024 * 1024
+pub const MAIN_BRANCH: str = "main"
+
+@derive(Eq, Show, std.Json)
+pub struct ServiceError {
+    pub code: str
+    pub message: str
+}
+
+pub fn ServiceError.new(code: str, message: str) -> ServiceError {
+    ServiceError { code: code.clone(), message: message.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Proposal {
+    pub goal: str
+    pub explanation: str
+    pub assumptions: Vec<str>
+    pub evidence: Vec<str>
+    pub commands: Vec<omasheets.core.Command>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProposalMetadata {
+    pub native_branch: str
+    pub goal: str
+    pub explanation: str
+    pub assumptions: Vec<str>
+    pub evidence: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum Request {
+    Create {
+        path: str
+        name: str
+        actor: omasheets.core.Actor
+    }
+    Open {
+        path: str
+    }
+    Close {
+        path: str
+    }
+    Document {
+        path: str
+        branch: Option<str> = .None
+    }
+    Revision {
+        path: str
+        branch: Option<str> = .None
+    }
+    Cells {
+        path: str
+        branch: Option<str> = .None
+        sheet: str
+        start: u64 = 0
+        limit: Option<u64> = .None
+    }
+    GridPage {
+        path: str
+        branch: Option<str> = .None
+        sheet: str
+        row_start: u64
+        column_start: u64
+        rows: u64
+        columns: u64
+    }
+    Cell {
+        path: str
+        branch: Option<str> = .None
+        sheet: str
+        a1: str
+    }
+    Lineage {
+        path: str
+        branch: Option<str> = .None
+        sheet: str
+        a1: str
+    }
+    Append {
+        path: str
+        branch: Option<str> = .None
+        actor: omasheets.core.Actor
+        command: omasheets.core.Command
+    }
+    AppendBatch {
+        path: str
+        branch: Option<str> = .None
+        actor: omasheets.core.Actor
+        commands: Vec<omasheets.core.Command>
+        expected_digest: Option<str> = .None
+        expected_revision: Option<str> = .None
+    }
+    Branch {
+        path: str
+        name: str
+        from: Option<str> = .None
+        actor: omasheets.core.Actor
+    }
+    Check {
+        path: str
+        branch: Option<str> = .None
+    }
+    Diff {
+        path: str
+        source: str
+        target: Option<str> = .None
+    }
+    Merge {
+        path: str
+        source: str
+        target: Option<str> = .None
+        approver: omasheets.core.Actor
+    }
+    ExportCsv {
+        path: str
+        branch: Option<str> = .None
+        sheet: str
+        output: str
+    }
+    ExportXlsx {
+        path: str
+        branch: Option<str> = .None
+        output: str
+    }
+    ImportXlsx {
+        source: str
+        output: str
+        actor: omasheets.core.Actor
+        name: Option<str> = .None
+    }
+    ProposeNative {
+        path: str
+        expected_revision: str
+        proposal: Proposal
+    }
+    ReviewNative {
+        path: str
+        source: str
+    }
+    ApproveNative {
+        path: str
+        source: str
+        source_revision: str
+        target_revision: str
+    }
+    RejectNative {
+        path: str
+        source: str
+        source_revision: str
+        reason: str
+    }
+    Snapshot {
+        path: str
+        branch: Option<str> = .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ColumnSummary {
+    pub id: omasheets.core.ColumnId
+    pub position: u64
+    pub declared: omasheets.core.ColumnType
+    pub inferred: omasheets.core.InferredColumnType
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SheetSummary {
+    pub id: omasheets.core.SheetId
+    pub name: str
+    pub rows: u64
+    pub columns: u64
+    pub cells: u64
+    pub column_types: Vec<ColumnSummary>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DocumentSummary {
+    pub id: omasheets.core.DocumentId
+    pub name: str
+    pub branch: str
+    pub branches: Vec<str>
+    pub head: Option<omasheets.core.EventId>
+    pub event_count: u64
+    pub digest: str
+    pub revision: str
+    pub sheets: Vec<SheetSummary>
+    pub checks: u64
+    pub watches: u64
+    pub load: Option<omasheets.store.LoadReport>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CellReport {
+    pub cell: omasheets.core.CellRef
+    pub a1: Option<str>
+    pub value: omasheets.core.CellValue
+    pub state: Option<omasheets.core.CellState>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CellPage {
+    pub sheet: omasheets.core.SheetId
+    pub start: u64
+    pub total: u64
+    pub cells: Vec<CellReport>
+    pub next: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GridCell {
+    pub row: u64
+    pub column: u64
+    pub a1: Option<str>
+    pub value: omasheets.core.CellValue
+    pub formula: Option<str>
+    pub note: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GridPage {
+    pub sheet: omasheets.core.SheetId
+    pub row_start: u64
+    pub column_start: u64
+    pub rows: u64
+    pub columns: u64
+    pub cells: Vec<GridCell>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CsvExportManifest {
+    pub format: str
+    pub output: str
+    pub branch: str
+    pub sheet: omasheets.core.SheetId
+    pub sheet_name: str
+    pub rows: u64
+    pub columns: u64
+    pub document_digest: str
+    pub formula_cells: u64
+    pub potential_formula_injection_cells: u64
+    pub limitations: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct XlsxExportSheetManifest {
+    pub id: omasheets.core.SheetId
+    pub name: str
+    pub rows: u64
+    pub columns: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct XlsxExportManifest {
+    pub format: str
+    pub output: str
+    pub branch: str
+    pub document_digest: str
+    pub sheets: Vec<XlsxExportSheetManifest>
+    pub formula_cells: u64
+    pub formula_cells_preserved: u64
+    pub formula_cells_flattened: u64
+    pub limitations: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ImportedSheetManifest {
+    pub id: omasheets.core.SheetId
+    pub name: str
+    pub rows: u64
+    pub columns: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ImportXlsxManifest {
+    pub source: str
+    pub output: str
+    pub source_sha256: str
+    pub date_system: str
+    pub document: DocumentSummary
+    pub sheets: Vec<ImportedSheetManifest>
+    pub formula_cells_observed: u64
+    pub formula_cells_loaded: u64
+    pub stored_values_matched: u64
+    pub stored_values_mismatched: u64
+    pub unsupported_formulas: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CellChange {
+    pub sheet: str
+    pub before: CellReport
+    pub after: CellReport
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Review {
+    pub branch: str
+    pub status: str
+    pub source_revision: str
+    pub target_revision: str
+    pub goal: str
+    pub explanation: str
+    pub assumptions: Vec<str>
+    pub evidence: Vec<str>
+    pub diff: omasheets.store.BranchDiff
+    pub checks: Vec<omasheets.core.CheckResult>
+    pub cells: Vec<CellChange>
+    pub truncated: bool
+    pub unsupported_operations: Vec<str>
+    pub can_approve: bool
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum Response {
+    Document { document: DocumentSummary }
+    Closed { path: str }
+    Revision { revision: str, digest: str, event_count: u64 }
+    Cells { page: CellPage }
+    GridPage { page: GridPage }
+    Cell { cell: CellReport }
+    Lineage { lineage: Option<omasheets.core.Lineage> }
+    Appended { event: omasheets.core.Event, revision: str }
+    AppendedBatch { events: Vec<omasheets.core.Event>, revision: str }
+    Branched { branch: str, id: omasheets.core.BranchId }
+    Checks { checks: Vec<omasheets.core.CheckResult>, passed: bool }
+    Diff { diff: omasheets.store.BranchDiff }
+    Merged { report: omasheets.store.MergeReport }
+    ExportedCsv { manifest: CsvExportManifest }
+    ExportedXlsx { manifest: XlsxExportManifest }
+    ImportedXlsx { manifest: ImportXlsxManifest }
+    Proposed { branch: str }
+    Reviewed { review: Review }
+    Approved { report: omasheets.store.MergeReport }
+    Rejected { branch: str }
+    Snapshotted { branch: str, digest: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Envelope {
+    pub ok: bool
+    pub response: Option<Response> = .None
+    pub error: Option<ServiceError> = .None
+}

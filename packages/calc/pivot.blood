@@ -1,0 +1,455 @@
+namespace omasheets.calc.pivot
+
+priv const MONTHS: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PivotGroupBy {
+    Years
+    Quarters
+    Months
+}
+
+@derive(Eq, Show)
+pub struct PivotDateGroup {
+    pub base: u64
+    pub by: PivotGroupBy
+    pub start: f64
+    pub end: f64
+    pub items: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum PivotScalar {
+    Blank
+    Number(f64)
+    Text(str)
+}
+
+@derive(Eq, Show)
+pub struct PivotCacheField {
+    pub name: str
+    pub shared: Vec<PivotScalar>
+    pub group: Option<PivotDateGroup>
+}
+
+@derive(Eq, Show)
+pub struct PivotCache {
+    pub fields: Vec<PivotCacheField>
+    pub records: Vec<Vec<PivotScalar>>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PivotAggregate {
+    Sum
+    Unsupported
+}
+
+@derive(Eq, Show)
+pub struct PivotDataField {
+    pub name: str
+    pub source: u64
+    pub aggregate: PivotAggregate
+}
+
+@derive(Copy, Eq, Show)
+pub struct PivotDateFilter {
+    pub field: u64
+    pub low: f64
+    pub high: f64
+    pub low_inclusive: bool
+    pub high_inclusive: bool
+    pub negated: bool
+}
+
+@derive(Eq, Show)
+pub struct PivotVisibleItems {
+    pub field: u64
+    pub items: Vec<u64>
+}
+
+@derive(Eq, Show)
+pub struct PivotTable {
+    pub sheet: u32
+    pub first_row: u32
+    pub last_row: u32
+    pub first_column: u32
+    pub last_column: u32
+    pub cache: u64
+    pub data_fields: Vec<PivotDataField>
+    pub axis_fields: Vec<u64>
+    pub filters: Vec<PivotDateFilter>
+    pub visible_items: Vec<PivotVisibleItems>
+}
+
+priv fn parse_i64_view(s: view str) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    let start: u64 = 0
+    let neg: bool = false
+    if s.byte(0) == '-' {
+        neg = true
+        start = 1
+    } else if s.byte(0) == '+' {
+        start = 1
+    }
+    if start >= s.len() { return .None }
+    let acc: i64 = 0
+    for i in start..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        if acc > 922_337_203_685_477_580 { return .None }
+        acc = acc * 10 + (b - '0').to_i64()
+    }
+    if neg { .Some(-acc) } else { .Some(acc) }
+}
+
+pub fn cache_datetime_serial(text: str) -> Option<f64> {
+    let t: view str = text.trim_view()
+    while t.len() > 0 && t.byte(t.len() - 1) == 'Z' {
+        t = t[0..t.len() - 1]
+    }
+    if t.len() == 0 { return .None }
+    let sep: Option<u64> = .None
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if b == 'T' || b == ' ' {
+            sep = .Some(i)
+            break
+        }
+    }
+    let date_part: view str = match sep {
+        .Some(idx) => t[0..idx]
+        .None => t
+    }
+    let time_part: view str = match sep {
+        .Some(idx) => t[idx + 1..t.len()]
+        .None => "0:0:0"
+    }
+    // Parse YYYY-MM-DD
+    let d1: Option<u64> = .None
+    let d2: Option<u64> = .None
+    for i in 0..date_part.len() {
+        if date_part.byte(i) == '-' {
+            if d1 is .None {
+                d1 = .Some(i)
+            } else if d2 is .None {
+                d2 = .Some(i)
+            } else {
+                return .None
+            }
+        }
+    }
+    let .Some(i1) = d1 else { return .None }
+    let .Some(i2) = d2 else { return .None }
+    let .Some(year) = parse_i64_view(date_part[0..i1]) else { return .None }
+    let .Some(month) = parse_i64_view(date_part[i1 + 1..i2]) else { return .None }
+    let .Some(day) = parse_i64_view(date_part[i2 + 1..date_part.len()]) else { return .None }
+    let serial_i: i64 = (try omasheets.calc.serial_date.serial_from_civil(year, month, day)).ok() ?? -1
+    if serial_i < 0 { return .None }
+
+    // Parse HH:MM:SS
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    for i in 0..time_part.len() {
+        if time_part.byte(i) == ':' {
+            if c1 is .None {
+                c1 = .Some(i)
+            } else if c2 is .None {
+                c2 = .Some(i)
+            }
+        }
+    }
+    let h_view: view str = match c1 {
+        .Some(k) => time_part[0..k]
+        .None => time_part
+    }
+    let m_view: view str = match c1 {
+        .Some(k) => match c2 {
+            .Some(k2) => time_part[k + 1..k2]
+            .None => time_part[k + 1..time_part.len()]
+        }
+        .None => "0"
+    }
+    let s_view: view str = match c2 {
+        .Some(k2) => time_part[k2 + 1..time_part.len()]
+        .None => "0"
+    }
+    let .Ok(hour) = try std.num.parse_f64(h_view.to_owned()) else { return .None }
+    let .Ok(minute) = try std.num.parse_f64(m_view.to_owned()) else { return .None }
+    let .Ok(second) = try std.num.parse_f64(s_view.to_owned()) else { return .None }
+    if hour < 0.0 || hour >= 24.0 || minute < 0.0 || minute >= 60.0 || second < 0.0 || second >= 61.0 {
+        return .None
+    }
+    .Some(serial_i.to_f64() + (hour * 3600.0 + minute * 60.0 + second) / 86400.0)
+}
+
+priv fn fold_one_space(text: view str) -> view str {
+    let t: view str = text
+    if t.len() > 0 && t.byte(0) == ' ' {
+        t = t[1..t.len()]
+    }
+    if t.len() > 0 && t.byte(t.len() - 1) == ' ' {
+        t = t[0..t.len() - 1]
+    }
+    t
+}
+
+priv fn numbers_match(left: f64, right: f64) -> bool {
+    if left == right { return true }
+    let scale: f64 = left.abs().max(right.abs()).max(1.0)
+    (left - right).abs() <= 1.0e-9 * scale
+}
+
+priv fn scalars_match(left: PivotScalar, right: PivotScalar) -> bool {
+    match left {
+        .Blank => right is .Blank
+        .Number(l) => match right {
+            .Number(r) => numbers_match(l, r)
+            .Text(t) => match (try std.num.parse_f64(t.trim())) {
+                .Ok(parsed) => parsed.is_finite() && numbers_match(l, parsed)
+                .Err(_) => false
+            }
+            _ => false
+        }
+        .Text(l) => match right {
+            .Text(r) => omasheets.calc.eq_ascii_ci(l, r)
+            .Number(r) => match (try std.num.parse_f64(l.trim())) {
+                .Ok(parsed) => parsed.is_finite() && numbers_match(r, parsed)
+                .Err(_) => false
+            }
+            _ => false
+        }
+    }
+}
+
+priv fn group_label(serial: f64, group: PivotDateGroup) -> PivotScalar {
+    if !serial.is_finite() { return .Blank }
+    if serial < group.start {
+        if group.items.get_view(0) is .Some(t) { return .Text(t.to_owned()) }
+        return .Blank
+    }
+    if serial > group.end {
+        if group.items.len() > 0 {
+            return .Text(group.items[group.items.len() - 1].clone())
+        }
+        return .Blank
+    }
+    let .Ok(civil) = try omasheets.calc.serial_date.civil_from_serial(serial.trunc().to_i64()) else {
+        return .Blank
+    }
+    if civil.month < 1 || civil.month > 12 { return .Blank }
+    let generated: str = match group.by {
+        .Years => "${civil.year}"
+        .Quarters => "Qtr${(civil.month - 1) / 3 + 1}"
+        .Months => MONTHS[(civil.month - 1).to_u64()].clone()
+    }
+    for item in group.items {
+        if omasheets.calc.eq_ascii_ci(item, generated) {
+            return .Text(item.clone())
+        }
+    }
+    .Text(move generated)
+}
+
+priv fn field_value_at(cache: PivotCache, record: [PivotScalar], field: u64, depth: u64) -> PivotScalar {
+    if depth > 4 { return .Blank }
+    let .Some(def) = cache.fields.get_view(field) else { return .Blank }
+    if def.group is .Some(g) {
+        let base_val: PivotScalar = field_value_at(cache, record, g.base, depth + 1)
+        match base_val {
+            .Number(serial) => return group_label(serial, g)
+            _ => return .Blank
+        }
+    }
+    if field < record.len() {
+        record[field].clone()
+    } else {
+        .Blank
+    }
+}
+
+priv fn passes_date(value: PivotScalar, filter: PivotDateFilter) -> bool {
+    let serial: f64 = match value {
+        .Number(s) => s
+        _ => return filter.negated
+    }
+    if !serial.is_finite() { return filter.negated }
+    let low_ok: bool = if filter.low_inclusive { serial >= filter.low } else { serial > filter.low }
+    let high_ok: bool = if filter.high_inclusive { serial <= filter.high } else { serial < filter.high }
+    let inside: bool = low_ok && high_ok
+    if filter.negated { !inside } else { inside }
+}
+
+priv fn shared_visible(cache: PivotCache, record: [PivotScalar], field: u64, visible: [u64]) -> bool {
+    let val: PivotScalar = field_value_at(cache, record, field, 0)
+    let .Some(def) = cache.fields.get_view(field) else { return false }
+    for idx in visible {
+        if def.shared.get_view(idx) is .Some(item) {
+            if scalars_match(item, val) { return true }
+        }
+    }
+    false
+}
+
+priv fn record_visible(cache: PivotCache, table: PivotTable, record: [PivotScalar]) -> bool {
+    for vis in table.visible_items {
+        if !shared_visible(cache, record, vis.field, vis.items.view_of()) {
+            return false
+        }
+    }
+    for filter in table.filters {
+        if !table.axis_fields.contains(filter.field) { continue }
+        let val: PivotScalar = field_value_at(cache, record, filter.field, 0)
+        if !passes_date(val, filter) { return false }
+    }
+    true
+}
+
+priv fn item_in_view(cache: PivotCache, table: PivotTable, field: u64, item: PivotScalar) -> bool {
+    for rec in cache.records {
+        if record_visible(cache, table, rec.view_of())
+            && scalars_match(field_value_at(cache, rec.view_of(), field, 0), item)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_table_index(
+    tables: [PivotTable],
+    sheet: u32,
+    row0: u32,
+    col0: u32,
+    row1: u32,
+    col1: u32,
+) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    for i in 0..tables.len() {
+        let t = tables[i]
+        if t.sheet != sheet
+            || row0 > t.last_row
+            || t.first_row > row1
+            || col0 > t.last_column
+            || t.first_column > col1
+        {
+            continue
+        }
+        let anchor_inside: bool = row0 >= t.first_row
+            && row0 <= t.last_row
+            && col0 >= t.first_column
+            && col0 <= t.last_column
+        if anchor_inside { return .Some(i) }
+        if fallback is .None { fallback = .Some(i) }
+    }
+    fallback
+}
+
+priv fn find_data_field_index(table: PivotTable, query: str) -> Option<u64> {
+    for i in 0..table.data_fields.len() {
+        if omasheets.calc.eq_ascii_ci(table.data_fields[i].name, query) {
+            return .Some(i)
+        }
+    }
+    let fq: view str = fold_one_space(query[0..query.len()])
+    for i in 0..table.data_fields.len() {
+        let n = table.data_fields[i].name
+        if omasheets.calc.eq_ascii_ci_view(fold_one_space(n[0..n.len()]), fq) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_axis_field(cache: PivotCache, table: PivotTable, query: str) -> Option<u64> {
+    for idx in table.axis_fields {
+        if cache.fields.get_view(idx) is .Some(f) {
+            if omasheets.calc.eq_ascii_ci(f.name, query) { return .Some(idx) }
+        }
+    }
+    let fq: view str = fold_one_space(query[0..query.len()])
+    for idx in table.axis_fields {
+        if cache.fields.get_view(idx) is .Some(f) {
+            let n = f.name
+            if omasheets.calc.eq_ascii_ci_view(fold_one_space(n[0..n.len()]), fq) {
+                return .Some(idx)
+            }
+        }
+    }
+    .None
+}
+
+pub fn pivot_item(value: omasheets.calc.Value) -> PivotScalar fails { omasheets.calc.CalcError } {
+    match value {
+        .Blank => .Blank
+        .Number(n) => {
+            if n.is_finite() { .Number(n) } else { fail .InvalidNumber }
+        }
+        .Text(t) => .Text(t.clone())
+        .Boolean(_) => fail .InvalidReference
+        .Error(e) => fail e
+    }
+}
+
+pub fn query_pivot(
+    caches: [PivotCache],
+    tables: [PivotTable],
+    sheet: u32,
+    row0: u32,
+    col0: u32,
+    row1: u32,
+    col1: u32,
+    data_name: str,
+    pair_names: [str],
+    pair_items: [PivotScalar],
+) -> omasheets.calc.Value {
+    let .Some(ti) = find_table_index(tables, sheet, row0, col0, row1, col1) else {
+        return .Error(.InvalidReference)
+    }
+    let table = tables[ti]
+    if table.cache >= caches.len() {
+        return .Error(.InvalidReference)
+    }
+    let cache = caches[table.cache]
+    let .Some(dfi) = find_data_field_index(table, data_name) else {
+        return .Error(.InvalidReference)
+    }
+    let data = table.data_fields[dfi]
+    if data.source >= cache.fields.len() {
+        return .Error(.InvalidReference)
+    }
+    let constraint_fields: Vec<u64> = []
+    let constraint_items: Vec<PivotScalar> = []
+    for i in 0..pair_names.len() {
+        let .Some(field) = find_axis_field(cache, table, pair_names[i]) else {
+            return .Error(.InvalidReference)
+        }
+        if !item_in_view(cache, table, field, pair_items[i]) {
+            return .Error(.InvalidReference)
+        }
+        constraint_fields.push(field)
+        constraint_items.push(pair_items[i].clone())
+    }
+    if data.aggregate != .Sum {
+        return .Error(.InvalidValue)
+    }
+    let sum: f64 = 0.0
+    for rec in cache.records {
+        if !record_visible(cache, table, rec.view_of()) { continue }
+        let matched: bool = for ci in 0..constraint_fields.len() {
+            if !scalars_match(field_value_at(cache, rec.view_of(), constraint_fields[ci], 0), constraint_items[ci]) {
+                break false
+            }
+        } else { true }
+        if !matched { continue }
+        match field_value_at(cache, rec.view_of(), data.source, 0) {
+            .Number(n) => {
+                if n.is_finite() { sum += n }
+            }
+            _ => ()
+        }
+    }
+    .Number(if sum == 0.0 { 0.0 } else { sum })
+}

@@ -1,0 +1,10 @@
+/// Deterministic stable-ID event-sourced document model for OmaSheets.
+Package {
+    name: "omasheets_core"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "omasheets_calc" }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

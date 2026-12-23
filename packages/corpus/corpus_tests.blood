@@ -1,0 +1,82 @@
+namespace omasheets.corpus
+
+test "manifest ids and sha256 validation" {
+    assert valid_id("enron-0001_A")
+    assert !valid_id("contains a space")
+    assert valid_sha256("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert !valid_sha256("gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg")
+}
+
+test "manifest identifier handles prefix collisions" {
+    let ids: Set<str> = Set.new()
+    let digests: Set<str> = Set.new()
+    let d1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let d2 = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let id1 = manifest_identifier(d1, mut ids, mut digests)?
+    let id2 = manifest_identifier(d2, mut ids, mut digests)?
+    assert valid_id(id1)
+    assert valid_id(id2)
+    assert id1 != id2
+    assert id1.len() == 19
+    assert id2.len() == 23
+}
+
+test "relative xlsx path guards traversal and case" {
+    assert (try validate_relative_xlsx("nested/book.xlsx")).is_ok()
+    assert (try validate_relative_xlsx("../book.xlsx")).is_err()
+    assert (try validate_relative_xlsx("book.XLSX")).is_err()
+    assert (try validate_relative_xlsx("book.ods")).is_err()
+}
+
+test "score options are bounded and order independent" {
+    let opts = parse_score_options(["--require-all", "--timeout-seconds", "12"])?
+    assert opts.0 == 12
+    assert opts.1
+    assert (try parse_score_options(["--timeout-seconds", "0"])).is_err()
+    assert (try parse_score_options(["--unknown"])).is_err()
+}
+
+test "sanitize error redacts path and bounds length" {
+    let path = "/private/corpus/book.xlsx"
+    let tail = std.bytes.Bytes.new()
+    for _ in 0..700u64 { tail.push_byte('x') }
+    let tstr: str = tail.to_str() ?? ""
+    let san = sanitize_error("failed to open $path: $tstr", path)
+    assert !san.contains("/private/corpus")
+    assert san.contains("<input>")
+    assert san.len() == 512
+}
+
+test "index verify and owned probe work on generated xlsx" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-corpus-test")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.path.join(dir.path(), "workbooks")
+        std.sys.Fs.make_dir_all(root)?
+        let sheets: Vec<omasheets.xlsx.ExportSheet> = [
+            omasheets.xlsx.ExportSheet {
+                name: "Sheet1"
+                cells: [
+                    omasheets.xlsx.ExportCell { row: 0, column: 0, value: .Number(10.0), formula: .None }
+                    omasheets.xlsx.ExportCell { row: 1, column: 0, value: .Number(25.0), formula: .None }
+                    omasheets.xlsx.ExportCell { row: 2, column: 0, value: .Number(35.0), formula: .Some("=A1+A2") }
+                ]
+            }
+        ]
+        let bytes = omasheets.xlsx.export_xlsx_bytes(sheets.view_of())?
+        let book_path = std.path.join(root, "sample.xlsx")
+        std.sys.Fs.write(book_path, bytes)?
+
+        let manifest = std.path.join(dir.path(), "manifest.jsonl")
+        index_command(root, manifest)?
+        assert verify_command(manifest, root)?
+
+        let p = owned_probe(book_path)?
+        assert p.report.formula_cells_observed == 1
+        assert p.report.stored_values_matched == 1
+        assert p.report.stored_values_mismatched == 0
+
+        let diffs = diff_score_reports(p.report, p.report)
+        assert diffs.len() == 0
+    }
+}

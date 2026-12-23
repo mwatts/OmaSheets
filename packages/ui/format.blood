@@ -1,0 +1,553 @@
+/// Excel number-format display painter for the OmaSheets Blood desktop UI.
+namespace omasheets.ui
+
+@derive(Eq, Show)
+pub struct PaintedNumber {
+    pub text: str
+    /// `0xRRGGBB` color from `[Red]` or `[Color n]`.
+    pub color: Option<u32>
+}
+
+priv fn month_abbrev(month: u32) -> str {
+    match month {
+        1 => "Jan"
+        2 => "Feb"
+        3 => "Mar"
+        4 => "Apr"
+        5 => "May"
+        6 => "Jun"
+        7 => "Jul"
+        8 => "Aug"
+        9 => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        12 => "Dec"
+        _ => "Jan"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn indexed_color(index_1based: u64) -> Option<u32> {
+    let table: [u32; 56] = [
+        0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF,
+        0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF,
+        0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080,
+        0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF,
+        0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF,
+        0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99,
+        0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696,
+    ]
+    if index_1based >= 1 && index_1based <= 56 {
+        .Some(table[index_1based - 1])
+    } else {
+        .None
+    }
+}
+
+/// Excel built-in number format table matching `crates/omasheets-gpui/src/format.rs`.
+pub fn builtin_number_format(id: u32) -> Option<str> {
+    match id {
+        0u32 => .Some("General")
+        1u32 => .Some("0")
+        2u32 => .Some("0.00")
+        3u32 => .Some("#,##0")
+        4u32 => .Some("#,##0.00")
+        9u32 => .Some("0%")
+        10u32 => .Some("0.00%")
+        11u32 => .Some("0.00E+00")
+        14u32 => .Some("mm/dd/yyyy")
+        15u32 => .Some("dd-mmm-yy")
+        16u32 => .Some("dd-mmm")
+        17u32 => .Some("mmm-yy")
+        22u32 => .Some("mm/dd/yyyy")
+        37u32 => .Some("#,##0_);(#,##0)")
+        38u32 => .Some("#,##0_);[Red](#,##0)")
+        39u32 => .Some("#,##0.00_);(#,##0.00)")
+        40u32 => .Some("#,##0.00_);[Red](#,##0.00)")
+        44u32 => .Some("$#,##0.00_);($#,##0.00);\"-\"")
+        49u32 => .Some("@")
+        _ => .None
+    }
+}
+
+pub fn general_number(number: f64) -> str {
+    if !number.is_finite() { return "" }
+    if omasheets.calc.f64_fract(number) == 0.0 && number.abs() < 1.0e15 {
+        let iv: i64 = number.to_i64()
+        "$iv"
+    } else {
+        "$number"
+    }
+}
+
+pub fn format_number_with_code(value: f64, code: str) -> str {
+    paint_number(value, code).text
+}
+
+pub fn paint_number(value: f64, code: str) -> PaintedNumber {
+    paint_number_in(.Excel1900, value, code)
+}
+
+pub fn paint_number_in(
+    system: omasheets.calc.serial_date.DateSystem,
+    value: f64,
+    code_in: str,
+) -> PaintedNumber {
+    let code: str = code_in.trim()
+    if code.is_empty() || omasheets.calc.eq_ascii_ci(code, "General") || !value.is_finite() {
+        return PaintedNumber { text: general_number(value), color: .None }
+    }
+    if is_date_code(code) {
+        return PaintedNumber {
+            text: format_date(system, value, code)
+            color: first_color(code)
+        }
+    }
+    let sections = split_sections(code)
+    let neg_sec: bool = value < 0.0 && sections.len() >= 2
+    let section: str = if value < 0.0 {
+        if sections.len() >= 2 { sections[1].clone() } else { sections[0].clone() }
+    } else if value == 0.0 {
+        if sections.len() >= 3 { sections[2].clone() } else { sections[0].clone() }
+    } else {
+        sections[0].clone()
+    }
+    let color = first_color(section)
+    if !section_has_digit(section) {
+        return PaintedNumber { text: literals_only(section), color }
+    }
+    PaintedNumber {
+        text: render_number(value, section, value < 0.0 && !neg_sec)
+        color
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_date_code(code: str) -> bool {
+    let bytes: [u8] = code
+    let quoted: bool = false
+    let bracket: bool = false
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '"' && !bracket {
+            quoted = !quoted
+        } else if b == '[' && !quoted {
+            bracket = true
+        } else if b == ']' && !quoted {
+            bracket = false
+        } else if !quoted && !bracket {
+            let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if lo == 'y' || lo == 'd' || lo == 'h' { return true }
+        }
+    }
+    false
+}
+
+priv fn format_color(token: str) -> Option<u32> {
+    let lower: str = omasheets.calc.ascii_lower(token.trim())
+    if lower.starts_with("color") {
+        let rest: str = lower[5..lower.len()].trim()
+        let idx: u64 = omasheets.xlsx.opt_parse_u64(rest) ?? return .None
+        return indexed_color(idx)
+    }
+    if lower == "black" { return .Some(0x000000) }
+    if lower == "white" { return .Some(0xFFFFFF) }
+    if lower == "red" { return .Some(0xFF0000) }
+    if lower == "green" { return .Some(0x008000) }
+    if lower == "blue" { return .Some(0x0000FF) }
+    if lower == "yellow" { return .Some(0xFFFF00) }
+    if lower == "magenta" { return .Some(0xFF00FF) }
+    if lower == "cyan" { return .Some(0x00FFFF) }
+    .None
+}
+
+priv fn first_color(section: str) -> Option<u32> {
+    let quoted: bool = false
+    let i: u64 = 0
+    while i < section.len() {
+        let b: u8 = section.byte(i)
+        if b == '"' {
+            quoted = !quoted
+            i += 1
+        } else if b == '[' && !quoted {
+            let start: u64 = i + 1
+            i += 1
+            while i < section.len() && section.byte(i) != ']' { i += 1 }
+            let tok: str = section[start..i].clone()
+            if i < section.len() { i += 1 }
+            if format_color(tok) is .Some(c) { return .Some(c) }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn split_sections(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let quoted: bool = false
+    for i in 0..code.len() {
+        let b: u8 = code.byte(i)
+        if b == '"' {
+            quoted = !quoted
+        } else if b == ';' && !quoted {
+            out.push(code[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(code[start..code.len()].clone())
+    move out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn section_has_digit(section: str) -> bool {
+    let bytes: [u8] = section
+    let quoted: bool = false
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '"' { quoted = !quoted }
+        else if !quoted && (b == '0' || b == '#' || b == '?') { return true }
+    }
+    false
+}
+
+priv fn literals_only(section: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < section.len() {
+        let b: u8 = section.byte(i)
+        if b == '"' {
+            i += 1
+            while i < section.len() && section.byte(i) != '"' {
+                out.push_byte(section.byte(i))
+                i += 1
+            }
+            if i < section.len() { i += 1 }
+        } else if b == '\\' {
+            i += 1
+            if i < section.len() { out.push_byte(section.byte(i)); i += 1 }
+        } else if b == '_' {
+            i += 2
+            out.push_byte(' ')
+        } else if b == '*' {
+            i += 2
+        } else if b == '[' {
+            i += 1
+            while i < section.len() && section.byte(i) != ']' { i += 1 }
+            if i < section.len() { i += 1 }
+        } else if b == ';' {
+            break
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_pad2(mut out: std.bytes.Bytes, v: u64) {
+    if v < 10 { out.push_byte('0') }
+    out.push_u64(v)
+}
+
+priv fn format_date(
+    system: omasheets.calc.serial_date.DateSystem,
+    value: f64,
+    code: str,
+) -> str {
+    let .Ok(serial) = (try omasheets.calc.serial_date.serial_from_number_in(system, value)) else {
+        return general_number(value)
+    }
+    let .Ok(date) = (try omasheets.calc.serial_date.civil_from_serial_in(system, serial)) else {
+        return general_number(value)
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < code.len() {
+        let b: u8 = code.byte(i)
+        if b == '"' {
+            i += 1
+            while i < code.len() && code.byte(i) != '"' {
+                out.push_byte(code.byte(i))
+                i += 1
+            }
+            if i < code.len() { i += 1 }
+            continue
+        }
+        if b == '\\' {
+            i += 1
+            if i < code.len() { out.push_byte(code.byte(i)); i += 1 }
+            continue
+        }
+        if b == '[' {
+            i += 1
+            while i < code.len() && code.byte(i) != ']' { i += 1 }
+            if i < code.len() { i += 1 }
+            continue
+        }
+        let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lo == 'y' || lo == 'm' || lo == 'd' || lo == 'h' || lo == 's' {
+            let start: u64 = i
+            while i < code.len() {
+                let c: u8 = code.byte(i)
+                let clo: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                if clo != lo { break }
+                i += 1
+            }
+            let width: u64 = i - start
+            if lo == 'y' {
+                if width >= 3 {
+                    out.push_i64(date.year)
+                } else {
+                    let yy: i64 = ((date.year % 100) + 100) % 100
+                    push_pad2(mut out, yy.to_u64())
+                }
+            } else if lo == 'm' {
+                if width >= 3 {
+                    out.push_str(month_abbrev(date.month))
+                } else if width == 2 {
+                    push_pad2(mut out, date.month.to_u64())
+                } else {
+                    out.push_u64(date.month.to_u64())
+                }
+            } else if lo == 'd' {
+                if width >= 2 {
+                    push_pad2(mut out, date.day.to_u64())
+                } else {
+                    out.push_u64(date.day.to_u64())
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn group_thousands(whole: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(whole.len() + whole.len() / 3)
+    for i in 0..whole.len() {
+        if i > 0 && (whole.len() - i) % 3 == 0 { out.push_byte(',') }
+        out.push_byte(whole.byte(i))
+    }
+    out.to_str() ?? whole.clone()
+}
+
+priv fn format_fixed(value: f64, decimals: u64, thousands: bool) -> str {
+    let scale: f64 = omasheets.calc.f64_powi(10.0, decimals.to_i32())
+    let scaled: f64 = (value * scale + 1.0e-9).round()
+    let total_int: u64 = if scaled < 0.0 { 0 } else { scaled.to_u64() }
+    let scale_u: u64 = scale.round().to_u64()
+    let whole_u: u64 = if decimals == 0 { total_int } else { total_int / scale_u }
+    let whole_s: str = "$whole_u"
+    let w_fmt: str = if thousands { group_thousands(whole_s) } else { move whole_s }
+    if decimals == 0 { return move w_fmt }
+    let frac_u: u64 = total_int % scale_u
+    let frac_raw: str = "$frac_u"
+    let out = std.bytes.Bytes.with_capacity(w_fmt.len() + 1 + decimals)
+    out.push_str(w_fmt)
+    out.push_byte('.')
+    if frac_raw.len() < decimals {
+        for _ in 0..(decimals - frac_raw.len()) { out.push_byte('0') }
+    }
+    out.push_str(frac_raw)
+    out.to_str() ?? ""
+}
+
+@derive(Copy)
+priv struct ScientificPicture {
+    digits_before: u64
+    decimals: u64
+    exponent_digits: u64
+    always_sign: bool
+    marker: u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decade(value: f64) -> i32 {
+    let exp: i32 = value.log10().floor().to_i32()
+    let scaled: f64 = value / omasheets.calc.f64_powi(10.0, exp)
+    if scaled >= 10.0 {
+        exp + 1i32
+    } else if scaled < 1.0 {
+        exp - 1i32
+    } else {
+        exp
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn round_places(value: f64, decimals: u64) -> f64 {
+    if decimals == 0 {
+        return value.round()
+    }
+    let scale: f64 = omasheets.calc.f64_powi(10.0, decimals.to_i32())
+    let scaled: f64 = value * scale
+    let nudge: f64 = if scaled < 0.0 { -1.0e-8 } else { 1.0e-8 }
+    (scaled + nudge).round() / scale
+}
+
+priv fn format_mantissa(value: f64, digits_before: u64, decimals: u64) -> str {
+    let text = format_fixed(value, decimals, false)
+    let whole_len: u64 = match (try text.find(".")) {
+        .Ok(dot) => dot
+        .Err(_) => text.len()
+    }
+    if whole_len >= digits_before {
+        return move text
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + (digits_before - whole_len))
+    for _ in 0..(digits_before - whole_len) {
+        out.push_byte('0')
+    }
+    out.push_str(text)
+    out.to_str() ?? text
+}
+
+priv fn format_exponent(exponent: i32, pic: ScientificPicture) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(pic.marker)
+    if exponent < 0i32 {
+        out.push_byte('-')
+    } else if pic.always_sign {
+        out.push_byte('+')
+    }
+    let mag: u64 = if exponent < 0i32 { (-exponent).to_u64() } else { exponent.to_u64() }
+    let digits: str = "$mag"
+    if pic.exponent_digits > digits.len() {
+        for _ in 0..(pic.exponent_digits - digits.len()) {
+            out.push_byte('0')
+        }
+    }
+    out.push_str(digits)
+    out.to_str() ?? ""
+}
+
+priv fn format_scientific(value: f64, pic: ScientificPicture) -> str {
+    let digits_before: u64 = if pic.digits_before < 1 { 1 } else { pic.digits_before }
+    if value == 0.0 {
+        let m = format_mantissa(0.0, digits_before, pic.decimals)
+        let e = format_exponent(0i32, pic)
+        return "$m$e"
+    }
+    let exp: i32 = decade(value) - (digits_before.to_i32() - 1i32)
+    let mantissa: f64 = value / omasheets.calc.f64_powi(10.0, exp)
+    let rounded: f64 = round_places(mantissa, pic.decimals)
+    let limit: f64 = omasheets.calc.f64_powi(10.0, digits_before.to_i32())
+    if rounded >= limit {
+        rounded = rounded / 10.0
+        exp += 1i32
+    }
+    let m = format_mantissa(rounded, digits_before, pic.decimals)
+    let e = format_exponent(exp, pic)
+    "$m$e"
+}
+
+priv fn is_sci_next(b: u8) -> bool {
+    b == '+' || b == '-' || b == '0' || b == '#' || b == '?'
+}
+
+priv fn render_number(value: f64, section: str, force_minus: bool) -> str {
+    let quoted: bool = false
+    let percent: bool = false
+    let thousands: bool = false
+    let seen_dot: bool = false
+    let digits_before: u64 = 0
+    let decimals: u64 = 0
+    let scientific: Option<ScientificPicture> = .None
+    let parens: bool = false
+    let number_started: bool = false
+    let prefix = std.bytes.Bytes.new()
+    let suffix = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < section.len() {
+        let b: u8 = section.byte(i)
+        if b == '"' {
+            quoted = !quoted
+            i += 1
+            continue
+        }
+        if quoted {
+            if number_started { suffix.push_byte(b) } else { prefix.push_byte(b) }
+            i += 1
+            continue
+        }
+        if b == '\\' {
+            i += 1
+            if i < section.len() {
+                let c: u8 = section.byte(i)
+                if c == '(' || c == ')' { parens = true }
+                if number_started { suffix.push_byte(c) } else { prefix.push_byte(c) }
+                i += 1
+            }
+        } else if b == '[' {
+            i += 1
+            while i < section.len() && section.byte(i) != ']' { i += 1 }
+            if i < section.len() { i += 1 }
+        } else if b == '_' {
+            i += 2
+            if number_started { suffix.push_byte(' ') } else { prefix.push_byte(' ') }
+        } else if b == '*' {
+            i += 2
+        } else if b == '%' {
+            percent = true
+            suffix.push_byte('%')
+            number_started = true
+            i += 1
+        } else if b == '.' {
+            seen_dot = true
+            number_started = true
+            i += 1
+        } else if b == ',' {
+            if number_started && scientific is .None { thousands = true }
+            i += 1
+        } else if b == '0' || b == '#' || b == '?' {
+            number_started = true
+            if seen_dot { decimals += 1 } else { digits_before += 1 }
+            i += 1
+        } else if (b == 'E' || b == 'e') && i + 1 < section.len() && is_sci_next(section.byte(i + 1)) {
+            let marker: u8 = b
+            i += 1
+            let always_sign: bool = section.byte(i) == '+'
+            if section.byte(i) == '+' || section.byte(i) == '-' {
+                i += 1
+            }
+            let exp_digits: u64 = 0
+            while i < section.len() && (section.byte(i) == '0' || section.byte(i) == '#' || section.byte(i) == '?') {
+                exp_digits += 1
+                i += 1
+            }
+            scientific = .Some(ScientificPicture {
+                digits_before: if digits_before < 1 { 1 } else { digits_before }
+                decimals
+                exponent_digits: exp_digits
+                always_sign
+                marker
+            })
+            number_started = true
+        } else if b == '(' || b == ')' {
+            parens = true
+            if number_started { suffix.push_byte(b) } else { prefix.push_byte(b) }
+            i += 1
+        } else {
+            if number_started { suffix.push_byte(b) } else { prefix.push_byte(b) }
+            i += 1
+        }
+    }
+    let mag: f64 = if percent { value.abs() * 100.0 } else { value.abs() }
+    let body: str = match scientific {
+        .Some(pic) => format_scientific(mag, pic)
+        .None => format_fixed(mag, decimals, thousands)
+    }
+    let pre: str = prefix.to_str() ?? ""
+    let suf: str = suffix.to_str() ?? ""
+    if parens && value < 0.0 {
+        "$pre$body$suf"
+    } else if force_minus && value < 0.0 {
+        "$pre-$body$suf"
+    } else {
+        "$pre$body$suf"
+    }
+}

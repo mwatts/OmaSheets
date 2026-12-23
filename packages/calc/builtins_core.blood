@@ -1,0 +1,665 @@
+namespace omasheets.calc
+
+pub const PI: f64 = 3.14159265358979323846
+pub const SQRT_2: f64 = 1.41421356237309504880
+pub const LN_10: f64 = 2.30258509299404568402
+
+pub fn ArrayValue.at(arr: ArrayValue, row_in: u64, col_in: u64) -> Value {
+    let r: u64 = if arr.rows == 1 { 0 } else { row_in }
+    let c: u64 = if arr.columns == 1 { 0 } else { col_in }
+    if r >= arr.rows || c >= arr.columns {
+        return .Error(.NotAvailable)
+    }
+    arr.values[r * arr.columns + c].clone()
+}
+
+pub fn fit_array(arr: ArrayValue, rows: u64, columns: u64) -> ArrayValue {
+    if arr.rows == rows && arr.columns == columns {
+        return arr.clone()
+    }
+    let total: u64 = rows * columns
+    let values: Vec<Value> = Vec.with_capacity(total)
+    for _ in 0..total { values.push(.Error(.NotAvailable)) }
+    let r_max: u64 = if rows < arr.rows { rows } else { arr.rows }
+    let c_max: u64 = if columns < arr.columns { columns } else { arr.columns }
+    for r in 0..r_max {
+        for c in 0..c_max {
+            let _ = std.mem.replace(mut values[r * columns + c], arr.at(r, c))
+        }
+    }
+    ArrayValue.from_parts(rows, columns, move values)
+}
+
+pub fn broadcast_shape(shapes: [(u64, u64)]) -> (u64, u64) fails { CalcError } {
+    let rows: u64 = 1
+    let cols: u64 = 1
+    for s in shapes {
+        if s.0 > rows { rows = s.0 }
+        if s.1 > cols { cols = s.1 }
+    }
+    if rows > MAX_RANGE_CELLS || cols > MAX_RANGE_CELLS || rows * cols > MAX_RANGE_CELLS {
+        fail .InvalidValue
+    }
+    (rows, cols)
+}
+
+pub fn value_kind_tag(v: Value) -> u8 {
+    match v {
+        .Blank => 0
+        .Number(_) => 1
+        .Text(_) => 2
+        .Boolean(_) => 3
+        .Error(_) => 4
+    }
+}
+
+pub fn same_value_kind(a: Value, b: Value) -> bool {
+    value_kind_tag(a) == value_kind_tag(b)
+}
+
+pub fn first_error(values: [Value]) -> Option<CalcError> {
+    for v in values {
+        if v is .Error(e) { return .Some(e) }
+    }
+    .None
+}
+
+pub fn numeric_only(values: [Value]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for v in values {
+        if v is .Number(n) { out.push(n) }
+    }
+    move out
+}
+
+pub fn number(v: Value) -> f64 fails { CalcError } {
+    match v {
+        .Number(n) => n
+        .Blank => 0.0
+        .Boolean(b) => if b { 1.0 } else { 0.0 }
+        .Text(_) => fail .InvalidValue
+        .Error(e) => fail e
+    }
+}
+
+pub fn parse_numeric_text(text: str) -> Option<f64> {
+    let t: view str = text.trim_view()
+    if t.len() == 0 { return .None }
+    if t.byte(t.len() - 1) == '%' {
+        let inner: view str = t[0..t.len() - 1].trim_view()
+        if (try std.num.parse_f64(inner.to_owned())) is .Ok(v) {
+            if v.is_finite() { return .Some(v / 100.0) }
+        }
+        return .None
+    }
+    if (try std.num.parse_f64(t.to_owned())) is .Ok(v) {
+        if v.is_finite() { return .Some(v) }
+    }
+    .None
+}
+
+pub fn excel_number(v: Value) -> f64 fails { CalcError } {
+    match v {
+        .Text(t) => match parse_numeric_text(t) {
+            .Some(n) => n
+            .None => fail .InvalidValue
+        }
+        _ => number(v)?
+    }
+}
+
+pub fn date_number(v: Value) -> f64 fails { CalcError } {
+    match v {
+        .Number(n) => n
+        .Blank => 0.0
+        .Boolean(_) => fail .InvalidValue
+        .Text(_) => fail .InvalidValue
+        .Error(e) => fail e
+    }
+}
+
+pub fn serial_offset(v: f64) -> i64 fails { CalcError } {
+    if !v.is_finite() || v.abs() > 1_000_000_000.0 { fail .InvalidNumber }
+    v.trunc().to_i64()
+}
+
+pub fn truthy(v: Value) -> bool fails { CalcError } {
+    match v {
+        .Boolean(b) => b
+        .Number(n) => n != 0.0
+        .Blank => false
+        .Text(_) => fail .InvalidValue
+        .Error(e) => fail e
+    }
+}
+
+pub fn positive_index(v: Value) -> u64 fails { CalcError } {
+    let n: f64 = number(v)?
+    if n >= 1.0 && f64_fract(n) == 0.0 && n <= 9_007_199_254_740_991.0 {
+        n.to_u64()
+    } else {
+        fail .InvalidArguments
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compare_rank(v: Value) -> u8 {
+    match v {
+        .Number(_) => 0
+        .Blank => 0
+        .Text(_) => 1
+        .Boolean(_) => 2
+        .Error(_) => 3
+    }
+}
+
+pub fn typed_compare(left_in: Value, right_in: Value) -> Ordering fails { CalcError } {
+    if left_in is .Error(e) { fail e }
+    if right_in is .Error(e) { fail e }
+    let left: Value = match left_in {
+        .Blank => match right_in {
+            .Text(_) => .Text("")
+            .Boolean(_) => .Boolean(false)
+            _ => .Number(0.0)
+        }
+        _ => left_in.clone()
+    }
+    let right: Value = match right_in {
+        .Blank => match left_in {
+            .Text(_) => .Text("")
+            .Boolean(_) => .Boolean(false)
+            _ => .Number(0.0)
+        }
+        _ => right_in.clone()
+    }
+    match left {
+        .Number(a) => match right {
+            .Number(b) => compare_numbers(a, b)
+            _ => {
+                let ra: u8 = compare_rank(left)
+                let rb: u8 = compare_rank(right)
+                if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+            }
+        }
+        .Text(a) => match right {
+            .Text(b) => cmp_ascii_ci(a, b)
+            _ => {
+                let ra: u8 = compare_rank(left)
+                let rb: u8 = compare_rank(right)
+                if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+            }
+        }
+        .Boolean(a) => match right {
+            .Boolean(b) => {
+                if a == b { .Equal } else if !a && b { .Less } else { .Greater }
+            }
+            _ => {
+                let ra: u8 = compare_rank(left)
+                let rb: u8 = compare_rank(right)
+                if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+            }
+        }
+        _ => .Equal
+    }
+}
+
+pub fn lookup_equal(left: Value, right: Value) -> bool {
+    match left {
+        .Text(a) => match right {
+            .Text(b) => eq_ascii_ci(a, b)
+            _ => false
+        }
+        .Number(a) => match right {
+            .Number(b) => compare_numbers(a, b) == .Equal
+            _ => false
+        }
+        .Boolean(a) => match right {
+            .Boolean(b) => a == b
+            _ => false
+        }
+        .Blank => false
+        .Error(_) => false
+    }
+}
+
+pub fn apply_binary(op: BinaryOp, left: Value, right: Value) -> Value {
+    if left is .Error(e) { return .Error(e) }
+    if right is .Error(e) { return .Error(e) }
+    if op == .Concat {
+        let a: str = try { text_value(left)? } catch { CalcError.DivisionByZero => return .Error(.DivisionByZero), e => return .Error(e) }
+        let b: str = try { text_value(right)? } catch { e => return .Error(e) }
+        let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+        out.push_str(a)
+        out.push_str(b)
+        return .Text(out.to_str() ?? "")
+    }
+    if op == .Equal || op == .NotEqual || op == .Less || op == .LessOrEqual || op == .Greater || op == .GreaterOrEqual {
+        let comparable: bool = left is .Blank || right is .Blank || same_value_kind(left, right)
+        let ord: Ordering = try { typed_compare(left, right)? } catch { e => return .Error(e) }
+        let res: bool = match op {
+            .Equal => comparable && ord == .Equal
+            .NotEqual => !(comparable && ord == .Equal)
+            .Less => ord == .Less
+            .LessOrEqual => ord != .Greater
+            .Greater => ord == .Greater
+            .GreaterOrEqual => ord != .Less
+            _ => false
+        }
+        return .Boolean(res)
+    }
+    let a: f64 = try { excel_number(left)? } catch { e => return .Error(e) }
+    let b: f64 = try { excel_number(right)? } catch { e => return .Error(e) }
+    match op {
+        .Add => number_value(a + b)
+        .Subtract => number_value(a - b)
+        .Multiply => number_value(a * b)
+        .Divide => {
+            if b == 0.0 { .Error(.DivisionByZero) } else { number_value(a / b) }
+        }
+        .Power => {
+            if a == 0.0 && b == 0.0 { return .Error(.InvalidNumber) }
+            let r: f64 = std.f64.pow(a, b)
+            if !r.is_finite() { .Error(.InvalidNumber) } else { .Number(r) }
+        }
+        _ => .Error(.InvalidValue)
+    }
+}
+
+// --- Lookup matching ---
+
+@derive(Copy, Eq, Show)
+pub enum MatchMode {
+    Exact
+    Ascending
+    Descending
+}
+
+pub fn match_mode_for(v: f64) -> MatchMode {
+    if v == 0.0 { .Exact } else if v > 0.0 { .Ascending } else { .Descending }
+}
+
+priv fn approximate_match_indexed(
+    lookup: Value,
+    idxs: [u64],
+    vals: [Value],
+    mode: MatchMode,
+) -> u64 fails { CalcError } {
+    if idxs.len() == 0 { fail .NotAvailable }
+    let low: u64 = 0
+    let high: u64 = idxs.len()
+    while low < high {
+        let mid: u64 = (low + high) / 2
+        let ord: Ordering = typed_compare(vals[mid], lookup)?
+        let goes_right: bool = match mode {
+            .Ascending => ord != .Greater
+            .Descending => ord != .Less
+            .Exact => false
+        }
+        if goes_right { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { fail .NotAvailable }
+    let chosen: u64 = low - 1
+    if same_value_kind(vals[chosen], lookup) {
+        idxs[chosen]
+    } else {
+        fail .NotAvailable
+    }
+}
+
+pub fn match_indexed(
+    lookup: Value,
+    idxs: [u64],
+    vals: [Value],
+    mode: MatchMode,
+) -> u64 fails { CalcError } {
+    if lookup is .Error(e) { fail e }
+    if mode == .Exact {
+        for i in 0..idxs.len() {
+            if lookup_equal(lookup, vals[i]) { return idxs[i] }
+        }
+        fail .NotAvailable
+    }
+    let pop_i: Vec<u64> = []
+    let pop_v: Vec<Value> = []
+    for i in 0..idxs.len() {
+        if !(vals[i] is .Blank || vals[i] is .Error(_)) {
+            pop_i.push(idxs[i])
+            pop_v.push(vals[i].clone())
+        }
+    }
+    approximate_match_indexed(lookup, pop_i.view_of(), pop_v.view_of(), mode)?
+}
+
+pub fn match_position(lookup: Value, candidates: [Value], mode: MatchMode) -> u64 fails { CalcError } {
+    if lookup is .Error(e) { fail e }
+    if mode == .Exact {
+        for i in 0..candidates.len() {
+            if lookup_equal(lookup, candidates[i]) { return i }
+        }
+        fail .NotAvailable
+    }
+    let pop_i: Vec<u64> = []
+    let pop_v: Vec<Value> = []
+    for i in 0..candidates.len() {
+        if !(candidates[i] is .Blank || candidates[i] is .Error(_)) {
+            pop_i.push(i)
+            pop_v.push(candidates[i].clone())
+        }
+    }
+    approximate_match_indexed(lookup, pop_i.view_of(), pop_v.view_of(), mode)?
+}
+
+pub fn xlookup_position(
+    lookup: Value,
+    candidates: [Value],
+    match_mode: i32,
+    search_mode: i32,
+) -> u64 fails { CalcError } {
+    if match_mode == 2 {
+        let .Text(pat) = lookup else { fail .InvalidValue }
+        let pat_low: str = ascii_lower(pat)
+        let rev: bool = search_mode < 0
+        for step in 0..candidates.len() {
+            let idx: u64 = if rev { candidates.len() - 1 - step } else { step }
+            if candidates[idx] is .Text(t) {
+                if wildcard_matches(pat_low, ascii_lower(t)) { return idx }
+            }
+        }
+        fail .NotAvailable
+    }
+    if search_mode == 2 || search_mode == -2 {
+        let ascending: bool = search_mode > 0
+        let pop_i: Vec<u64> = []
+        let pop_v: Vec<Value> = []
+        for i in 0..candidates.len() {
+            if !(candidates[i] is .Blank || candidates[i] is .Error(_)) {
+                pop_i.push(i)
+                pop_v.push(candidates[i].clone())
+            }
+        }
+        if !ascending {
+            pop_i.reverse()
+            pop_v.reverse()
+        }
+        if match_mode == 1 {
+            let low: u64 = 0
+            let high: u64 = pop_v.len()
+            while low < high {
+                let mid: u64 = (low + high) / 2
+                if typed_compare(pop_v[mid], lookup)? == .Less { low = mid + 1 } else { high = mid }
+            }
+            if low < pop_v.len() && same_value_kind(pop_v[low], lookup) {
+                return pop_i[low]
+            }
+            fail .NotAvailable
+        }
+        let low: u64 = 0
+        let high: u64 = pop_v.len()
+        while low < high {
+            let mid: u64 = (low + high) / 2
+            if typed_compare(pop_v[mid], lookup)? != .Greater { low = mid + 1 } else { high = mid }
+        }
+        if low == 0 || !same_value_kind(pop_v[low - 1], lookup) { fail .NotAvailable }
+        let pos: u64 = pop_i[low - 1]
+        if match_mode == 0 && !lookup_equal(lookup, candidates[pos]) { fail .NotAvailable }
+        return pos
+    }
+    // Linear search
+    let rev: bool = search_mode < 0
+    let best: Option<u64> = .None
+    for step in 0..candidates.len() {
+        let idx: u64 = if rev { candidates.len() - 1 - step } else { step }
+        let cand = candidates[idx]
+        if cand is .Blank || cand is .Error(_) || !same_value_kind(lookup, cand) { continue }
+        if match_mode == 0 {
+            if lookup_equal(lookup, cand) { return idx }
+            continue
+        }
+        let ord: Ordering = typed_compare(cand, lookup)?
+        if ord == .Equal { return idx }
+        if ord == .Less && match_mode == -1 {
+            let replace: bool = match best {
+                .None => true
+                .Some(b) => typed_compare(cand, candidates[b])? == .Greater
+            }
+            if replace { best = .Some(idx) }
+        } else if ord == .Greater && match_mode == 1 {
+            let replace: bool = match best {
+                .None => true
+                .Some(b) => typed_compare(cand, candidates[b])? == .Less
+            }
+            if replace { best = .Some(idx) }
+        }
+    }
+    match best {
+        .Some(pos) => pos
+        .None => fail .NotAvailable
+    }
+}
+
+// --- Criteria & wildcard matching ---
+
+@budget(max_heap_allocs: 0)
+priv fn decode_scalars_into(s: str, mut dst: [u32]) -> u64 {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let i: u64 = 0
+    let out: u64 = 0
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 < 0x80u8 {
+            dst[out] = b0.to_u32()
+            out += 1
+            i += 1
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < n {
+            dst[out] = ((b0 & 0x1Fu8).to_u32() << 6) | (bytes[i + 1] & 0x3Fu8).to_u32()
+            out += 1
+            i += 2
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < n {
+            dst[out] = ((b0 & 0x0Fu8).to_u32() << 12)
+                | ((bytes[i + 1] & 0x3Fu8).to_u32() << 6)
+                | (bytes[i + 2] & 0x3Fu8).to_u32()
+            out += 1
+            i += 3
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < n {
+            dst[out] = ((b0 & 0x07u8).to_u32() << 18)
+                | ((bytes[i + 1] & 0x3Fu8).to_u32() << 12)
+                | ((bytes[i + 2] & 0x3Fu8).to_u32() << 6)
+                | (bytes[i + 3] & 0x3Fu8).to_u32()
+            out += 1
+            i += 4
+        } else {
+            dst[out] = b0.to_u32()
+            out += 1
+            i += 1
+        }
+    }
+    out
+}
+
+/// Matches Excel wildcard patterns (`*`, `?`, `~` escape) using a scoped `std.mem.Arena`
+/// for scalar code-point decoding so wildcard scans (`COUNTIF`/`SUMIF`/`MATCH`) make zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn wildcard_matches(pattern: str, text: str) -> bool {
+    provide { std.mem.Arena } {
+        let pchars: [u32] = std.slice.new<u32>(pattern.len(), 0u32)
+        let pn: u64 = decode_scalars_into(pattern, mut pchars)
+        let tchars: [u32] = std.slice.new<u32>(text.len(), 0u32)
+        let tn: u64 = decode_scalars_into(text, mut tchars)
+        let p: u64 = 0
+        let t: u64 = 0
+        let star_p: u64 = 0
+        let star_t: u64 = 0
+        let has_star: bool = false
+        while t < tn {
+            if p < pn && pchars[p] == 42u32 {
+                star_p = p
+                star_t = t
+                has_star = true
+                p += 1
+            } else if p < pn && pchars[p] == 63u32 {
+                p += 1
+                t += 1
+            } else if p < pn {
+                let expected: Option<u32> = if pchars[p] == 126u32 {
+                    p += 1
+                    if p < pn { .Some(pchars[p]) } else { .None }
+                } else {
+                    .Some(pchars[p])
+                }
+                if expected is .Some(ch) && ch == tchars[t] {
+                    p += 1
+                    t += 1
+                } else if has_star {
+                    p = star_p + 1
+                    star_t += 1
+                    t = star_t
+                } else {
+                    return false
+                }
+            } else if has_star {
+                p = star_p + 1
+                star_t += 1
+                t = star_t
+            } else {
+                return false
+            }
+        }
+        while p < pn {
+            if pchars[p] != 42u32 { return false }
+            p += 1
+        }
+        true
+    }
+}
+
+pub fn parse_criterion(criterion: str) -> (BinaryOp, Value) {
+    let op: BinaryOp = .Equal
+    let start: u64 = 0
+    if criterion.starts_with("<=") { op = .LessOrEqual; start = 2 }
+    else if criterion.starts_with(">=") { op = .GreaterOrEqual; start = 2 }
+    else if criterion.starts_with("<>") { op = .NotEqual; start = 2 }
+    else if criterion.starts_with("=") { op = .Equal; start = 1 }
+    else if criterion.starts_with("<") { op = .Less; start = 1 }
+    else if criterion.starts_with(">") { op = .Greater; start = 1 }
+    let operand: view str = criterion[start..criterion.len()]
+    let trimmed: view str = operand.trim_view()
+    let val: Value = if trimmed.len() == 0 {
+        .Blank
+    } else if eq_ascii_ci_view(trimmed, "TRUE") {
+        .Boolean(true)
+    } else if eq_ascii_ci_view(trimmed, "FALSE") {
+        .Boolean(false)
+    } else if (try std.num.parse_f64(trimmed.to_owned())) is .Ok(n) && n.is_finite() {
+        .Number(n)
+    } else if CalcError.parse_literal(ascii_upper(trimmed.to_owned())) is .Some(e) {
+        .Error(e)
+    } else {
+        .Text(operand.to_owned())
+    }
+    (op, move val)
+}
+
+pub fn criterion_matches(candidate: Value, criterion: Value) -> bool fails { CalcError } {
+    let parsed: (BinaryOp, Value) = match criterion {
+        .Text(t) => parse_criterion(t)
+        .Blank => (.Equal, .Number(0.0))
+        _ => (.Equal, criterion.clone())
+    }
+    let op: BinaryOp = parsed.0
+    let expected: Value = move parsed.1
+    if expected is .Blank {
+        let empty: bool = match candidate {
+            .Blank => true
+            .Text(t) => t.is_empty()
+            _ => false
+        }
+        return match op {
+            .Equal => empty
+            .NotEqual => !empty
+            _ => false
+        }
+    }
+    if candidate is .Blank {
+        return op == .NotEqual
+    }
+    if candidate is .Error(ce) {
+        if expected is .Error(ee) {
+            return match op {
+                .Equal => ce == ee
+                .NotEqual => ce != ee
+                _ => false
+            }
+        }
+        return op == .NotEqual
+    }
+    if expected is .Error(_) {
+        return op == .NotEqual
+    }
+    if candidate is .Text(l) && expected is .Text(r) {
+        let ll: str = ascii_lower(l)
+        let rr: str = ascii_lower(r)
+        return match op {
+            .Equal => wildcard_matches(rr, ll)
+            .NotEqual => !wildcard_matches(rr, ll)
+            .Less => cmp_ascii_ci(ll, rr) == .Less
+            .LessOrEqual => cmp_ascii_ci(ll, rr) != .Greater
+            .Greater => cmp_ascii_ci(ll, rr) == .Greater
+            .GreaterOrEqual => cmp_ascii_ci(ll, rr) != .Less
+            _ => fail .InvalidArguments
+        }
+    }
+    let eff_cand: Value = match candidate {
+        .Text(t) => match expected {
+            .Number(_) => match (try std.num.parse_f64(t.trim())) {
+                .Ok(n) => if n.is_finite() { .Number(n) } else { return op == .NotEqual }
+                .Err(_) => return op == .NotEqual
+            }
+            _ => return op == .NotEqual
+        }
+        _ => {
+            if !same_value_kind(candidate, expected) { return op == .NotEqual }
+            candidate.clone()
+        }
+    }
+    match apply_binary(op, eff_cand, expected) {
+        .Boolean(b) => b
+        .Error(.InvalidValue) => false
+        .Error(e) => fail e
+        _ => fail .InvalidValue
+    }
+}
+
+// --- Volatile deterministic RNG ---
+
+@overflow(wrap)
+pub fn volatile_unit(tick: u64, cell: CellId, extra: u64) -> f64 {
+    let z: u64 = (tick + 1) * 0x9E37_79B9_7F4A_7C15u64
+        ^ (cell.row.to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+        ^ (cell.column.to_u64() * 0x94D0_49BB_1331_11EBu64)
+        ^ (cell.sheet.to_u64() * 0xD1B5_4A32_D192_E40Fu64)
+        ^ extra
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBu64
+    z = z ^ (z >> 31)
+    z = z ^ tick.rotate_left(17)
+    (z >> 11).to_f64() / 9_007_199_254_740_992.0
+}
+
+pub fn rand_between(unit: f64, bottom_in: f64, top_in: f64) -> f64 fails { CalcError } {
+    let bottom: f64 = trunc_offset(bottom_in)?.to_f64()
+    let top: f64 = trunc_offset(top_in)?.to_f64()
+    if bottom > top { fail .InvalidNumber }
+    let span: f64 = top - bottom + 1.0
+    if !span.is_finite() || span <= 0.0 { fail .InvalidNumber }
+    let picked: f64 = bottom + (unit * span).floor()
+    if !picked.is_finite() { fail .InvalidNumber }
+    if picked < top { picked } else { top }
+}
+
+pub fn excel_integer(v: f64) -> Option<i64> {
+    if !v.is_finite() { return .None }
+    let rounded: f64 = v.round()
+    if (v - rounded).abs() > 1.0e-9 || rounded.abs() > 9.0e18 { return .None }
+    .Some(rounded.to_i64())
+}

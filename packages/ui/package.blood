@@ -1,0 +1,19 @@
+/// Standalone Blood pkg/ui desktop spreadsheet view and corpus browser.
+Package {
+    name: "omasheets_ui"
+    src: "."
+    entry: "omasheets.ui.main"
+    caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "omasheets_calc" }
+        Dep { name: "omasheets_core" }
+        Dep { name: "omasheets_store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "omasheets_xlsx" }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "csv", source: .Blood }
+    ]
+}

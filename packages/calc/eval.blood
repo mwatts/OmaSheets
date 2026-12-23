@@ -1,0 +1,2195 @@
+namespace omasheets.calc
+
+// --- ArrayInput & ReferenceView evaluation ---
+
+priv enum ArrayInput {
+    Range { node: u64, rows: u64, columns: u64 }
+    Constant(ArrayValue)
+    Selection(ReferenceView)
+    Computed(ArrayValue)
+}
+
+priv fn ArrayInput.shape(a: ArrayInput) -> (u64, u64) {
+    match a {
+        .Range { rows, columns, .. } => (rows, columns)
+        .Constant(arr) => (arr.rows, arr.columns)
+        .Selection(rv) => (rv.rows, rv.columns)
+        .Computed(arr) => (arr.rows, arr.columns)
+    }
+}
+
+priv fn ArrayInput.value_at(a: ArrayInput, w: Workbook, idx: u64) -> Value {
+    match a {
+        .Range { node, .. } => w.range_value(node, idx)
+        .Constant(arr) => arr.values[idx].clone()
+        .Selection(rv) => rv.value_at(w, idx)
+        .Computed(arr) => arr.values[idx].clone()
+    }
+}
+
+priv fn ArrayInput.to_values(a: ArrayInput, w: Workbook) -> Vec<Value> {
+    match a {
+        .Range { node, .. } => w.range_values(node)
+        .Constant(arr) => arr.values.clone()
+        .Selection(rv) => rv.to_array(w).values
+        .Computed(arr) => arr.values.clone()
+    }
+}
+
+priv fn Workbook.make_array_input(
+    w: Workbook,
+    pool: ExprPool,
+    id: u32,
+    mut ctx: EvalCtx,
+) -> ArrayInput fails { CalcError } {
+    match pool.nodes[id.to_u64()] {
+        .RangeNode { node, rows, columns } => .Range { node, rows, columns }
+        .Array(arr) => .Constant(arr.clone())
+        .NodeRef(_) => .Selection(w.reference_view(pool, id, mut ctx)?)
+        .Error(e) => fail e
+        .Call { func, .. } => {
+            if func == .Transpose || func == .MMult || func == .Filter || func == .Unique || func == .Sort || func == .Linest {
+                return .Computed(w.eval_array(pool, id, mut ctx)?)
+            }
+            if func == .Offset || func == .Indirect || func == .ReferenceSpan {
+                return .Selection(w.reference_view(pool, id, mut ctx)?)
+            }
+            if func == .Index {
+                match (try w.reference_view(pool, id, mut ctx)) {
+                    .Ok(rv) => return .Selection(rv)
+                    .Err(.InvalidArguments) => return .Computed(w.eval_array(pool, id, mut ctx)?)
+                    .Err(e) => fail e
+                }
+            }
+            if contains_array_operand(pool, id) {
+                return .Computed(w.eval_array(pool, id, mut ctx)?)
+            }
+            fail .InvalidArguments
+        }
+        _ => {
+            if contains_array_operand(pool, id) {
+                .Computed(w.eval_array(pool, id, mut ctx)?)
+            } else {
+                fail .InvalidArguments
+            }
+        }
+    }
+}
+
+priv fn Workbook.dynamic_error_for_current(w: Workbook, ctx: EvalCtx) -> bool {
+    match w.indices.lookup(ctx.evaluating) {
+        .Some(idx) => w.dynamic_errors.contains(idx)
+        .None => false
+    }
+}
+
+priv fn Workbook.index_selection(
+    w: Workbook,
+    pool: ExprPool,
+    args: [u32],
+    rows: u64,
+    columns: u64,
+    mut ctx: EvalCtx,
+) -> (u64, u64, u64, u64) fails { CalcError } {
+    if args.len() != 2 && args.len() != 3 { fail .InvalidArguments }
+    let r_f: f64 = number(w.eval_node(pool, args[1], mut ctx))?
+    if !r_f.is_finite() || r_f < 0.0 || r_f > 9_007_199_254_740_991.0 { fail .InvalidReference }
+    let row: u64 = r_f.trunc().to_u64()
+    let col: u64 = if args.len() == 3 {
+        let c_f: f64 = number(w.eval_node(pool, args[2], mut ctx))?
+        if !c_f.is_finite() || c_f < 0.0 || c_f > 9_007_199_254_740_991.0 { fail .InvalidReference }
+        c_f.trunc().to_u64()
+    } else if rows == 1 {
+        let tmp: u64 = row
+        row = 1
+        tmp
+    } else if columns == 1 {
+        1
+    } else {
+        0
+    }
+    if row > rows || col > columns { fail .InvalidReference }
+    (
+        if row > 0 { row - 1 } else { 0 },
+        if col > 0 { col - 1 } else { 0 },
+        if row == 0 { rows } else { 1 },
+        if col == 0 { columns } else { 1 },
+    )
+}
+
+priv fn Workbook.reference_span(
+    w: Workbook,
+    pool: ExprPool,
+    args: [u32],
+    mut ctx: EvalCtx,
+) -> ReferenceView fails { CalcError } {
+    if args.len() != 3 { fail .InvalidArguments }
+    let first: ReferenceView = w.reference_view(pool, args[0], mut ctx)?
+    let last: ReferenceView = w.reference_view(pool, args[1], mut ctx)?
+    let c0: CellId = first.cell(w, 0, 0)
+    let c1: CellId = first.cell(w, if first.rows > 0 { first.rows - 1 } else { 0 }, if first.columns > 0 { first.columns - 1 } else { 0 })
+    let c2: CellId = last.cell(w, 0, 0)
+    let c3: CellId = last.cell(w, if last.rows > 0 { last.rows - 1 } else { 0 }, if last.columns > 0 { last.columns - 1 } else { 0 })
+    let sheet: u32 = c0.sheet
+    if c1.sheet != sheet || c2.sheet != sheet || c3.sheet != sheet { fail .InvalidReference }
+    let min_r: u32 = c0.row
+    if c1.row < min_r { min_r = c1.row }
+    if c2.row < min_r { min_r = c2.row }
+    if c3.row < min_r { min_r = c3.row }
+    let max_r: u32 = c0.row
+    if c1.row > max_r { max_r = c1.row }
+    if c2.row > max_r { max_r = c2.row }
+    if c3.row > max_r { max_r = c3.row }
+    let min_c: u32 = c0.column
+    if c1.column < min_c { min_c = c1.column }
+    if c2.column < min_c { min_c = c2.column }
+    if c3.column < min_c { min_c = c3.column }
+    let max_c: u32 = c0.column
+    if c1.column > max_c { max_c = c1.column }
+    if c2.column > max_c { max_c = c2.column }
+    if c3.column > max_c { max_c = c3.column }
+    ReferenceView.rectangle(
+        CellId.new(sheet, min_r, min_c),
+        (max_r - min_r).to_u64() + 1,
+        (max_c - min_c).to_u64() + 1,
+    )
+}
+
+priv fn Workbook.offset_view(
+    w: Workbook,
+    pool: ExprPool,
+    args: [u32],
+    mut ctx: EvalCtx,
+) -> ReferenceView fails { CalcError } {
+    if args.len() < 3 || args.len() > 5 { fail .InvalidArguments }
+    if w.dynamic_error_for_current(ctx) { fail .InvalidReference }
+    let base: (CellId, u64, u64) = w.reference_view(pool, args[0], mut ctx)?.origin(w)
+    let dr: f64 = number(w.eval_node(pool, args[1], mut ctx))?
+    let dc: f64 = number(w.eval_node(pool, args[2], mut ctx))?
+    let h: f64 = if args.len() <= 3 || pool.nodes[args[3].to_u64()] is .Empty {
+        base.1.to_f64()
+    } else {
+        number(w.eval_node(pool, args[3], mut ctx))?
+    }
+    let wid: f64 = if args.len() <= 4 || pool.nodes[args[4].to_u64()] is .Empty {
+        base.2.to_f64()
+    } else {
+        number(w.eval_node(pool, args[4], mut ctx))?
+    }
+    let shifted: (CellId, u64, u64) = rectangle_shift(base.0, dr, dc, h, wid)?
+    ReferenceView.rectangle(shifted.0, shifted.1, shifted.2)
+}
+
+priv fn Workbook.indirect_view(
+    w: Workbook,
+    pool: ExprPool,
+    args: [u32],
+    mut ctx: EvalCtx,
+) -> ReferenceView fails { CalcError } {
+    if args.len() != 1 { fail .InvalidArguments }
+    if w.dynamic_error_for_current(ctx) { fail .InvalidReference }
+    let v: Value = w.eval_node(pool, args[0], mut ctx)
+    if v is .Error(e) { fail e }
+    let .Text(text) = v else { fail .InvalidReference }
+    let tmp = ExprPool.new()
+    let .Some(nid) = resolve_a1_reference(mut tmp, text, ctx.evaluating.sheet, w.sheet_names) else {
+        fail .InvalidReference
+    }
+    match tmp.nodes[nid.to_u64()] {
+        .CellRef(c) => ReferenceView.rectangle(c, 1, 1)
+        .CellRange { anchor, members, rows, columns } => {
+            if members is .None { ReferenceView.rectangle(anchor, rows, columns) } else { fail .InvalidReference }
+        }
+        _ => fail .InvalidReference
+    }
+}
+
+priv fn Workbook.reference_view(
+    w: Workbook,
+    pool: ExprPool,
+    id: u32,
+    mut ctx: EvalCtx,
+) -> ReferenceView fails { CalcError } {
+    match pool.nodes[id.to_u64()] {
+        .NodeRef(idx) => ReferenceView.rectangle(w.cells[idx].id, 1, 1)
+        .RangeNode { node, rows, columns } => ReferenceView {
+            has_node: true, node, anchor: w.cells[node].id, row: 0, column: 0, rows, columns
+        }
+        .Error(e) => fail e
+        .Call { func, args } => {
+            if func == .Index && (args.len() == 2 || args.len() == 3) {
+                let input: ReferenceView = w.reference_view(pool, args[0], mut ctx)?
+                let sel: (u64, u64, u64, u64) = w.index_selection(pool, args.view_of(), input.rows, input.columns, mut ctx)?
+                return input.select(sel.0, sel.1, sel.2, sel.3)
+            }
+            if func == .ReferenceSpan { return w.reference_span(pool, args.view_of(), mut ctx)? }
+            if func == .Offset { return w.offset_view(pool, args.view_of(), mut ctx)? }
+            if func == .Indirect { return w.indirect_view(pool, args.view_of(), mut ctx)? }
+            fail .InvalidArguments
+        }
+        _ => fail .InvalidArguments
+    }
+}
+
+priv fn Workbook.index_array(
+    w: Workbook,
+    pool: ExprPool,
+    args: [u32],
+    mut ctx: EvalCtx,
+) -> ArrayValue fails { CalcError } {
+    if args.len() == 0 { fail .InvalidArguments }
+    let input: ArrayInput = w.make_array_input(pool, args[0], mut ctx)?
+    let sh: (u64, u64) = input.shape()
+    let sel: (u64, u64, u64, u64) = w.index_selection(pool, args, sh.0, sh.1, mut ctx)?
+    let values: Vec<Value> = Vec.with_capacity(sel.2 * sel.3)
+    for r in sel.0..(sel.0 + sel.2) {
+        for c in sel.1..(sel.1 + sel.3) {
+            values.push(input.value_at(w, r * sh.1 + c))
+        }
+    }
+    ArrayValue.from_parts(sel.2, sel.3, move values)
+}
+
+// --- Dynamic dependency synchronization & step_cell ---
+
+priv struct DynBinding {
+    cells: Vec<CellId>
+    ranges: Vec<RangeKey>
+    present: bool
+}
+
+priv fn Workbook.walk_compiled_dyn(
+    w: Workbook,
+    pool: ExprPool,
+    id: u32,
+    mut ctx: EvalCtx,
+    mut b: DynBinding,
+) {
+    match pool.nodes[id.to_u64()] {
+        .UnaryMinus(inner) => w.walk_compiled_dyn(pool, inner, mut ctx, mut b)
+        .Percent(inner) => w.walk_compiled_dyn(pool, inner, mut ctx, mut b)
+        .Binary { left, right, .. } => {
+            w.walk_compiled_dyn(pool, left, mut ctx, mut b)
+            w.walk_compiled_dyn(pool, right, mut ctx, mut b)
+        }
+        .Call { func, args } => {
+            if func == .Offset {
+                b.present = true
+                if (try w.offset_view(pool, args.view_of(), mut ctx)) is .Ok(rv) {
+                    b.ranges.push(.Rectangle { anchor: rv.anchor, rows: rv.rows, columns: rv.columns })
+                }
+                for a in args { w.walk_compiled_dyn(pool, a, mut ctx, mut b) }
+            } else if func == .Indirect {
+                b.present = true
+                if (try w.indirect_view(pool, args.view_of(), mut ctx)) is .Ok(rv) {
+                    if rv.rows == 1 && rv.columns == 1 {
+                        b.cells.push(rv.anchor)
+                    } else {
+                        b.ranges.push(.Rectangle { anchor: rv.anchor, rows: rv.rows, columns: rv.columns })
+                    }
+                }
+                for a in args { w.walk_compiled_dyn(pool, a, mut ctx, mut b) }
+            } else if func == .ReferenceSpan {
+                b.present = true
+                if (try w.reference_span(pool, args.view_of(), mut ctx)) is .Ok(rv) {
+                    b.ranges.push(.Rectangle { anchor: rv.anchor, rows: rv.rows, columns: rv.columns })
+                }
+                let lim: u64 = if args.len() < 2 { args.len() } else { 2 }
+                for i in 0..lim { w.walk_compiled_dyn(pool, args[i], mut ctx, mut b) }
+            } else {
+                for a in args { w.walk_compiled_dyn(pool, a, mut ctx, mut b) }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn Workbook.apply_dynamic(mut w: Workbook, formula: u64, dyn_in: Vec<u64>) -> bool {
+    let old: Vec<u64> = w.dynamic_edges.lookup(formula) ?? []
+    let structural: Set<u64> = Set.new()
+    for d in w.cells[formula].dependencies {
+        if !old.contains(d) { let _ = structural.insert(d) }
+    }
+    let dyn_clean: Vec<u64> = []
+    for d in dyn_in {
+        if !structural.contains(d) { dyn_clean.push(d) }
+    }
+    sort_dedup_u64(mut dyn_clean)
+    if dyn_clean == old { return true }
+    let dep_cells: Set<CellId> = Set.new()
+    let dep_ranges: Vec<u64> = []
+    for d in structural.items_view() {
+        if w.cells[d].input is .Range(_) { dep_ranges.push(d) }
+        else if !(w.cells[d].input is .Tick) { let _ = dep_cells.insert(w.cells[d].id) }
+    }
+    for d in dyn_clean {
+        if w.cells[d].input is .Range(_) { dep_ranges.push(d) }
+        else if !(w.cells[d].input is .Tick) { let _ = dep_cells.insert(w.cells[d].id) }
+    }
+    if w.prospective_cycle(w.cells[formula].id, dep_cells, dep_ranges.view_of()).is_some() {
+        return false
+    }
+    for d in old {
+        w.remove_dependent(d, formula)
+        w.remove_dependency(formula, d)
+        w.retire_range(d)
+    }
+    for d in dyn_clean {
+        if !w.cells[formula].dependencies.contains(d) { w.cells[formula].dependencies.push(d) }
+        if !w.cells[d].dependents.contains(formula) { w.cells[d].dependents.push(formula) }
+    }
+    if dyn_clean.len() == 0 {
+        let _ = w.dynamic_edges.remove(formula)
+    } else {
+        w.dynamic_edges.insert(formula, move dyn_clean)
+    }
+    true
+}
+
+priv fn Workbook.sync_dynamic(mut w: Workbook, formula: u64, gen: u64) -> bool {
+    let pool: ExprPool = match w.cells[formula].input {
+        .Formula(p) => p.clone()
+        _ => return false
+    }
+    let ctx = EvalCtx.new(w.cells[formula].id)
+    let b = DynBinding { cells: [], ranges: [], present: false }
+    w.walk_compiled_dyn(pool, pool.root, mut ctx, mut b)
+    if !b.present {
+        let _ = w.dynamic_errors.remove(formula)
+        let _ = w.apply_dynamic(formula, [])
+        return false
+    }
+    let indices: Vec<u64> = []
+    for c in b.cells { indices.push(w.ensure_cell(c)) }
+    for rk in b.ranges { indices.push(w.ensure_range(rk)) }
+    sort_dedup_u64(mut indices)
+    if !w.apply_dynamic(formula, indices) {
+        w.dynamic_errors.insert(formula, .InvalidReference)
+        let _ = w.apply_dynamic(formula, [])
+        return false
+    }
+    let _ = w.dynamic_errors.remove(formula)
+    // Arm any late range barriers
+    for node in indices {
+        if !(w.cells[node].input is .Range(_)) { continue }
+        if (node < w.eval_marks.len() && w.eval_marks[node] == gen)
+            || (node < w.dirty_marks.len() && w.dirty_marks[node] == gen)
+        {
+            continue
+        }
+        let waiting_r: u64 = 0
+        match w.range_shape(node) {
+            .Rectangle { anchor, rows, columns } => {
+                w.for_each_rectangle_cell(anchor, rows, columns) { _, idx =>
+                    if idx < w.dirty_marks.len() && w.dirty_marks[idx] == gen
+                        && (idx >= w.eval_marks.len() || w.eval_marks[idx] != gen)
+                    {
+                        waiting_r += 1
+                    }
+                }
+            }
+            .Members { .. } => {
+                for m in w.cells[node].dependencies {
+                    if m < w.dirty_marks.len() && w.dirty_marks[m] == gen
+                        && (m >= w.eval_marks.len() || w.eval_marks[m] != gen)
+                    {
+                        waiting_r += 1
+                    }
+                }
+            }
+            .Stack { first_sheet, last_sheet, row, column, rows, columns } => {
+                w.for_each_stack_cell(first_sheet, last_sheet, row, column, rows, columns) { _, idx =>
+                    if idx < w.dirty_marks.len() && w.dirty_marks[idx] == gen
+                        && (idx >= w.eval_marks.len() || w.eval_marks[idx] != gen)
+                    {
+                        waiting_r += 1
+                    }
+                }
+            }
+        }
+        if waiting_r == 0 {
+            w.eval_marks[node] = gen
+        } else {
+            w.dirty_marks[node] = gen
+            w.pending[node] = waiting_r
+            w.late_range_barriers += 1
+        }
+    }
+    let waiting: u64 = 0
+    for d in indices {
+        if d < w.dirty_marks.len() && w.dirty_marks[d] == gen
+            && (d >= w.eval_marks.len() || w.eval_marks[d] != gen)
+            && !(w.cells[d].input is .Tick)
+        {
+            waiting += 1
+        }
+    }
+    if waiting == 0 { return false }
+    w.pending[formula] = waiting
+    true
+}
+
+pub fn Workbook.step_cell(mut w: Workbook, index: u64, gen: u64) -> StepOutcome {
+    match w.cells[index].input {
+        .Literal(v) => .Done(v.clone())
+        .Range(_) | .Tick => .Barrier
+        .Vacant => .Done(.Blank)
+        .Spill(anchor) => .Done(w.spill_member_value(index, anchor))
+        .Formula(pool) => {
+            let needs_dyn: bool = formula_needs_dynamic(pool, pool.root)
+            if needs_dyn && w.sync_dynamic(index, gen) {
+                return .Deferred
+            }
+            .Done(w.evaluate_formula_cell(index))
+        }
+    }
+}
+
+priv fn Workbook.evaluate_formula_cell(mut w: Workbook, index: u64) -> Value {
+    let pool: ExprPool = match w.cells[index].input {
+        .Formula(p) => p.clone()
+        _ => return .Blank
+    }
+    let ctx = EvalCtx.new(w.cells[index].id)
+    if w.array_formulas.lookup(w.cells[index].id) is .Some(dims) {
+        let arr: ArrayValue = match (try w.eval_array(pool, pool.root, mut ctx)) {
+            .Ok(a) => fit_array(a, dims.0, dims.1)
+            .Err(e) => return .Error(e)
+        }
+        w.clear_array_literals(index, arr.rows, arr.columns)
+        return w.publish_spill(index, move arr)
+    }
+    let maybe_arr: Option<ArrayValue> = match pool.nodes[pool.root.to_u64()] {
+        .Array(a) => if a.rows * a.columns > 1 { .Some(a.clone()) } else { .None }
+        .Call { func, args } => {
+            if func == .Transpose || func == .MMult || func == .Filter || func == .Unique || func == .Sort || func == .Linest {
+                match (try w.eval_array_func(pool, func, args.view_of(), mut ctx)) {
+                    .Ok(a) => {
+                        if a.rows * a.columns > 1 {
+                            .Some(move a)
+                        } else {
+                            let first: Value = if a.values.len() > 0 { a.values[0].clone() } else { .Blank }
+                            if w.spills.contains(index) {
+                                let cl: Vec<u64> = w.retract_spill(index)
+                                for m in cl { w.spill_followups.push(m) }
+                            }
+                            return move first
+                        }
+                    }
+                    .Err(e) => {
+                        if w.spills.contains(index) {
+                            let cl: Vec<u64> = w.retract_spill(index)
+                            for m in cl { w.spill_followups.push(m) }
+                        }
+                        return .Error(e)
+                    }
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    if maybe_arr is .Some(arr) {
+        return w.publish_spill(index, move arr)
+    }
+    let val: Value = w.eval_stored(pool, pool.root, mut ctx)
+    if w.spills.contains(index) {
+        let cl: Vec<u64> = w.retract_spill(index)
+        for m in cl { w.spill_followups.push(m) }
+    }
+    move val
+}
+
+// --- Core expression evaluation ---
+
+priv fn Workbook.implicit_intersection(w: Workbook, node: u64, rows: u64, columns: u64, origin: CellId) -> Value {
+    if rows == 1 && columns == 1 { return w.range_value(node, 0) }
+    match w.range_shape(node) {
+        .Rectangle { anchor, .. } => {
+            let r_off: Option<u64> = if rows == 1 {
+                .Some(0)
+            } else if origin.row >= anchor.row && (origin.row - anchor.row).to_u64() < rows {
+                .Some((origin.row - anchor.row).to_u64())
+            } else {
+                .None
+            }
+            let c_off: Option<u64> = if columns == 1 {
+                .Some(0)
+            } else if origin.column >= anchor.column && (origin.column - anchor.column).to_u64() < columns {
+                .Some((origin.column - anchor.column).to_u64())
+            } else {
+                .None
+            }
+            if r_off is .Some(r) && c_off is .Some(c) {
+                w.range_value(node, r * columns + c)
+            } else {
+                .Error(.InvalidValue)
+            }
+        }
+        .Members { .. } => {
+            let deps = w.cells[node].dependencies
+            for i in 0..deps.len() {
+                let id = w.cells[deps[i]].id
+                if (columns == 1 || id.column == origin.column) && (rows == 1 || id.row == origin.row) {
+                    return w.range_value(node, i)
+                }
+            }
+            .Error(.InvalidValue)
+        }
+        .Stack { .. } => .Error(.InvalidValue)
+    }
+}
+
+priv fn EvalCtx.local_bound(ctx: EvalCtx, name: str) -> Option<Bound> {
+    let i: u64 = ctx.let_scope.len()
+    while i > 0 {
+        i -= 1
+        if ctx.let_scope[i].lookup(name) is .Some(b) { return .Some(move b) }
+    }
+    .None
+}
+
+priv fn Workbook.eval_stored(w: Workbook, pool: ExprPool, id: u32, mut ctx: EvalCtx) -> Value {
+    let .Binary { op, left, right } = pool.nodes[id.to_u64()] else {
+        return w.eval_node(pool, id, mut ctx)
+    }
+    if op != .Add && op != .Subtract {
+        return w.eval_node(pool, id, mut ctx)
+    }
+    let lv: Value = w.eval_node(pool, left, mut ctx)
+    let rv: Value = w.eval_node(pool, right, mut ctx)
+    let val: Value = apply_binary(op, lv, rv)
+    if lv is .Number(a) && rv is .Number(b) {
+        let cancelled: bool = if op == .Subtract {
+            compare_numbers(a, b) == .Equal
+        } else {
+            compare_numbers(a, -b) == .Equal
+        }
+        if cancelled { return number_value(0.0) }
+    }
+    move val
+}
+
+pub fn Workbook.eval_node(w: Workbook, pool: ExprPool, id: u32, mut ctx: EvalCtx) -> Value {
+    match pool.nodes[id.to_u64()] {
+        .Number(v) => .Number(v)
+        .Boolean(v) => .Boolean(v)
+        .Text(t) => .Text(t.clone())
+        .Error(e) => .Error(e)
+        .Empty => .Blank
+        .Local(name) => match ctx.local_bound(name) {
+            .Some(.Scalar(v)) => move v
+            .Some(.Grid(g)) => if g.values.len() > 0 { g.values[0].clone() } else { .Blank }
+            .None => .Error(.InvalidName)
+        }
+        .Array(a) => if a.values.len() > 0 { a.values[0].clone() } else { .Blank }
+        .NodeRef(idx) => w.cells[idx].value.clone()
+        .CellRef(c) => w.value(c)
+        .UnaryMinus(inner) => match (try excel_number(w.eval_node(pool, inner, mut ctx))) {
+            .Ok(v) => number_value(-v)
+            .Err(e) => .Error(e)
+        }
+        .Percent(inner) => match (try excel_number(w.eval_node(pool, inner, mut ctx))) {
+            .Ok(v) => .Number(v / 100.0)
+            .Err(e) => .Error(e)
+        }
+        .Binary { op, left, right } => {
+            let lv: Value = w.eval_node(pool, left, mut ctx)
+            let rv: Value = w.eval_node(pool, right, mut ctx)
+            apply_binary(op, lv, rv)
+        }
+        .RangeNode { node, rows, columns } => w.implicit_intersection(node, rows, columns, ctx.evaluating)
+        .Call { func, args } => w.eval_function(pool, func, args.view_of(), mut ctx)
+        _ => .Error(.InvalidReference)
+    }
+}
+
+priv fn push_value_node(mut pool: ExprPool, move v: Value) -> u32 {
+    match move v {
+        .Blank => pool.push(.Empty)
+        .Number(n) => pool.push(.Number(n))
+        .Boolean(b) => pool.push(.Boolean(b))
+        .Text(t) => pool.push(.Text(move t))
+        .Error(e) => pool.push(.Error(e))
+    }
+}
+
+priv fn Workbook.eval_array(w: Workbook, pool: ExprPool, id: u32, mut ctx: EvalCtx) -> ArrayValue fails { CalcError } {
+    match pool.nodes[id.to_u64()] {
+        .Array(a) => a.clone()
+        .Local(name) => match ctx.local_bound(name) {
+            .Some(.Grid(g)) => move g
+            .Some(.Scalar(v)) => ArrayValue.scalar(move v)
+            .None => fail .InvalidName
+        }
+        .RangeNode { node, rows, columns } => {
+            let vals: Vec<Value> = w.range_values(node)
+            if vals.len() == rows * columns {
+                ArrayValue.from_parts(rows, columns, move vals)
+            } else {
+                let n: u64 = vals.len()
+                ArrayValue.from_parts(n, 1, move vals)
+            }
+        }
+        .UnaryMinus(inner) => {
+            if !contains_array_operand(pool, inner) {
+                return ArrayValue.scalar(w.eval_node(pool, id, mut ctx))
+            }
+            let arr: ArrayValue = w.eval_array(pool, inner, mut ctx)?
+            let vals: Vec<Value> = Vec.with_capacity(arr.values.len())
+            for v in arr.values {
+                match (try excel_number(v)) {
+                    .Ok(n) => vals.push(number_value(-n))
+                    .Err(e) => vals.push(.Error(e))
+                }
+            }
+            ArrayValue.from_parts(arr.rows, arr.columns, move vals)
+        }
+        .Percent(inner) => {
+            if !contains_array_operand(pool, inner) {
+                return ArrayValue.scalar(w.eval_node(pool, id, mut ctx))
+            }
+            let arr: ArrayValue = w.eval_array(pool, inner, mut ctx)?
+            let vals: Vec<Value> = Vec.with_capacity(arr.values.len())
+            for v in arr.values {
+                match (try excel_number(v)) {
+                    .Ok(n) => vals.push(.Number(n / 100.0))
+                    .Err(e) => vals.push(.Error(e))
+                }
+            }
+            ArrayValue.from_parts(arr.rows, arr.columns, move vals)
+        }
+        .Binary { op, left, right } => {
+            if !contains_array_operand(pool, left) && !contains_array_operand(pool, right) {
+                return ArrayValue.scalar(w.eval_node(pool, id, mut ctx))
+            }
+            let la: ArrayValue = w.eval_array(pool, left, mut ctx)?
+            let ra: ArrayValue = w.eval_array(pool, right, mut ctx)?
+            let shs: [(u64, u64); 2] = [(la.rows, la.columns), (ra.rows, ra.columns)]
+            let sh: (u64, u64) = broadcast_shape(shs)?
+            let vals: Vec<Value> = Vec.with_capacity(sh.0 * sh.1)
+            for r in 0..sh.0 {
+                for c in 0..sh.1 {
+                    vals.push(apply_binary(op, la.at(r, c), ra.at(r, c)))
+                }
+            }
+            ArrayValue.from_parts(sh.0, sh.1, move vals)
+        }
+        .Call { func, args } => {
+            if func == .Transpose || func == .MMult || func == .Filter || func == .Unique || func == .Sort || func == .Linest {
+                return w.eval_array_func(pool, func, args.view_of(), mut ctx)?
+            }
+            if func == .Offset || func == .Indirect || func == .ReferenceSpan {
+                return w.reference_view(pool, id, mut ctx)?.to_array(w)
+            }
+            if func == .Index {
+                return w.index_array(pool, args.view_of(), mut ctx)?
+            }
+            let has_arr: bool = for a in args {
+                if contains_array_operand(pool, a) { break true }
+            } else { false }
+            if (func == .If || is_elementwise(func)) && has_arr {
+                let arrays: Vec<ArrayValue> = Vec.with_capacity(args.len())
+                let shapes: Vec<(u64, u64)> = Vec.with_capacity(args.len())
+                for a in args {
+                    let av: ArrayValue = w.eval_array(pool, a, mut ctx)?
+                    shapes.push((av.rows, av.columns))
+                    arrays.push(move av)
+                }
+                let sh: (u64, u64) = broadcast_shape(shapes.view_of())?
+                let vals: Vec<Value> = Vec.with_capacity(sh.0 * sh.1)
+                for r in 0..sh.0 {
+                    for c in 0..sh.1 {
+                        let tmp = ExprPool.new()
+                        let lits: Vec<u32> = Vec.with_capacity(arrays.len())
+                        for ai in 0..arrays.len() {
+                            lits.push(push_value_node(mut tmp, arrays[ai].at(r, c)))
+                        }
+                        vals.push(w.eval_function(tmp, func, lits.view_of(), mut ctx))
+                    }
+                }
+                return ArrayValue.from_parts(sh.0, sh.1, move vals)
+            }
+            ArrayValue.scalar(w.eval_node(pool, id, mut ctx))
+        }
+        _ => ArrayValue.scalar(w.eval_node(pool, id, mut ctx))
+    }
+}
+
+priv fn Workbook.flatten_values(w: Workbook, pool: ExprPool, id: u32, mut ctx: EvalCtx, mut out: Vec<Value>) {
+    match pool.nodes[id.to_u64()] {
+        .RangeNode { node, .. } => {
+            let vs: Vec<Value> = w.range_values(node)
+            Vec.append_move(mut out, move vs)
+        }
+        .Empty => ()
+        _ => {
+            if contains_array_operand(pool, id) {
+                match (try w.eval_array(pool, id, mut ctx)) {
+                    .Ok(arr) => Vec.append_move(mut out, move arr.values)
+                    .Err(e) => out.push(.Error(e))
+                }
+            } else {
+                out.push(w.eval_node(pool, id, mut ctx))
+            }
+        }
+    }
+}
+
+// --- Array functions (TRANSPOSE, MMULT, FILTER, UNIQUE, SORT, LINEST) ---
+
+priv fn Workbook.eval_array_func(
+    w: Workbook,
+    pool: ExprPool,
+    func: Function,
+    args: [u32],
+    mut ctx: EvalCtx,
+) -> ArrayValue fails { CalcError } {
+    if func == .Transpose {
+        if args.len() != 1 { fail .InvalidArguments }
+        return transpose_array(w.eval_array(pool, args[0], mut ctx)?)
+    }
+    if func == .MMult {
+        if args.len() != 2 { fail .InvalidArguments }
+        let l: ArrayValue = w.eval_array(pool, args[0], mut ctx)?
+        let r: ArrayValue = w.eval_array(pool, args[1], mut ctx)?
+        return mmult_arrays(l, r)?
+    }
+    if func == .Filter {
+        if args.len() != 2 && args.len() != 3 { fail .InvalidArguments }
+        let arr: ArrayValue = w.eval_array(pool, args[0], mut ctx)?
+        let inc: ArrayValue = w.eval_array(pool, args[1], mut ctx)?
+        let by_row: bool = inc.rows == arr.rows && inc.columns == 1
+        let by_col: bool = inc.columns == arr.columns && inc.rows == 1
+        if !by_row && !by_col { fail .InvalidValue }
+        let values: Vec<Value> = []
+        if by_row {
+            for r in 0..arr.rows {
+                let flag: bool = match inc.at(r, 0) {
+                    .Boolean(b) => b
+                    .Blank => false
+                    .Error(e) => fail e
+                    _ => fail .InvalidValue
+                }
+                if !flag { continue }
+                for c in 0..arr.columns { values.push(arr.at(r, c)) }
+            }
+            if values.len() == 0 {
+                if args.len() == 3 { return w.eval_array(pool, args[2], mut ctx)? }
+                fail .Calculation
+            }
+            let r_cnt: u64 = values.len() / arr.columns
+            return ArrayValue.from_parts(r_cnt, arr.columns, move values)
+        }
+        for c in 0..arr.columns {
+            let flag: bool = match inc.at(0, c) {
+                .Boolean(b) => b
+                .Blank => false
+                .Error(e) => fail e
+                _ => fail .InvalidValue
+            }
+            if !flag { continue }
+            for r in 0..arr.rows { values.push(arr.at(r, c)) }
+        }
+        if values.len() == 0 {
+            if args.len() == 3 { return w.eval_array(pool, args[2], mut ctx)? }
+            fail .Calculation
+        }
+        let c_cnt: u64 = values.len() / arr.rows
+        let ordered: Vec<Value> = Vec.with_capacity(values.len())
+        for r in 0..arr.rows {
+            for c in 0..c_cnt { ordered.push(values[c * arr.rows + r].clone()) }
+        }
+        return ArrayValue.from_parts(arr.rows, c_cnt, move ordered)
+    }
+    if func == .Unique {
+        if args.len() == 0 || args.len() > 3 { fail .InvalidArguments }
+        let arr: ArrayValue = w.eval_array(pool, args[0], mut ctx)?
+        let by_col: bool = if args.len() >= 2 && !(pool.nodes[args[1].to_u64()] is .Empty) {
+            truthy(w.eval_node(pool, args[1], mut ctx))?
+        } else {
+            false
+        }
+        let once: bool = if args.len() >= 3 && !(pool.nodes[args[2].to_u64()] is .Empty) {
+            truthy(w.eval_node(pool, args[2], mut ctx))?
+        } else {
+            false
+        }
+        if by_col {
+            return transpose_array(unique_rows(transpose_array(arr), once)?)
+        }
+        return unique_rows(arr, once)?
+    }
+    if func == .Sort {
+        if args.len() == 0 || args.len() > 4 { fail .InvalidArguments }
+        let arr: ArrayValue = w.eval_array(pool, args[0], mut ctx)?
+        let idx_f: f64 = if args.len() >= 2 && !(pool.nodes[args[1].to_u64()] is .Empty) {
+            number(w.eval_node(pool, args[1], mut ctx))?
+        } else {
+            1.0
+        }
+        let order_f: f64 = if args.len() >= 3 && !(pool.nodes[args[2].to_u64()] is .Empty) {
+            number(w.eval_node(pool, args[2], mut ctx))?
+        } else {
+            1.0
+        }
+        let by_col: bool = if args.len() >= 4 && !(pool.nodes[args[3].to_u64()] is .Empty) {
+            truthy(w.eval_node(pool, args[3], mut ctx))?
+        } else {
+            false
+        }
+        if order_f != 1.0 && order_f != -1.0 { fail .InvalidValue }
+        let idx_i: i64 = idx_f.trunc().to_i64()
+        if by_col {
+            if idx_i < 1 || idx_i.to_u64() > arr.rows { fail .InvalidValue }
+            return transpose_array(sort_rows(transpose_array(arr), idx_i.to_u64() - 1, order_f < 0.0)?)
+        }
+        if idx_i < 1 || idx_i.to_u64() > arr.columns { fail .InvalidValue }
+        return sort_rows(arr, idx_i.to_u64() - 1, order_f < 0.0)?
+    }
+    if func == .Linest {
+        if args.len() == 0 || args.len() > 4 { fail .InvalidArguments }
+        let y: Vec<f64> = linest_observations(w.eval_array(pool, args[0], mut ctx)?)?
+        let x: Vec<Vec<f64>> = if args.len() >= 2 && !(pool.nodes[args[1].to_u64()] is .Empty) {
+            linest_predictors(w.eval_array(pool, args[1], mut ctx)?, y.len())?
+        } else {
+            let def_x: Vec<Vec<f64>> = Vec.with_capacity(y.len())
+            for i in 0..y.len() { def_x.push([(i + 1).to_f64()]) }
+            move def_x
+        }
+        let intercept: bool = if args.len() >= 3 && !(pool.nodes[args[2].to_u64()] is .Empty) {
+            truthy(w.eval_node(pool, args[2], mut ctx))?
+        } else {
+            true
+        }
+        let stats: bool = if args.len() >= 4 && !(pool.nodes[args[3].to_u64()] is .Empty) {
+            truthy(w.eval_node(pool, args[3], mut ctx))?
+        } else {
+            false
+        }
+        return linear_fit(y.view_of(), x.view_of(), LinearFitOptions { with_intercept: intercept, stats })?
+    }
+    fail .InvalidArguments
+}
+
+// --- Database functions (DAVERAGE, DMIN, DMAX, DSTDEV) ---
+
+priv fn Workbook.eval_database(
+    w: Workbook,
+    pool: ExprPool,
+    func: Function,
+    args: [u32],
+    mut ctx: EvalCtx,
+) -> Value fails { CalcError } {
+    if args.len() != 3 { fail .InvalidArguments }
+    let db: ArrayInput = w.make_array_input(pool, args[0], mut ctx)?
+    let crit: ArrayInput = w.make_array_input(pool, args[2], mut ctx)?
+    let dsh: (u64, u64) = db.shape()
+    let csh: (u64, u64) = crit.shape()
+    if dsh.0 < 2 || csh.0 < 2 { fail .InvalidValue }
+    if (dsh.0 - 1) > 50_000_000 || (csh.0 - 1) > 50_000_000 { fail .InvalidNumber }
+    let header_idx: Vec<str> = Vec.with_capacity(dsh.1)
+    for c in 0..dsh.1 {
+        match db.value_at(w, c) {
+            .Text(h) => header_idx.push(move h)
+            _ => header_idx.push("")
+        }
+    }
+    let field_val: Value = w.eval_node(pool, args[1], mut ctx)
+    let field_col: u64 = match field_val {
+        .Text(name) => {
+            let found: Option<u64> = .None
+            for c in 0..header_idx.len() {
+                if eq_ascii_ci(header_idx[c], name) { found = .Some(c); break }
+            }
+            let .Some(fc) = found else { fail .InvalidValue }
+            fc
+        }
+        .Number(n) => {
+            if !n.is_finite() || n < 1.0 || n.trunc() > dsh.1.to_f64() { fail .InvalidValue }
+            n.trunc().to_u64() - 1
+        }
+        .Error(e) => fail e
+        _ => fail .InvalidValue
+    }
+    let crit_cols: Vec<u64> = Vec.with_capacity(csh.1)
+    for c in 0..csh.1 {
+        match crit.value_at(w, c) {
+            .Text(name) => {
+                let found: Option<u64> = .None
+                for hc in 0..header_idx.len() {
+                    if eq_ascii_ci(header_idx[hc], name) { found = .Some(hc); break }
+                }
+                let .Some(fc) = found else { fail .InvalidValue }
+                crit_cols.push(fc)
+            }
+            .Error(e) => fail e
+            _ => fail .InvalidValue
+        }
+    }
+    let filter_cols: Vec<Vec<u64>> = []
+    let filter_vals: Vec<Vec<Value>> = []
+    for r in 1..csh.0 {
+        let fcols: Vec<u64> = []
+        let fvals: Vec<Value> = []
+        for c in 0..csh.1 {
+            let cv: Value = crit.value_at(w, r * csh.1 + c)
+            if cv is .Blank { continue }
+            if cv is .Text(t) && t.is_empty() { continue }
+            let eff: Value = match cv {
+                .Text(t) => {
+                    let starts_op: bool = t.starts_with("=") || t.starts_with("<") || t.starts_with(">")
+                    let parsed = parse_criterion(t)
+                    if !starts_op && parsed.1 is .Text(_) {
+                        let b = std.bytes.Bytes.with_capacity(t.len() + 1)
+                        b.push_str(t)
+                        b.push_byte('*')
+                        .Text(b.to_str() ?? t.clone())
+                    } else {
+                        .Text(t.clone())
+                    }
+                }
+                _ => cv.clone()
+            }
+            fcols.push(crit_cols[c])
+            fvals.push(move eff)
+        }
+        filter_cols.push(move fcols)
+        filter_vals.push(move fvals)
+    }
+    let values: Vec<f64> = []
+    for r in 1..dsh.0 {
+        let accepted: bool = for fi in 0..filter_cols.len() {
+            let ok: bool = for ci in 0..filter_cols[fi].len() {
+                let cell_v: Value = db.value_at(w, r * dsh.1 + filter_cols[fi][ci])
+                if !criterion_matches(cell_v, filter_vals[fi][ci])? {
+                    break false
+                }
+            } else { true }
+            if ok { break true }
+        } else { false }
+        if accepted {
+            match db.value_at(w, r * dsh.1 + field_col) {
+                .Number(n) => values.push(n)
+                .Error(e) => fail e
+                _ => ()
+            }
+        }
+    }
+    match func {
+        .DAverage => {
+            if values.len() == 0 { return .Error(.DivisionByZero) }
+            let sum: f64 = 0.0
+            let n: f64 = values.len().to_f64()
+            for v in values { sum += v / n }
+            .Number(sum)
+        }
+        .DMin => {
+            if values.len() == 0 { return .Number(0.0) }
+            let m: f64 = values[0]
+            for i in 1..values.len() { if values[i] < m { m = values[i] } }
+            .Number(m)
+        }
+        .DMax => {
+            if values.len() == 0 { return .Number(0.0) }
+            let m: f64 = values[0]
+            for i in 1..values.len() { if values[i] > m { m = values[i] } }
+            .Number(m)
+        }
+        .DStDev => deviation(values.view_of(), .SampleStdDev)
+        _ => fail .InvalidArguments
+    }
+}
+
+// --- Pivot GETPIVOTDATA ---
+
+priv fn Workbook.eval_getpivotdata(w: Workbook, pool: ExprPool, args: [u32], mut ctx: EvalCtx) -> Value {
+    if args.len() < 2 || args.len() % 2 != 0 { return .Error(.InvalidReference) }
+    let data_name: str = match w.eval_node(pool, args[0], mut ctx) {
+        .Text(t) => move t
+        .Error(e) => return .Error(e)
+        _ => return .Error(.InvalidReference)
+    }
+    let rect: Option<(u32, u32, u32, u32, u32)> = match pool.nodes[args[1].to_u64()] {
+        .NodeRef(idx) => {
+            let id = w.cells[idx].id
+            .Some((id.sheet, id.row, id.column, id.row, id.column))
+        }
+        .RangeNode { node, .. } => match w.range_shape(node) {
+            .Rectangle { anchor, rows, columns } => {
+                if rows == 0 || columns == 0 { .None }
+                else {
+                    .Some((anchor.sheet, anchor.row, anchor.column, anchor.row + rows.to_u32() - 1, anchor.column + columns.to_u32() - 1))
+                }
+            }
+            .Members { .. } => {
+                let deps = w.cells[node].dependencies
+                if deps.len() == 0 { .None } else {
+                    let id0 = w.cells[deps[0]].id
+                    let r0: u32 = id0.row; let c0: u32 = id0.column
+                    let r1: u32 = id0.row; let c1: u32 = id0.column
+                    for d in deps {
+                        let id = w.cells[d].id
+                        if id.sheet == id0.sheet {
+                            if id.row < r0 { r0 = id.row }
+                            if id.column < c0 { c0 = id.column }
+                            if id.row > r1 { r1 = id.row }
+                            if id.column > c1 { c1 = id.column }
+                        }
+                    }
+                    .Some((id0.sheet, r0, c0, r1, c1))
+                }
+            }
+            .Stack { .. } => .None
+        }
+        _ => .None
+    }
+    let .Some(r) = rect else { return .Error(.InvalidReference) }
+    let pnames: Vec<str> = []
+    let pitems: Vec<omasheets.calc.pivot.PivotScalar> = []
+    let i: u64 = 2
+    while i + 1 < args.len() {
+        let fname: str = match w.eval_node(pool, args[i], mut ctx) {
+            .Text(t) => move t
+            .Error(e) => return .Error(e)
+            _ => return .Error(.InvalidReference)
+        }
+        let item = try { omasheets.calc.pivot.pivot_item(w.eval_node(pool, args[i + 1], mut ctx))? } catch {
+            e => return .Error(e)
+        }
+        pnames.push(move fname)
+        pitems.push(move item)
+        i += 2
+    }
+    omasheets.calc.pivot.query_pivot(
+        w.pivot_caches.view_of(),
+        w.pivot_tables.view_of(),
+        r.0, r.1, r.2, r.3, r.4,
+        data_name,
+        pnames.view_of(),
+        pitems.view_of(),
+    )
+}
+
+// --- Simple aggregates (SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, PRODUCT) ---
+
+@derive(Copy)
+priv struct SimpleAggState {
+    count: u64
+    nonblank: u64
+    acc: f64
+    err: Option<CalcError>
+}
+
+priv fn simple_agg_visit(func: Function, mut st: SimpleAggState, v: Value) {
+    if !(v is .Blank) { st.nonblank += 1 }
+    match v {
+        .Error(e) => { if st.err is .None { st.err = .Some(e) } }
+        .Number(n) => {
+            if func == .Sum || func == .Average { st.acc += n }
+            else if func == .Product { st.acc = st.acc * n }
+            else if func == .Min { st.acc = if st.count != 0 { if n < st.acc { n } else { st.acc } } else { n } }
+            else if func == .Max { st.acc = if st.count != 0 { if n > st.acc { n } else { st.acc } } else { n } }
+            st.count += 1
+        }
+        _ => ()
+    }
+}
+
+priv fn Workbook.eval_simple_aggregate(w: Workbook, pool: ExprPool, func: Function, args: [u32], mut ctx: EvalCtx) -> Value {
+    let st = SimpleAggState {
+        count: 0
+        nonblank: 0
+        acc: if func == .Product { 1.0 } else { 0.0 }
+        err: .None
+    }
+    for a in args {
+        match pool.nodes[a.to_u64()] {
+            .RangeNode { node, .. } => match w.range_shape(node) {
+                .Rectangle { anchor, rows, columns } => {
+                    w.for_each_rectangle_cell(anchor, rows, columns) { _, idx =>
+                        simple_agg_visit(func, mut st, w.cells[idx].value)
+                    }
+                }
+                .Members { .. } => {
+                    for m in w.cells[node].dependencies { simple_agg_visit(func, mut st, w.cells[m].value) }
+                }
+                .Stack { first_sheet, last_sheet, row, column, rows, columns } => {
+                    w.for_each_stack_cell(first_sheet, last_sheet, row, column, rows, columns) { _, idx =>
+                        simple_agg_visit(func, mut st, w.cells[idx].value)
+                    }
+                }
+            }
+            .Empty => ()
+            .Call { func: cf, .. } => {
+                if cf == .ReferenceSpan || cf == .Index {
+                    match (try w.reference_view(pool, a, mut ctx)) {
+                        .Ok(rv) => {
+                            let is_rect: bool = !rv.has_node || (w.range_shape(rv.node) is .Rectangle { .. })
+                            if is_rect {
+                                w.for_each_rectangle_cell(rv.cell(w, 0, 0), rv.rows, rv.columns) { _, idx =>
+                                    simple_agg_visit(func, mut st, w.cells[idx].value)
+                                }
+                            } else {
+                                let total: u64 = rv.rows * rv.columns
+                                for k in 0..total { simple_agg_visit(func, mut st, rv.value_at(w, k)) }
+                            }
+                        }
+                        .Err(.InvalidArguments) => match (try w.eval_array(pool, a, mut ctx)) {
+                            .Ok(arr) => { for v in arr.values { simple_agg_visit(func, mut st, v) } }
+                            .Err(e) => simple_agg_visit(func, mut st, .Error(e))
+                        }
+                        .Err(e) => simple_agg_visit(func, mut st, .Error(e))
+                    }
+                } else if contains_array_operand(pool, a) {
+                    match (try w.eval_array(pool, a, mut ctx)) {
+                        .Ok(arr) => { for v in arr.values { simple_agg_visit(func, mut st, v) } }
+                        .Err(e) => simple_agg_visit(func, mut st, .Error(e))
+                    }
+                } else {
+                    simple_agg_visit(func, mut st, w.eval_node(pool, a, mut ctx))
+                }
+            }
+            _ => {
+                if contains_array_operand(pool, a) {
+                    match (try w.eval_array(pool, a, mut ctx)) {
+                        .Ok(arr) => { for v in arr.values { simple_agg_visit(func, mut st, v) } }
+                        .Err(e) => simple_agg_visit(func, mut st, .Error(e))
+                    }
+                } else {
+                    simple_agg_visit(func, mut st, w.eval_node(pool, a, mut ctx))
+                }
+            }
+        }
+    }
+    if st.err is .Some(e) { return .Error(e) }
+    match func {
+        .Sum => number_value(st.acc)
+        .Average => if st.count == 0 { .Error(.DivisionByZero) } else { number_value(st.acc / st.count.to_f64()) }
+        .Count => .Number(st.count.to_f64())
+        .CountA => .Number(st.nonblank.to_f64())
+        .Min | .Max | .Product => .Number(st.acc)
+        _ => .Error(.InvalidArguments)
+    }
+}
+
+// --- Criteria functions (COUNTIF, SUMIF, COUNTIFS, SUMIFS, AVERAGEIF, AVERAGEIFS) ---
+
+priv fn Workbook.criteria_shaped_sum(w: Workbook, pool: ExprPool, func: Function, args: [u32]) -> Option<Vec<Value>> {
+    if (func != .SumIf && func != .AverageIf) || args.len() != 3 { return .None }
+    let dims: Option<(u64, u64)> = match pool.nodes[args[0].to_u64()] {
+        .NodeRef(_) => .Some((1, 1))
+        .RangeNode { node, .. } => match w.range_shape(node) {
+            .Rectangle { rows, columns, .. } => .Some((rows, columns))
+            _ => .None
+        }
+        _ => .None
+    }
+    let anc: Option<CellId> = match pool.nodes[args[2].to_u64()] {
+        .NodeRef(idx) => .Some(w.cells[idx].id)
+        .RangeNode { node, .. } => match w.range_shape(node) {
+            .Rectangle { anchor, .. } => .Some(anchor)
+            _ => .None
+        }
+        _ => .None
+    }
+    let .Some(sh) = dims else { return .None }
+    let .Some(anchor) = anc else { return .None }
+    if sh.0 > DENSE_RANGE_CELLS || sh.1 > DENSE_RANGE_CELLS || sh.0 * sh.1 > DENSE_RANGE_CELLS {
+        return .None
+    }
+    let out: Vec<Value> = Vec.with_capacity(sh.0 * sh.1)
+    for ro in 0..sh.0 {
+        for co in 0..sh.1 {
+            let r: u64 = anchor.row.to_u64() + ro
+            let c: u64 = anchor.column.to_u64() + co
+            if r >= MAX_ROWS.to_u64() || c >= MAX_COLUMNS.to_u64() {
+                out.push(.Error(.InvalidReference))
+            } else {
+                out.push(w.value(CellId.new(anchor.sheet, r.to_u32(), c.to_u32())))
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn Workbook.eval_criteria(w: Workbook, pool: ExprPool, func: Function, args: [u32], mut ctx: EvalCtx) -> Value {
+    let out_expr: Option<u32> = .None
+    let crit_start: u64 = 0
+    let crit_end: u64 = args.len()
+    if func == .CountIf {
+        if args.len() != 2 { return .Error(.InvalidArguments) }
+    } else if func == .SumIf || func == .AverageIf {
+        if args.len() != 2 && args.len() != 3 { return .Error(.InvalidArguments) }
+        out_expr = .Some(if args.len() == 3 { args[2] } else { args[0] })
+        crit_end = 2
+    } else if func == .CountIfs {
+        if args.len() < 2 || args.len() % 2 != 0 { return .Error(.InvalidArguments) }
+    } else if func == .SumIfs || func == .AverageIfs {
+        if args.len() < 3 || args.len() % 2 != 1 { return .Error(.InvalidArguments) }
+        out_expr = .Some(args[0])
+        crit_start = 1
+    } else {
+        return .Error(.InvalidArguments)
+    }
+    let ranges: Vec<Vec<Value>> = []
+    let crits: Vec<Value> = []
+    let p: u64 = crit_start
+    while p + 1 < crit_end {
+        let rv: Vec<Value> = []
+        w.flatten_values(pool, args[p], mut ctx, mut rv)
+        let cv: Value = w.eval_node(pool, args[p + 1], mut ctx)
+        ranges.push(move rv)
+        crits.push(move cv)
+        p += 2
+    }
+    if ranges.len() == 0 { return .Error(.InvalidArguments) }
+    let length: u64 = ranges[0].len()
+    for r in ranges {
+        if r.len() != length { return .Error(.InvalidArguments) }
+    }
+    let out_vals: Vec<Value> = match out_expr {
+        .Some(oe) => match w.criteria_shaped_sum(pool, func, args) {
+            .Some(aligned) => move aligned
+            .None => {
+                let v: Vec<Value> = []
+                w.flatten_values(pool, oe, mut ctx, mut v)
+                move v
+            }
+        }
+        .None => {
+            let v: Vec<Value> = Vec.with_capacity(length)
+            for _ in 0..length { v.push(.Blank) }
+            move v
+        }
+    }
+    if out_vals.len() != length { return .Error(.InvalidArguments) }
+    let count: u64 = 0
+    let num_count: u64 = 0
+    let sum: f64 = 0.0
+    for i in 0..length {
+        let matched: bool = for ci in 0..ranges.len() {
+            let ok: bool = try { criterion_matches(ranges[ci][i], crits[ci])? } catch { e => return .Error(e) }
+            if !ok { break false }
+        } else { true }
+        if !matched { continue }
+        count += 1
+        match out_vals[i] {
+            .Number(n) => { sum += n; num_count += 1 }
+            .Error(e) => return .Error(e)
+            _ => ()
+        }
+    }
+    match func {
+        .CountIf | .CountIfs => .Number(count.to_f64())
+        .SumIf | .SumIfs => .Number(sum)
+        .AverageIf | .AverageIfs => if num_count > 0 { .Number(sum / num_count.to_f64()) } else { .Error(.DivisionByZero) }
+        _ => .Error(.InvalidArguments)
+    }
+}
+
+// --- Lookup functions (INDEX, MATCH, VLOOKUP, HLOOKUP, XLOOKUP, LOOKUP) ---
+
+priv fn Workbook.indexed_lookup_lane(w: Workbook, input: ArrayInput, vertical: bool) -> (Vec<u64>, Vec<Value>) {
+    let sh: (u64, u64) = input.shape()
+    let idxs: Vec<u64> = []
+    let vals: Vec<Value> = []
+    if input is .Range { node, .. } {
+        if w.range_shape(node) is .Rectangle { anchor, rows, columns } {
+            w.for_each_rectangle_cell(anchor, rows, columns) { pos, ci =>
+                let lane: u64 = if vertical { pos / columns } else { pos % columns }
+                let across: u64 = if vertical { pos % columns } else { pos / columns }
+                if across == 0 {
+                    let v = w.cells[ci].value
+                    if !(v is .Blank || v is .Error(_)) {
+                        idxs.push(lane)
+                        vals.push(v.clone())
+                    }
+                }
+            }
+            return (move idxs, move vals)
+        }
+    }
+    let lanes: u64 = if vertical { sh.0 } else { sh.1 }
+    for lane in 0..lanes {
+        let v: Value = if vertical { input.value_at(w, lane * sh.1) } else { input.value_at(w, lane) }
+        if !(v is .Blank || v is .Error(_)) {
+            idxs.push(lane)
+            vals.push(move v)
+        }
+    }
+    (move idxs, move vals)
+}
+
+priv fn Workbook.eval_lookup_vector(w: Workbook, pool: ExprPool, args: [u32], mut ctx: EvalCtx) -> Value {
+    if args.len() != 2 && args.len() != 3 { return .Error(.InvalidArguments) }
+    let lookup: Value = w.eval_node(pool, args[0], mut ctx)
+    if lookup is .Error(e) { return .Error(e) }
+    let input: ArrayInput = try { w.make_array_input(pool, args[1], mut ctx)? } catch { e => return .Error(e) }
+    let sh: (u64, u64) = input.shape()
+    let cands: Vec<Value> = []
+    let results: Vec<Value> = []
+    if args.len() == 3 {
+        let r_in: ArrayInput = try { w.make_array_input(pool, args[2], mut ctx)? } catch { e => return .Error(e) }
+        let rsh: (u64, u64) = r_in.shape()
+        if (sh.0 != 1 && sh.1 != 1) || (rsh.0 != 1 && rsh.1 != 1) || sh.0 * sh.1 != rsh.0 * rsh.1 {
+            return .Error(.InvalidArguments)
+        }
+        cands = input.to_values(w)
+        results = r_in.to_values(w)
+    } else if sh.0 == 1 || sh.1 == 1 {
+        cands = input.to_values(w)
+        results = cands.clone()
+    } else if sh.1 > sh.0 {
+        for c in 0..sh.1 {
+            cands.push(input.value_at(w, c))
+            results.push(input.value_at(w, (sh.0 - 1) * sh.1 + c))
+        }
+    } else {
+        for r in 0..sh.0 {
+            cands.push(input.value_at(w, r * sh.1))
+            results.push(input.value_at(w, r * sh.1 + sh.1 - 1))
+        }
+    }
+    match (try match_position(lookup, cands.view_of(), .Ascending)) {
+        .Ok(pos) => results[pos].clone()
+        .Err(e) => .Error(e)
+    }
+}
+
+priv fn Workbook.eval_xlookup(w: Workbook, pool: ExprPool, args: [u32], mut ctx: EvalCtx) -> Value {
+    let lookup: Value = w.eval_node(pool, args[0], mut ctx)
+    if lookup is .Error(e) { return .Error(e) }
+    let l_in: ArrayInput = try { w.make_array_input(pool, args[1], mut ctx)? } catch { e => return .Error(e) }
+    let r_in: ArrayInput = try { w.make_array_input(pool, args[2], mut ctx)? } catch { e => return .Error(e) }
+    let lsh: (u64, u64) = l_in.shape()
+    let rsh: (u64, u64) = r_in.shape()
+    let len: u64 = lsh.0 * lsh.1
+    if (lsh.0 != 1 && lsh.1 != 1) || (rsh.0 != 1 && rsh.1 != 1) || len != rsh.0 * rsh.1 {
+        return .Error(.InvalidArguments)
+    }
+    if len > DENSE_RANGE_CELLS { return .Error(.InvalidValue) }
+    let match_mode: i32 = if args.len() >= 5 && !(pool.nodes[args[4].to_u64()] is .Empty) {
+        let v: f64 = try { number(w.eval_node(pool, args[4], mut ctx))? } catch { e => return .Error(e) }
+        if v == -1.0 { -1 } else if v == 0.0 { 0 } else if v == 1.0 { 1 } else if v == 2.0 { 2 } else { return .Error(.InvalidValue) }
+    } else { 0 }
+    let search_mode: i32 = if args.len() >= 6 && !(pool.nodes[args[5].to_u64()] is .Empty) {
+        let v: f64 = try { number(w.eval_node(pool, args[5], mut ctx))? } catch { e => return .Error(e) }
+        if v == -2.0 { -2 } else if v == -1.0 { -1 } else if v == 1.0 { 1 } else if v == 2.0 { 2 } else { return .Error(.InvalidValue) }
+    } else { 1 }
+    let cands: Vec<Value> = l_in.to_values(w)
+    if cands.len() != len {
+        if first_error(cands.view_of()) is .Some(e) { return .Error(e) }
+        return .Error(.InvalidValue)
+    }
+    match (try xlookup_position(lookup, cands.view_of(), match_mode, search_mode)) {
+        .Ok(idx) => r_in.value_at(w, idx)
+        .Err(.NotAvailable) => {
+            if args.len() >= 4 && !(pool.nodes[args[3].to_u64()] is .Empty) {
+                w.eval_node(pool, args[3], mut ctx)
+            } else {
+                .Error(.NotAvailable)
+            }
+        }
+        .Err(e) => .Error(e)
+    }
+}
+
+priv fn Workbook.eval_lookup(w: Workbook, pool: ExprPool, func: Function, args: [u32], mut ctx: EvalCtx) -> Value {
+    if func == .Index && (args.len() == 2 || args.len() == 3) {
+        if !(pool.nodes[args[0].to_u64()] is .Array(_)) {
+            let tmp_rv = try {
+                let input: ReferenceView = w.reference_view(pool, args[0], mut ctx)?
+                let sel: (u64, u64, u64, u64) = w.index_selection(pool, args, input.rows, input.columns, mut ctx)?
+                input.select(sel.0, sel.1, sel.2, sel.3)
+            }
+            match tmp_rv {
+                .Ok(rv) => return rv.to_scalar(w, ctx.evaluating)
+                .Err(.InvalidArguments) => ()
+                .Err(e) => return .Error(e)
+            }
+        }
+        return match (try w.index_array(pool, args, mut ctx)) {
+            .Ok(arr) => if arr.values.len() > 0 { arr.values[0].clone() } else { .Blank }
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .Match && (args.len() == 2 || args.len() == 3) {
+        let mode: MatchMode = if args.len() == 3 {
+            let mv: f64 = try { number(w.eval_node(pool, args[2], mut ctx))? } catch { e => return .Error(e) }
+            match_mode_for(mv)
+        } else { .Ascending }
+        let lookup: Value = w.eval_node(pool, args[0], mut ctx)
+        if lookup is .Error(e) { return .Error(e) }
+        let input: ArrayInput = try { w.make_array_input(pool, args[1], mut ctx)? } catch { e => return .Error(e) }
+        let sh: (u64, u64) = input.shape()
+        if sh.0 != 1 && sh.1 != 1 { return .Error(.InvalidArguments) }
+        let len: u64 = if sh.0 > sh.1 { sh.0 } else { sh.1 }
+        if len > 4_096 {
+            let lane = w.indexed_lookup_lane(input, sh.1 == 1)
+            return match (try match_indexed(lookup, lane.0.view_of(), lane.1.view_of(), mode)) {
+                .Ok(pos) => .Number((pos + 1).to_f64())
+                .Err(e) => .Error(e)
+            }
+        }
+        let cands: Vec<Value> = input.to_values(w)
+        return match (try match_position(lookup, cands.view_of(), mode)) {
+            .Ok(pos) => .Number((pos + 1).to_f64())
+            .Err(e) => .Error(e)
+        }
+    }
+    if (func == .VLookup || func == .HLookup) && (args.len() == 3 || args.len() == 4) {
+        let mode: MatchMode = if args.len() == 3 || pool.nodes[args[3].to_u64()] is .Empty {
+            .Ascending
+        } else {
+            match w.eval_node(pool, args[3], mut ctx) {
+                .Boolean(b) => if b { .Ascending } else { .Exact }
+                .Blank => .Ascending
+                .Number(n) => if n == 0.0 { .Exact } else { .Ascending }
+                .Error(e) => return .Error(e)
+                .Text(_) => return .Error(.InvalidValue)
+            }
+        }
+        let lookup: Value = w.eval_node(pool, args[0], mut ctx)
+        if lookup is .Error(e) { return .Error(e) }
+        let input: ArrayInput = try { w.make_array_input(pool, args[1], mut ctx)? } catch { e => return .Error(e) }
+        let sh: (u64, u64) = input.shape()
+        let offset: u64 = try { positive_index(w.eval_node(pool, args[2], mut ctx))? } catch { e => return .Error(e) }
+        let vert: bool = func == .VLookup
+        let lanes: u64 = if vert { sh.0 } else { sh.1 }
+        let lane_len: u64 = if vert { sh.1 } else { sh.0 }
+        if offset > lane_len { return .Error(.InvalidReference) }
+        if lanes > 4_096 {
+            let lane = w.indexed_lookup_lane(input, vert)
+            return match (try match_indexed(lookup, lane.0.view_of(), lane.1.view_of(), mode)) {
+                .Ok(l) => if vert { input.value_at(w, l * sh.1 + offset - 1) } else { input.value_at(w, (offset - 1) * sh.1 + l) }
+                .Err(e) => .Error(e)
+            }
+        }
+        let cands: Vec<Value> = Vec.with_capacity(lanes)
+        for l in 0..lanes {
+            cands.push(if vert { input.value_at(w, l * sh.1) } else { input.value_at(w, l) })
+        }
+        return match (try match_position(lookup, cands.view_of(), mode)) {
+            .Ok(l) => if vert { input.value_at(w, l * sh.1 + offset - 1) } else { input.value_at(w, (offset - 1) * sh.1 + l) }
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .XLookup && args.len() >= 3 && args.len() <= 6 {
+        return w.eval_xlookup(pool, args, mut ctx)
+    }
+    .Error(.InvalidArguments)
+}
+
+// --- Volatile functions (TODAY, NOW, RAND, RANDBETWEEN) ---
+
+priv fn Workbook.fresh_unit(w: Workbook, tick: u64, mut ctx: EvalCtx) -> f64 {
+    let slot: u64 = ctx.random_slot
+    ctx.random_slot += 1
+    let key: u64 = w.random_keys.lookup(ctx.evaluating) ?? 0
+    volatile_unit(tick, ctx.evaluating, key ^ slot)
+}
+
+priv fn Workbook.eval_volatile(w: Workbook, pool: ExprPool, func: Function, args: [u32], mut ctx: EvalCtx) -> Value {
+    let arity: u64 = if func == .RandBetween { 2 } else { 0 }
+    if args.len() != arity { return .Error(.InvalidArguments) }
+    if func == .RandBetween {
+        let bot: f64 = try { excel_number(w.eval_node(pool, args[0], mut ctx))? } catch { e => return .Error(e) }
+        let top: f64 = try { excel_number(w.eval_node(pool, args[1], mut ctx))? } catch { e => return .Error(e) }
+        let bot_i: i64 = try { trunc_offset(bot)? } catch { e => return .Error(e) }
+        let top_i: i64 = try { trunc_offset(top)? } catch { e => return .Error(e) }
+        if bot_i > top_i { return .Error(.InvalidNumber) }
+        if w.rand_replay.lookup(ctx.evaluating) is .Some(cached) {
+            if excel_integer(cached) is .Some(iv) && iv >= bot_i && iv <= top_i {
+                return .Number(iv.to_f64())
+            }
+        }
+        if !w.has_tick { return .Error(.NotAvailable) }
+        return match (try rand_between(w.fresh_unit(w.tick_seq, mut ctx), bot, top)) {
+            .Ok(v) => number_value(v)
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .Rand {
+        if w.rand_replay.lookup(ctx.evaluating) is .Some(cached) {
+            if cached >= 0.0 && cached < 1.0 { return .Number(cached) }
+        }
+    }
+    if !w.has_tick { return .Error(.NotAvailable) }
+    if func == .Today {
+        return match (try omasheets.calc.serial_date.serial_from_unix_millis_in(w.date_system, w.tick_ms)) {
+            .Ok(s) => .Number(s.trunc())
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .Now {
+        return match (try omasheets.calc.serial_date.serial_from_unix_millis_in(w.date_system, w.tick_ms)) {
+            .Ok(s) => number_value(s)
+            .Err(e) => .Error(e)
+        }
+    }
+    .Number(w.fresh_unit(w.tick_seq, mut ctx))
+}
+
+// --- LET, SUBTOTAL, DATE/CALENDAR, FINANCIAL, STAT, FULL FUNCTION DISPATCH ---
+
+priv fn Workbook.eval_let(w: Workbook, pool: ExprPool, args: [u32], mut ctx: EvalCtx) -> Value {
+    if args.len() < 3 || args.len() % 2 == 0 { return .Error(.InvalidArguments) }
+    let saved_len: u64 = ctx.let_scope.len()
+    ctx.let_scope.push(Map.new())
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let .Local(name) = pool.nodes[args[i].to_u64()] else {
+            ctx.let_scope.truncate(saved_len)
+            return .Error(.InvalidName)
+        }
+        let expr_id: u32 = args[i + 1]
+        let array_like: bool = match pool.nodes[expr_id.to_u64()] {
+            .Local(_) | .RangeNode { .. } | .Array(_) => true
+            _ => contains_array_operand(pool, expr_id)
+        }
+        let bound: Bound = if !array_like {
+            .Scalar(w.eval_node(pool, expr_id, mut ctx))
+        } else {
+            match (try w.eval_array(pool, expr_id, mut ctx)) {
+                .Ok(arr) => {
+                    if arr.values.len() == 1 { .Scalar(arr.values[0].clone()) } else { .Grid(move arr) }
+                }
+                .Err(e) => .Scalar(.Error(e))
+            }
+        }
+        let top: u64 = ctx.let_scope.len() - 1
+        if ctx.let_scope[top].contains(name) {
+            ctx.let_scope.truncate(saved_len)
+            return .Error(.InvalidName)
+        }
+        ctx.let_scope[top].insert(name.clone(), move bound)
+        i += 2
+    }
+    let result: Value = w.eval_node(pool, args[args.len() - 1], mut ctx)
+    ctx.let_scope.truncate(saved_len)
+    move result
+}
+
+priv fn Workbook.is_subtotal_cell(w: Workbook, idx: u64) -> bool {
+    match w.cells[idx].input {
+        .Formula(p) => match p.nodes[p.root.to_u64()] {
+            .Call { func, .. } => func == .SubTotal
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn Workbook.eval_subtotal(w: Workbook, pool: ExprPool, args: [u32], mut ctx: EvalCtx) -> Value {
+    if args.len() < 2 { return .Error(.InvalidArguments) }
+    let code_f: f64 = try { number(w.eval_node(pool, args[0], mut ctx))? } catch { e => return .Error(e) }
+    let code: i64 = code_f.trunc().to_i64()
+    let norm: i64 = if code >= 101 && code <= 111 { code - 100 } else { code }
+    let func: Function = if norm == 1 { .Average }
+        else if norm == 2 { .Count }
+        else if norm == 3 { .CountA }
+        else if norm == 4 { .Max }
+        else if norm == 5 { .Min }
+        else if norm == 6 { .Product }
+        else if norm == 7 { .StDev }
+        else if norm == 8 { .StDevP }
+        else if norm == 9 { .Sum }
+        else if norm == 10 { .Var }
+        else if norm == 11 { .VarP }
+        else { return .Error(.InvalidValue) }
+    let vals: Vec<Value> = []
+    for i in 1..args.len() {
+        let a: u32 = args[i]
+        match pool.nodes[a.to_u64()] {
+            .RangeNode { node, .. } => {
+                let members: Vec<Option<u64>> = w.range_cells(node)
+                for mo in members {
+                    match mo {
+                        .Some(m) => { if !w.is_subtotal_cell(m) { vals.push(w.cells[m].value.clone()) } }
+                        .None => vals.push(.Blank)
+                    }
+                }
+            }
+            .NodeRef(idx) => {
+                if !w.is_subtotal_cell(idx) { vals.push(w.cells[idx].value.clone()) }
+            }
+            .Empty => ()
+            _ => vals.push(w.eval_node(pool, a, mut ctx))
+        }
+    }
+    let tmp = ExprPool.new()
+    let lits: Vec<u32> = Vec.with_capacity(vals.len())
+    for v in vals { lits.push(push_value_node(mut tmp, v.clone())) }
+    w.eval_function(tmp, func, lits.view_of(), mut ctx)
+}
+
+priv fn Workbook.holiday_set(w: Workbook, pool: ExprPool, id: u32, mut ctx: EvalCtx) -> Set<i64> fails { CalcError } {
+    let vals: Vec<Value> = []
+    w.flatten_values(pool, id, mut ctx, mut vals)
+    let out: Set<i64> = Set.new()
+    for v in vals {
+        match v {
+            .Blank => ()
+            .Number(n) => {
+                let s: i64 = omasheets.calc.serial_date.serial_from_number_in(w.date_system, n)?
+                let _ = out.insert(s)
+            }
+            .Error(e) => fail e
+            _ => fail .InvalidValue
+        }
+    }
+    move out
+}
+
+priv fn Workbook.eval_function(w: Workbook, pool: ExprPool, func: Function, args: [u32], mut ctx: EvalCtx) -> Value {
+    if func == .Transpose || func == .MMult || func == .Filter || func == .Unique || func == .Sort || func == .Linest {
+        return match (try w.eval_array_func(pool, func, args, mut ctx)) {
+            .Ok(arr) => if arr.values.len() > 0 { arr.values[0].clone() } else { .Blank }
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .DAverage || func == .DMax || func == .DMin || func == .DStDev {
+        return match (try w.eval_database(pool, func, args, mut ctx)) {
+            .Ok(v) => move v
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .ReferenceSpan {
+        return match (try w.reference_span(pool, args, mut ctx)) {
+            .Ok(rv) => rv.to_scalar(w, ctx.evaluating)
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .Offset {
+        return match (try w.offset_view(pool, args, mut ctx)) {
+            .Ok(rv) => rv.to_scalar(w, ctx.evaluating)
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .Indirect {
+        return match (try w.indirect_view(pool, args, mut ctx)) {
+            .Ok(rv) => rv.to_scalar(w, ctx.evaluating)
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .If {
+        if args.len() != 2 && args.len() != 3 { return .Error(.InvalidArguments) }
+        return match (try truthy(w.eval_node(pool, args[0], mut ctx))) {
+            .Ok(true) => w.eval_node(pool, args[1], mut ctx)
+            .Ok(false) => if args.len() == 3 { w.eval_node(pool, args[2], mut ctx) } else { .Boolean(false) }
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .IfError {
+        if args.len() != 2 { return .Error(.InvalidArguments) }
+        let v: Value = w.eval_node(pool, args[0], mut ctx)
+        return if v is .Error(_) { w.eval_node(pool, args[1], mut ctx) } else { move v }
+    }
+    if func == .Choose {
+        if args.len() < 2 { return .Error(.InvalidArguments) }
+        let idx_f: f64 = try { number(w.eval_node(pool, args[0], mut ctx))? } catch { e => return .Error(e) }
+        if idx_f >= 1.0 && idx_f.trunc().to_u64() < args.len() {
+            return w.eval_node(pool, args[idx_f.trunc().to_u64()], mut ctx)
+        }
+        return .Error(.InvalidValue)
+    }
+    if func == .TextJoin {
+        if args.len() < 3 || args.len() > 254 { return .Error(.InvalidArguments) }
+        let delim: str = try { text_value(w.eval_node(pool, args[0], mut ctx))? } catch { e => return .Error(e) }
+        let ign: bool = try { truthy(w.eval_node(pool, args[1], mut ctx))? } catch { e => return .Error(e) }
+        let out = std.bytes.Bytes.new()
+        let count: u64 = 0
+        let units: u64 = 0
+        let delim_units: u64 = collect_chars(delim).len()
+        for i in 2..args.len() {
+            let vs: Vec<Value> = []
+            w.flatten_values(pool, args[i], mut ctx, mut vs)
+            for v in vs {
+                let s: str = try { text_value(v)? } catch { e => return .Error(e) }
+                if ign && s.is_empty() { continue }
+                units += collect_chars(s).len() + (if count > 0 { delim_units } else { 0 })
+                if units > 32_767 { return .Error(.InvalidValue) }
+                if count > 0 { out.push_str(delim) }
+                out.push_str(s)
+                count += 1
+            }
+        }
+        return .Text(out.to_str() ?? "")
+    }
+    if func == .SubTotal { return w.eval_subtotal(pool, args, mut ctx) }
+    if func == .Row || func == .Column {
+        let id: CellId = if args.len() == 0 {
+            ctx.evaluating
+        } else if args.len() == 1 {
+            match pool.nodes[args[0].to_u64()] {
+                .NodeRef(idx) => w.cells[idx].id
+                .RangeNode { node, .. } => w.cells[node].id
+                _ => return .Error(.InvalidArguments)
+            }
+        } else {
+            return .Error(.InvalidArguments)
+        }
+        return .Number((if func == .Row { id.row } else { id.column }).to_f64() + 1.0)
+    }
+    if func == .Rows {
+        if args.len() != 1 { return .Error(.InvalidArguments) }
+        if (try w.reference_view(pool, args[0], mut ctx)) is .Ok(rv) {
+            return .Number(rv.rows.to_f64())
+        }
+        if argument_can_be_array(pool, args[0]) {
+            return match (try w.eval_array(pool, args[0], mut ctx)) {
+                .Ok(arr) => .Number(arr.rows.to_f64())
+                .Err(e) => .Error(e)
+            }
+        }
+        return .Error(.InvalidValue)
+    }
+    if func == .Cell {
+        if args.len() != 1 && args.len() != 2 { return .Error(.InvalidArguments) }
+        let kind_raw: str = try { text_value(w.eval_node(pool, args[0], mut ctx))? } catch { e => return .Error(e) }
+        let .Some(info) = cell_info_kind(ascii_lower(kind_raw.trim())) else { return .Error(.InvalidValue) }
+        let id: CellId = if args.len() == 1 {
+            ctx.evaluating
+        } else {
+            match (try w.reference_view(pool, args[1], mut ctx)) {
+                .Ok(rv) => rv.origin(w).0
+                .Err(e) => return .Error(e)
+            }
+        }
+        let val: Value = w.value(id)
+        if info == "address" { return .Text("$$${column_letters(id.column)}$$${id.row + 1}") }
+        if info == "col" { return .Number(id.column.to_f64() + 1.0) }
+        if info == "row" { return .Number(id.row.to_f64() + 1.0) }
+        if info == "contents" { return move val }
+        if info == "type" {
+            return .Text(match val { .Blank => "b", .Text(_) => "l", _ => "v" })
+        }
+        if info == "filename" || info == "prefix" { return .Text("") }
+        if info == "format" { return .Text("G") }
+        if info == "color" || info == "parentheses" { return .Number(0.0) }
+        if info == "protect" { return .Number(1.0) }
+        if info == "width" { return .Number(8.0) }
+        return .Error(.InvalidValue)
+    }
+    if func == .GetPivotData { return w.eval_getpivotdata(pool, args, mut ctx) }
+    if func == .CountIf || func == .SumIf || func == .CountIfs || func == .SumIfs || func == .AverageIf || func == .AverageIfs {
+        return w.eval_criteria(pool, func, args, mut ctx)
+    }
+    if func == .Index || func == .Match || func == .VLookup || func == .HLookup || func == .XLookup {
+        return w.eval_lookup(pool, func, args, mut ctx)
+    }
+    if func == .Lookup { return w.eval_lookup_vector(pool, args, mut ctx) }
+    if func == .Let { return w.eval_let(pool, args, mut ctx) }
+    if func == .Today || func == .Now || func == .Rand || func == .RandBetween {
+        return w.eval_volatile(pool, func, args, mut ctx)
+    }
+    if func == .Sum || func == .Average || func == .Min || func == .Max || func == .Count || func == .CountA || func == .Product {
+        return w.eval_simple_aggregate(pool, func, args, mut ctx)
+    }
+    if func == .Na { return if args.len() == 0 { .Error(.NotAvailable) } else { .Error(.InvalidArguments) } }
+    if func == .IsBlank || func == .IsNumber || func == .IsText || func == .IsLogical || func == .IsError || func == .IsNa || func == .N || func == .T {
+        if args.len() != 1 || pool.nodes[args[0].to_u64()] is .RangeNode { .. } { return .Error(.InvalidArguments) }
+        let v: Value = w.eval_node(pool, args[0], mut ctx)
+        return match func {
+            .IsBlank => .Boolean(v is .Blank)
+            .IsNumber => .Boolean(v is .Number(_))
+            .IsText => .Boolean(v is .Text(_))
+            .IsLogical => .Boolean(v is .Boolean(_))
+            .IsError => .Boolean(v is .Error(_))
+            .IsNa => .Boolean(v is .Error(.NotAvailable))
+            .N => match v { .Number(n) => .Number(n), .Boolean(b) => .Number(if b { 1.0 } else { 0.0 }), .Error(e) => .Error(e), _ => .Number(0.0) }
+            .T => match v { .Text(t) => .Text(move t), .Error(e) => .Error(e), _ => .Text("") }
+            _ => .Error(.InvalidArguments)
+        }
+    }
+    if func == .SumProduct {
+        if args.len() == 0 { return .Error(.InvalidArguments) }
+        let arrs: Vec<ArrayValue> = Vec.with_capacity(args.len())
+        for a in args {
+            let av: ArrayValue = try { w.eval_array(pool, a, mut ctx)? } catch { e => return .Error(e) }
+            arrs.push(move av)
+        }
+        let rows: u64 = arrs[0].rows
+        let cols: u64 = arrs[0].columns
+        for a in arrs {
+            if a.rows != rows || a.columns != cols { return .Error(.InvalidValue) }
+        }
+        let len: u64 = rows * cols
+        let prods: Vec<f64> = Vec.with_capacity(len)
+        for _ in 0..len { prods.push(1.0) }
+        for a in arrs {
+            for i in 0..len {
+                match a.values[i] {
+                    .Number(n) => prods[i] = prods[i] * n
+                    .Error(e) => return .Error(e)
+                    _ => prods[i] = 0.0
+                }
+            }
+        }
+        let sum: f64 = 0.0
+        for p in prods { sum += p }
+        return number_value(sum)
+    }
+    if func == .Hyperlink {
+        if args.len() != 1 && args.len() != 2 { return .Error(.InvalidArguments) }
+        let link: Value = w.eval_node(pool, args[0], mut ctx)
+        if link is .Error(_) { return move link }
+        return if args.len() == 1 { move link } else { w.eval_node(pool, args[1], mut ctx) }
+    }
+    if func == .Rank {
+        if args.len() != 2 && args.len() != 3 { return .Error(.InvalidArguments) }
+        let target: f64 = try { number(w.eval_node(pool, args[0], mut ctx))? } catch { e => return .Error(e) }
+        let vals: Vec<Value> = []
+        w.flatten_values(pool, args[1], mut ctx, mut vals)
+        if first_error(vals.view_of()) is .Some(e) { return .Error(e) }
+        let asc: bool = if args.len() == 3 {
+            let o: f64 = try { number(w.eval_node(pool, args[2], mut ctx))? } catch { e => return .Error(e) }
+            o != 0.0
+        } else { false }
+        let rank: u64 = 1
+        let found: bool = false
+        for v in vals {
+            if v is .Number(cand) {
+                let cmp: Ordering = compare_numbers(cand, target)
+                if cmp == .Equal { found = true }
+                else if (cmp == .Greater && !asc) || (cmp == .Less && asc) { rank += 1 }
+            }
+        }
+        return if found { .Number(rank.to_f64()) } else { .Error(.NotAvailable) }
+    }
+    if func == .Text {
+        if args.len() != 2 { return .Error(.InvalidArguments) }
+        let v: Value = w.eval_node(pool, args[0], mut ctx)
+        if v is .Error(_) { return move v }
+        let fmt: str = try { text_value(w.eval_node(pool, args[1], mut ctx))? } catch { e => return .Error(e) }
+        return match (try format_text_value(w.date_system, v, fmt)) {
+            .Ok(t) => .Text(move t)
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .Rri {
+        if args.len() != 3 { return .Error(.InvalidArguments) }
+        let a0: f64 = try { number(w.eval_node(pool, args[0], mut ctx))? } catch { e => return .Error(e) }
+        let a1: f64 = try { number(w.eval_node(pool, args[1], mut ctx))? } catch { e => return .Error(e) }
+        let a2: f64 = try { number(w.eval_node(pool, args[2], mut ctx))? } catch { e => return .Error(e) }
+        return match (try equivalent_interest_rate(a0, a1, a2)) {
+            .Ok(r) => number_value(r)
+            .Err(e) => .Error(e)
+        }
+    }
+    // Date functions
+    if func == .Date || func == .Year || func == .Month || func == .Day || func == .EDate || func == .EoMonth || func == .Weekday {
+        let arity_ok: bool = match func {
+            .Date => args.len() == 3
+            .Year | .Month | .Day => args.len() == 1
+            .EDate | .EoMonth => args.len() == 2
+            .Weekday => args.len() == 1 || args.len() == 2
+            _ => false
+        }
+        if !arity_ok { return .Error(.InvalidArguments) }
+        let nums: Vec<f64> = []
+        for a in args {
+            let n: f64 = try { date_number(w.eval_node(pool, a, mut ctx))? } catch { e => return .Error(e) }
+            nums.push(n)
+        }
+        let sys = w.date_system
+        let res: Result<i64, CalcError> = try {
+            match func {
+                .Date => omasheets.calc.serial_date.date_serial_in(sys, nums[0], nums[1], nums[2])?
+                .Year => omasheets.calc.serial_date.civil_from_serial_in(sys, omasheets.calc.serial_date.serial_from_number_in(sys, nums[0])?)?.year
+                .Month => omasheets.calc.serial_date.civil_from_serial_in(sys, omasheets.calc.serial_date.serial_from_number_in(sys, nums[0])?)?.month.to_i64()
+                .Day => omasheets.calc.serial_date.civil_from_serial_in(sys, omasheets.calc.serial_date.serial_from_number_in(sys, nums[0])?)?.day.to_i64()
+                .EDate => omasheets.calc.serial_date.add_months_in(sys, omasheets.calc.serial_date.serial_from_number_in(sys, nums[0])?, serial_offset(nums[1])?)?
+                .EoMonth => omasheets.calc.serial_date.end_of_month_in(sys, omasheets.calc.serial_date.serial_from_number_in(sys, nums[0])?, serial_offset(nums[1])?)?
+                .Weekday => {
+                    let rt: i64 = if nums.len() == 2 { serial_offset(nums[1])? } else { 1 }
+                    omasheets.calc.serial_date.weekday_in(sys, omasheets.calc.serial_date.serial_from_number_in(sys, nums[0])?, rt)?
+                }
+                _ => fail CalcError.InvalidArguments
+            }
+        }
+        return match res { .Ok(v) => .Number(v.to_f64()), .Err(e) => .Error(e) }
+    }
+    if func == .DateValue {
+        if args.len() != 1 { return .Error(.InvalidArguments) }
+        let t: str = match w.eval_node(pool, args[0], mut ctx) {
+            .Text(s) => move s
+            .Error(e) => return .Error(e)
+            _ => return .Error(.InvalidValue)
+        }
+        return match (try omasheets.calc.serial_date.date_value_in(w.date_system, t)) {
+            .Ok(s) => .Number(s.to_f64())
+            .Err(e) => .Error(e)
+        }
+    }
+    if func == .YearFrac || func == .Days360 || func == .NetworkDays || func == .WorkDay {
+        if args.len() != 2 && args.len() != 3 { return .Error(.InvalidArguments) }
+        let sys = w.date_system
+        let s1: i64 = try {
+            omasheets.calc.serial_date.serial_from_number_in(sys, date_number(w.eval_node(pool, args[0], mut ctx))?)?
+        } catch { e => return .Error(e) }
+        let v2: f64 = try { number(w.eval_node(pool, args[1], mut ctx))? } catch { e => return .Error(e) }
+        if func == .YearFrac {
+            let res: Result<f64, CalcError> = try {
+                let s2: i64 = omasheets.calc.serial_date.serial_from_number_in(sys, v2)?
+                let basis: i64 = if args.len() == 3 { serial_offset(number(w.eval_node(pool, args[2], mut ctx))?)? } else { 0 }
+                omasheets.calc.serial_date.year_fraction_in(sys, s1, s2, basis)?
+            }
+            return match res { .Ok(v) => .Number(v), .Err(e) => .Error(e) }
+        }
+        if func == .Days360 {
+            let res: Result<i64, CalcError> = try {
+                let s2: i64 = omasheets.calc.serial_date.serial_from_number_in(sys, v2)?
+                let eur: bool = if args.len() == 3 { truthy(w.eval_node(pool, args[2], mut ctx))? } else { false }
+                omasheets.calc.serial_date.days_360_in(sys, s1, s2, eur)?
+            }
+            return match res { .Ok(v) => .Number(v.to_f64()), .Err(e) => .Error(e) }
+        }
+        if func == .NetworkDays {
+            let res: Result<i64, CalcError> = try {
+                let s2: i64 = omasheets.calc.serial_date.serial_from_number_in(sys, v2)?
+                let hols: Set<i64> = if args.len() == 3 { w.holiday_set(pool, args[2], mut ctx)? } else { Set.new() }
+                omasheets.calc.serial_date.network_days_in(sys, s1, s2, hols)
+            }
+            return match res { .Ok(v) => .Number(v.to_f64()), .Err(e) => .Error(e) }
+        }
+        let res: Result<i64, CalcError> = try {
+            let days: i64 = serial_offset(v2)?
+            let hols: Set<i64> = if args.len() == 3 { w.holiday_set(pool, args[2], mut ctx)? } else { Set.new() }
+            omasheets.calc.serial_date.work_day_in(sys, s1, days, hols)?
+        }
+        return match res { .Ok(v) => .Number(v.to_f64()), .Err(e) => .Error(e) }
+    }
+    // Financial functions
+    if func == .Ipmt || func == .Ppmt {
+        if args.len() < 4 || args.len() > 6 { return .Error(.InvalidArguments) }
+        let ns: Vec<f64> = []
+        for a in args { ns.push(try { number(w.eval_node(pool, a, mut ctx))? } catch { e => return .Error(e) }) }
+        let fv: f64 = if ns.len() >= 5 { ns[4] } else { 0.0 }
+        let start: bool = if ns.len() >= 6 { ns[5] != 0.0 } else { false }
+        let res: Result<f64, CalcError> = try {
+            if func == .Ipmt { interest_payment(ns[0], ns[1], ns[2], ns[3], fv, start)? }
+            else { principal_payment(ns[0], ns[1], ns[2], ns[3], fv, start)? }
+        }
+        return match res { .Ok(v) => .Number(v), .Err(e) => .Error(e) }
+    }
+    if func == .Pmt || func == .Pv {
+        if args.len() < 3 || args.len() > 5 { return .Error(.InvalidArguments) }
+        let ns: Vec<f64> = []
+        for a in args { ns.push(try { number(w.eval_node(pool, a, mut ctx))? } catch { e => return .Error(e) }) }
+        let fv: f64 = if ns.len() >= 4 { ns[3] } else { 0.0 }
+        let start: bool = if ns.len() >= 5 { ns[4] != 0.0 } else { false }
+        let res: Result<f64, CalcError> = try {
+            if func == .Pv { present_value(ns[0], ns[1], ns[2], fv, start)? }
+            else { payment(ns[0], ns[1], ns[2], fv, start)? }
+        }
+        return match res { .Ok(v) => .Number(v), .Err(e) => .Error(e) }
+    }
+    if func == .Irr {
+        if args.len() != 1 && args.len() != 2 { return .Error(.InvalidArguments) }
+        let vs: Vec<Value> = []
+        w.flatten_values(pool, args[0], mut ctx, mut vs)
+        if first_error(vs.view_of()) is .Some(e) { return .Error(e) }
+        let guess: f64 = if args.len() == 2 {
+            try { number(w.eval_node(pool, args[1], mut ctx))? } catch { e => return .Error(e) }
+        } else { 0.1 }
+        let nums: Vec<f64> = numeric_only(vs.view_of())
+        return match (try periodic_irr(nums.view_of(), guess)) { .Ok(v) => .Number(v), .Err(e) => .Error(e) }
+    }
+    if func == .Npv {
+        if args.len() < 2 { return .Error(.InvalidArguments) }
+        let rate: f64 = try { number(w.eval_node(pool, args[0], mut ctx))? } catch { e => return .Error(e) }
+        let vs: Vec<Value> = []
+        for i in 1..args.len() { w.flatten_values(pool, args[i], mut ctx, mut vs) }
+        if first_error(vs.view_of()) is .Some(e) { return .Error(e) }
+        let nums: Vec<f64> = numeric_only(vs.view_of())
+        return match (try net_present_value(rate, nums.view_of())) { .Ok(v) => .Number(v), .Err(e) => .Error(e) }
+    }
+    if func == .Xnpv || func == .Xirr {
+        if (func == .Xnpv && args.len() != 3) || (func == .Xirr && args.len() != 2 && args.len() != 3) {
+            return .Error(.InvalidArguments)
+        }
+        let v_arg: u32 = if func == .Xnpv { args[1] } else { args[0] }
+        let d_arg: u32 = if func == .Xnpv { args[2] } else { args[1] }
+        let vs: Vec<Value> = []
+        let ds: Vec<Value> = []
+        w.flatten_values(pool, v_arg, mut ctx, mut vs)
+        w.flatten_values(pool, d_arg, mut ctx, mut ds)
+        let cfs: (Vec<f64>, Vec<f64>) = try { dated_cash_flows(w.date_system, vs.view_of(), ds.view_of())? } catch { e => return .Error(e) }
+        if func == .Xnpv {
+            let rate: f64 = try { number(w.eval_node(pool, args[0], mut ctx))? } catch { e => return .Error(e) }
+            return match (try dated_npv(rate, cfs.0.view_of(), cfs.1.view_of())) { .Ok(v) => .Number(v), .Err(e) => .Error(e) }
+        }
+        let guess: f64 = if args.len() == 3 {
+            try { number(w.eval_node(pool, args[2], mut ctx))? } catch { e => return .Error(e) }
+        } else { 0.1 }
+        return match (try dated_irr(cfs.0.view_of(), cfs.1.view_of(), guess)) { .Ok(v) => .Number(v), .Err(e) => .Error(e) }
+    }
+    if func == .Percentile {
+        if args.len() != 2 { return .Error(.InvalidArguments) }
+        let vs: Vec<Value> = []
+        w.flatten_values(pool, args[0], mut ctx, mut vs)
+        if first_error(vs.view_of()) is .Some(e) { return .Error(e) }
+        let k: f64 = try { number(w.eval_node(pool, args[1], mut ctx))? } catch { e => return .Error(e) }
+        return match (try percentile_inclusive(vs.view_of(), k)) { .Ok(v) => .Number(v), .Err(e) => .Error(e) }
+    }
+    if func == .Correl || func == .CovarianceP || func == .CovarianceS {
+        if args.len() != 2 { return .Error(.InvalidArguments) }
+        let l: Vec<Value> = []
+        let r: Vec<Value> = []
+        w.flatten_values(pool, args[0], mut ctx, mut l)
+        w.flatten_values(pool, args[1], mut ctx, mut r)
+        if first_error(l.view_of()) is .Some(e) { return .Error(e) }
+        if first_error(r.view_of()) is .Some(e) { return .Error(e) }
+        if l.len() != r.len() { return .Error(.NotAvailable) }
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        for i in 0..l.len() {
+            if l[i] is .Number(x) && r[i] is .Number(y) { xs.push(x); ys.push(y) }
+        }
+        let res: Result<f64, CalcError> = try {
+            if func == .Correl { correlation(xs.view_of(), ys.view_of())? }
+            else { covariance(xs.view_of(), ys.view_of(), func == .CovarianceS)? }
+        }
+        return match res { .Ok(v) => .Number(v), .Err(e) => .Error(e) }
+    }
+
+    // Flattened scalar/aggregate functions
+    let values: Vec<Value> = []
+    for a in args { w.flatten_values(pool, a, mut ctx, mut values) }
+    if first_error(values.view_of()) is .Some(e) { return .Error(e) }
+    let nums: Vec<f64> = numeric_only(values.view_of())
+
+    match func {
+        .Median => if nums.len() > 0 { median(move nums) } else { .Error(.InvalidArguments) }
+        .NormDist => normal_distribution(values.view_of())
+        .NormSDist | .NormSDistLegacy => {
+            let req: u64 = if func == .NormSDistLegacy { 1 } else { 2 }
+            if values.len() != req { return .Error(.InvalidArguments) }
+            let cum: Value = if values.len() >= 2 { values[1].clone() } else { .Boolean(true) }
+            let vs: [Value; 4] = [values[0].clone(), .Number(0.0), .Number(1.0), move cum]
+            normal_distribution(vs)
+        }
+        .AverageA => average_a(values.view_of())
+        .StDev => deviation(nums.view_of(), .SampleStdDev)
+        .StDevP => deviation(nums.view_of(), .PopulationStdDev)
+        .Var => deviation(nums.view_of(), .SampleVariance)
+        .VarP => deviation(nums.view_of(), .PopulationVariance)
+        .Find => find_text(values.view_of())
+        .Rept => repeat_text(values.view_of())
+        .Abs => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let n: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            if n.is_finite() { .Number(n.abs()) } else { .Error(.InvalidNumber) }
+        }
+        .Int => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let n: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            let r: f64 = n.floor()
+            if r.is_finite() { .Number(r) } else { .Error(.InvalidNumber) }
+        }
+        .Sqrt => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let n: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            if n < 0.0 { return .Error(.InvalidNumber) }
+            let r: f64 = n.sqrt()
+            if r.is_finite() { .Number(r) } else { .Error(.InvalidNumber) }
+        }
+        .Round => round_function(values.view_of(), .Nearest)
+        .RoundUp => round_function(values.view_of(), .AwayFromZero)
+        .RoundDown => round_function(values.view_of(), .TowardZero)
+        .Mod => {
+            if values.len() != 2 { return .Error(.InvalidArguments) }
+            let a: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            let b: f64 = try { number(values[1])? } catch { e => return .Error(e) }
+            if b == 0.0 { return .Error(.DivisionByZero) }
+            .Number(std.f64.rem_euclid(a, b))
+        }
+        .Power => {
+            if values.len() != 2 { return .Error(.InvalidArguments) }
+            let a: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            let b: f64 = try { number(values[1])? } catch { e => return .Error(e) }
+            let r: f64 = std.f64.pow(a, b)
+            if r.is_finite() { .Number(r) } else { .Error(.InvalidNumber) }
+        }
+        .Sign => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let n: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            let r: f64 = if n > 0.0 { 1.0 } else if n < 0.0 { -1.0 } else { 0.0 }
+            .Number(r)
+        }
+        .Ceiling => {
+            if values.len() != 2 { return .Error(.InvalidArguments) }
+            let v: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            let sig: f64 = try { number(values[1])? } catch { e => return .Error(e) }
+            if sig == 0.0 { return .Error(.DivisionByZero) }
+            .Number((v / sig).ceil() * sig)
+        }
+        .Floor => {
+            if values.len() != 2 { return .Error(.InvalidArguments) }
+            let v: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            let sig: f64 = try { number(values[1])? } catch { e => return .Error(e) }
+            if sig == 0.0 { return .Error(.DivisionByZero) }
+            .Number((v / sig).floor() * sig)
+        }
+        .Trunc => trunc_function(values.view_of())
+        .Exp => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let n: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            let r: f64 = std.f64.exp(n)
+            if r.is_finite() { .Number(r) } else { .Error(.InvalidNumber) }
+        }
+        .Ln => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let n: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            if n <= 0.0 { return .Error(.InvalidNumber) }
+            let r: f64 = std.f64.ln(n)
+            if r.is_finite() { .Number(r) } else { .Error(.InvalidNumber) }
+        }
+        .Log => log_function(values.view_of())
+        .Log10 => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let n: f64 = try { number(values[0])? } catch { e => return .Error(e) }
+            if n <= 0.0 { return .Error(.InvalidNumber) }
+            let r: f64 = std.f64.log10(n)
+            if r.is_finite() { .Number(r) } else { .Error(.InvalidNumber) }
+        }
+        .Pi => if values.len() == 0 { .Number(PI) } else { .Error(.InvalidArguments) }
+        .Len => text_length(values.view_of())
+        .Left => text_edge(values.view_of(), true)
+        .Right => text_edge(values.view_of(), false)
+        .Mid => text_mid(values.view_of())
+        .Trim => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let s: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+            .Text(trim_excel_spaces(s))
+        }
+        .Upper => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let s: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+            .Text(ascii_upper(s))
+        }
+        .Lower => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let s: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+            .Text(ascii_lower(s))
+        }
+        .Proper => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            let s: str = try { text_value(values[0])? } catch { e => return .Error(e) }
+            .Text(proper_text(s))
+        }
+        .Concat => concatenate(values.view_of())
+        .Value => parse_text_number(values.view_of())
+        .Exact => exact_text(values.view_of())
+        .And => logical_fold(values.view_of(), .And)
+        .Or => logical_fold(values.view_of(), .Or)
+        .Not => {
+            if values.len() != 1 { return .Error(.InvalidArguments) }
+            match (try truthy(values[0])) { .Ok(b) => .Boolean(!b), .Err(e) => .Error(e) }
+        }
+        _ => .Error(.InvalidArguments)
+    }
+}

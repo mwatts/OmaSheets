@@ -1,0 +1,766 @@
+/// XLSX appearance, styles, column widths, merged cells, and sheet chrome projection.
+///
+/// Uses `pkg/zip`, streaming `pkg/xml` (`xml.Scanner`), and BLAKE3-keyed
+/// `std.SecureMap` to extract fills, fonts, bold/italic/underline, font size,
+/// alignment, borders, column widths, row heights, merges, frozen panes,
+/// gridline visibility, and number format codes in single streaming passes.
+namespace omasheets.ui
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RgbColor {
+    pub red: u8
+    pub green: u8
+    pub blue: u8
+}
+
+pub fn RgbColor.packed(c: RgbColor) -> u32 {
+    (c.red.to_u32() << 16u32) | (c.green.to_u32() << 8u32) | c.blue.to_u32()
+}
+
+pub fn RgbColor.from_packed(rgb: u32) -> RgbColor {
+    RgbColor {
+        red: ((rgb >> 16u32) & 0xFFu32).to_u8()
+        green: ((rgb >> 8u32) & 0xFFu32).to_u8()
+        blue: (rgb & 0xFFu32).to_u8()
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MergeRect {
+    pub start_row: u32
+    pub start_column: u32
+    pub end_row: u32
+    pub end_column: u32
+}
+
+pub fn MergeRect.contains(m: MergeRect, row: u32, col: u32) -> bool {
+    row >= m.start_row && row <= m.end_row && col >= m.start_column && col <= m.end_column
+}
+
+pub fn MergeRect.is_anchor(m: MergeRect, row: u32, col: u32) -> bool {
+    row == m.start_row && col == m.start_column
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResolvedCellStyle {
+    pub fill: Option<u32> = .None
+    pub font: Option<u32> = .None
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub font_size: Option<f32> = .None
+    pub alignment: omasheets.core.Alignment = .General
+    pub border: omasheets.core.Border = .None
+    pub wrap: bool = false
+}
+
+pub fn ResolvedCellStyle.default() -> ResolvedCellStyle {
+    ResolvedCellStyle {}
+}
+
+pub fn ResolvedCellStyle.is_plain(s: ResolvedCellStyle) -> bool {
+    s.fill is .None
+        && s.font is .None
+        && !s.bold
+        && !s.italic
+        && !s.underline
+        && s.font_size is .None
+        && s.alignment == .General
+        && s.border == .None
+        && !s.wrap
+}
+
+pub struct SheetChrome {
+    pub sheet_name: str
+    pub column_widths: Map<u32, f64>
+    pub row_heights: Map<u32, f64>
+    pub merges: Vec<MergeRect>
+    pub cell_styles: Map<(u32, u32), ResolvedCellStyle>
+    pub frozen_rows: u64
+    pub frozen_columns: u64
+    pub show_grid_lines: bool
+}
+
+pub fn SheetChrome.empty(name: str) -> SheetChrome {
+    SheetChrome {
+        sheet_name: name.clone()
+        column_widths: Map.new()
+        row_heights: Map.new()
+        merges: []
+        cell_styles: Map.new()
+        frozen_rows: 0
+        frozen_columns: 0
+        show_grid_lines: true
+    }
+}
+
+pub fn SheetChrome.merge_at(ch: SheetChrome, row: u32, col: u32) -> Option<MergeRect> {
+    for m in ch.merges {
+        if m.contains(row, col) {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+pub fn SheetChrome.style_at(ch: SheetChrome, row: u32, col: u32) -> Option<ResolvedCellStyle> {
+    ch.cell_styles.lookup((row, col))
+}
+
+pub fn SheetChrome.column_width_chars(ch: SheetChrome, col: u32) -> Option<f64> {
+    ch.column_widths.lookup(col)
+}
+
+pub fn SheetChrome.row_height_pts(ch: SheetChrome, row: u32) -> Option<f64> {
+    ch.row_heights.lookup(row)
+}
+
+/// Number format codes and row heights (points) keyed by `(sheet_name, row, col)` / `(sheet_name, row)`.
+pub struct WorkbookLook {
+    pub formats: Map<(str, u32, u32), str>
+    pub row_points: Map<(str, u32), f64>
+}
+
+pub fn WorkbookLook.empty() -> WorkbookLook {
+    WorkbookLook {
+        formats: Map.new()
+        row_points: Map.new()
+    }
+}
+
+/// Complete XLSX visual styling & layout info across all sheets.
+pub struct WorkbookAppearance {
+    pub sheets: Map<str, SheetChrome>
+    pub look: WorkbookLook
+}
+
+pub fn WorkbookAppearance.empty() -> WorkbookAppearance {
+    WorkbookAppearance { sheets: Map.new(), look: WorkbookLook.empty() }
+}
+
+priv struct SheetTarget {
+    name: str
+    part: str
+}
+
+@derive(Copy)
+priv struct FontDef {
+    color: Option<u32> = .None
+    bold: bool = false
+    italic: bool = false
+    underline: bool = false
+    size: Option<f32> = .None
+}
+
+@derive(Copy)
+priv struct XfDef {
+    num_fmt_id: u32 = 0u32
+    font_id: u64 = 0
+    fill_id: u64 = 0
+    border_id: u64 = 0
+    alignment: omasheets.core.Alignment = .General
+    wrap: bool = false
+}
+
+priv struct StylePalette {
+    fonts: Vec<FontDef>
+    fills: Vec<Option<u32>>
+    borders: Vec<omasheets.core.Border>
+    xfs: Vec<XfDef>
+    formats_by_style: Vec<str>
+}
+
+@derive(Copy, Eq)
+priv enum StylesSection {
+    None
+    NumFmts
+    Fonts
+    Fills
+    Borders
+    CellXfs
+}
+
+priv fn sip_key_from_bytes(bytes: [u8]) -> std.crypto.SipKey {
+    let digest = std.hash.blake3(bytes)
+    let k16: [u8; 16] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11],
+        digest[12], digest[13], digest[14], digest[15],
+    ]
+    std.crypto.SipKey.from_bytes(k16)
+}
+
+/// Single-pass streaming `pkg/xml` parser for `xl/styles.xml`.
+priv fn StylePalette.parse(styles: str) -> StylePalette {
+    let custom_fmts: Map<u32, str> = Map.new()
+    let fonts: Vec<FontDef> = []
+    let fills: Vec<Option<u32>> = []
+    let borders: Vec<omasheets.core.Border> = []
+    let xfs: Vec<XfDef> = []
+
+    if !styles.is_empty() {
+        let s = xml.Scanner.new()
+        s.push(std.bytes.of_str(styles).view_of())
+        s.finish()
+
+        let section: StylesSection = .None
+        let in_font: bool = false
+        let cur_font = FontDef {}
+
+        let in_fill: bool = false
+        let fill_ignored: bool = false
+        let fill_fg: Option<u32> = .None
+        let fill_bg: Option<u32> = .None
+
+        let in_border: bool = false
+        let b_left: bool = false
+        let b_right: bool = false
+        let b_top: bool = false
+        let b_bottom: bool = false
+
+        let in_xf: bool = false
+        let cur_xf = XfDef {}
+
+        loop {
+            let .Ok(step) = (try s.next()) else { break }
+            match step {
+                .Token { token } => {
+                    let buf = s.buffer()
+                    let is_start = token.kind is .StartTag
+                    let is_empty = token.kind is .EmptyTag
+                    let is_open = is_start || is_empty
+                    let is_end = token.kind is .EndTag
+
+                    if is_start && section == .None {
+                        if token.named(buf, "numFmts") { section = .NumFmts; continue }
+                        if token.named(buf, "fonts") { section = .Fonts; continue }
+                        if token.named(buf, "fills") { section = .Fills; continue }
+                        if token.named(buf, "borders") { section = .Borders; continue }
+                        if token.named(buf, "cellXfs") { section = .CellXfs; continue }
+                    } else if is_end {
+                        if section == .NumFmts && token.named(buf, "numFmts") { section = .None; continue }
+                        if section == .Fonts {
+                            if in_font && token.named(buf, "font") {
+                                fonts.push(cur_font)
+                                in_font = false
+                                continue
+                            }
+                            if token.named(buf, "fonts") { section = .None; continue }
+                        } else if section == .Fills {
+                            if in_fill && token.named(buf, "fill") {
+                                let chosen: Option<u32> = if fill_ignored { .None } else if fill_fg is .Some(c) { .Some(c) } else { fill_bg }
+                                fills.push(chosen)
+                                in_fill = false
+                                continue
+                            }
+                            if token.named(buf, "fills") { section = .None; continue }
+                        } else if section == .Borders {
+                            if in_border && token.named(buf, "border") {
+                                let kind: omasheets.core.Border = if b_left && b_right && b_top && b_bottom {
+                                    .All
+                                } else if b_bottom {
+                                    .Bottom
+                                } else if b_left || b_right || b_top {
+                                    .All
+                                } else {
+                                    .None
+                                }
+                                borders.push(kind)
+                                in_border = false
+                                continue
+                            }
+                            if token.named(buf, "borders") { section = .None; continue }
+                        } else if section == .CellXfs {
+                            if in_xf && token.named(buf, "xf") {
+                                xfs.push(cur_xf)
+                                in_xf = false
+                                continue
+                            }
+                            if token.named(buf, "cellXfs") { section = .None; continue }
+                        }
+                    }
+
+                    if !is_open { continue }
+
+                    if section == .NumFmts && token.named(buf, "numFmt") {
+                        if tok_attr_u32(token, buf, "numFmtId") is .Some(id) {
+                            if token.attr(buf, "formatCode") is .Some(code_a) {
+                                custom_fmts.insert(id, code_a.value(buf))
+                            }
+                        }
+                    } else if section == .Fonts {
+                        if !in_font && token.named(buf, "font") {
+                            cur_font = FontDef {}
+                            if is_empty { fonts.push(cur_font) } else { in_font = true }
+                        } else if in_font {
+                            if token.named(buf, "b") {
+                                cur_font.bold = tok_flag_default_true(token, buf)
+                            } else if token.named(buf, "i") {
+                                cur_font.italic = tok_flag_default_true(token, buf)
+                            } else if token.named(buf, "u") {
+                                cur_font.underline = tok_flag_default_true(token, buf)
+                            } else if token.named(buf, "sz") {
+                                if tok_attr_f64(token, buf, "val") is .Some(v) {
+                                    if v.is_finite() && v >= 6.0 && v <= 72.0 {
+                                        cur_font.size = .Some(v.to_f32())
+                                    }
+                                }
+                            } else if token.named(buf, "color") {
+                                if token.attr(buf, "rgb") is .Some(a) {
+                                    if parse_argb_or_rgb(a.value(buf)) is .Some(c) {
+                                        cur_font.color = .Some(c)
+                                    }
+                                }
+                            }
+                        }
+                    } else if section == .Fills {
+                        if !in_fill && token.named(buf, "fill") {
+                            fill_ignored = false
+                            fill_fg = .None
+                            fill_bg = .None
+                            if is_empty { fills.push(.None) } else { in_fill = true }
+                        } else if in_fill {
+                            if token.named(buf, "patternFill") {
+                                if token.attr(buf, "patternType") is .Some(pt_a) {
+                                    let pt = pt_a.value(buf)
+                                    if pt == "none" || pt == "gray125" { fill_ignored = true }
+                                }
+                            } else if token.named(buf, "fgColor") {
+                                if token.attr(buf, "rgb") is .Some(a) {
+                                    if parse_argb_or_rgb(a.value(buf)) is .Some(c) { fill_fg = .Some(c) }
+                                }
+                            } else if token.named(buf, "bgColor") {
+                                if token.attr(buf, "rgb") is .Some(a) {
+                                    if parse_argb_or_rgb(a.value(buf)) is .Some(c) { fill_bg = .Some(c) }
+                                }
+                            }
+                        }
+                    } else if section == .Borders {
+                        if !in_border && token.named(buf, "border") {
+                            b_left = false
+                            b_right = false
+                            b_top = false
+                            b_bottom = false
+                            if is_empty { borders.push(.None) } else { in_border = true }
+                        } else if in_border {
+                            let has_style = match token.attr(buf, "style") {
+                                .Some(st_a) => {
+                                    let st = st_a.value(buf)
+                                    !st.is_empty() && st != "none"
+                                }
+                                .None => false
+                            }
+                            if has_style {
+                                if token.named(buf, "left") { b_left = true }
+                                else if token.named(buf, "right") { b_right = true }
+                                else if token.named(buf, "top") { b_top = true }
+                                else if token.named(buf, "bottom") { b_bottom = true }
+                            }
+                        }
+                    } else if section == .CellXfs {
+                        if !in_xf && token.named(buf, "xf") {
+                            cur_xf = XfDef {
+                                num_fmt_id: tok_attr_u32(token, buf, "numFmtId") ?? 0u32
+                                font_id: tok_attr_u64(token, buf, "fontId") ?? 0
+                                fill_id: tok_attr_u64(token, buf, "fillId") ?? 0
+                                border_id: tok_attr_u64(token, buf, "borderId") ?? 0
+                            }
+                            if is_empty { xfs.push(cur_xf) } else { in_xf = true }
+                        } else if in_xf && token.named(buf, "alignment") {
+                            if token.attr(buf, "horizontal") is .Some(h_a) {
+                                let lo = omasheets.calc.ascii_lower(h_a.value(buf))
+                                if lo == "left" { cur_xf.alignment = .Left }
+                                else if lo == "center" || lo == "centercontinuous" { cur_xf.alignment = .Center }
+                                else if lo == "right" { cur_xf.alignment = .Right }
+                            }
+                            if token.attr(buf, "wrapText") is .Some(w_a) {
+                                cur_xf.wrap = is_xml_truthy(w_a.value(buf))
+                            }
+                        }
+                    }
+                }
+                .NeedMore | .Eof => break
+            }
+        }
+    }
+
+    let formats_by_style: Vec<str> = Vec.with_capacity(xfs.len())
+    for xf in xfs {
+        let code: str = match custom_fmts.lookup(xf.num_fmt_id) {
+            .Some(c) => c
+            .None => builtin_number_format(xf.num_fmt_id) ?? "General"
+        }
+        formats_by_style.push(code)
+    }
+
+    StylePalette {
+        fonts: move fonts
+        fills: move fills
+        borders: move borders
+        xfs: move xfs
+        formats_by_style: move formats_by_style
+    }
+}
+
+priv fn StylePalette.resolve(p: StylePalette, style_idx: u64) -> ResolvedCellStyle {
+    if style_idx >= p.xfs.len() {
+        return ResolvedCellStyle.default()
+    }
+    let xf = p.xfs[style_idx]
+    let f = if xf.font_id < p.fonts.len() {
+        p.fonts[xf.font_id]
+    } else {
+        FontDef {}
+    }
+    let fill: Option<u32> = if xf.fill_id < p.fills.len() { p.fills[xf.fill_id] } else { .None }
+    let border: omasheets.core.Border = if xf.border_id < p.borders.len() { p.borders[xf.border_id] } else { .None }
+    ResolvedCellStyle {
+        fill
+        font: f.color
+        bold: f.bold
+        italic: f.italic
+        underline: f.underline
+        font_size: f.size
+        alignment: xf.alignment
+        border
+        wrap: xf.wrap
+    }
+}
+
+/// Reads visual appearance (fills, fonts, bold/italic/underline, borders, alignments,
+/// column widths, row heights, merges, frozen panes, gridline flag) and number format
+/// codes (`WorkbookLook`) in a single streaming ZIP + `pkg/xml` pass from `.xlsx` bytes.
+pub fn read_workbook_appearance_bytes(bytes: [u8]) -> WorkbookAppearance {
+    let app = WorkbookAppearance.empty()
+    let opts = ui_xlsx_zip_options()
+    let .Ok(archive) = (try zip.Archive.from_bytes_with(bytes, opts)) else {
+        return move app
+    }
+    let sip_key = sip_key_from_bytes(bytes)
+    let styles_xml: str = read_zip_part_text(archive, opts, "xl/styles.xml") ?? ""
+    let workbook_xml: str = read_zip_part_text(archive, opts, "xl/workbook.xml") ?? ""
+    let rels_xml: str = read_zip_part_text(archive, opts, "xl/_rels/workbook.xml.rels") ?? ""
+    let palette = StylePalette.parse(styles_xml)
+    let targets = parse_sheet_targets(workbook_xml, rels_xml, sip_key)
+    for target in targets {
+        let .Some(sheet_xml) = read_zip_part_text(archive, opts, target.part) else { continue }
+        let chrome = parse_sheet_chrome_and_look(target.name, sheet_xml, palette, mut app.look)
+        app.sheets.insert(target.name.clone(), move chrome)
+    }
+    move app
+}
+
+/// Reads number format codes and custom row heights from `.xlsx` archive bytes.
+pub fn read_workbook_look_bytes(bytes: [u8]) -> WorkbookLook {
+    read_workbook_appearance_bytes(bytes).look
+}
+
+/// Single-pass streaming `pkg/xml` parser extracting both `SheetChrome` and `WorkbookLook`.
+priv fn parse_sheet_chrome_and_look(
+    sheet_name: str,
+    xml_text: str,
+    palette: StylePalette,
+    mut look: WorkbookLook,
+) -> SheetChrome {
+    let chrome = SheetChrome.empty(sheet_name)
+    if xml_text.is_empty() { return move chrome }
+
+    let s = xml.Scanner.new()
+    s.push(std.bytes.of_str(xml_text).view_of())
+    s.finish()
+
+    let cur_row_0: Option<u32> = .None
+    let styled_count: u64 = 0
+
+    loop {
+        let .Ok(step) = (try s.next()) else { break }
+        match step {
+            .Token { token } => {
+                let buf = s.buffer()
+                if token.kind is .EndTag {
+                    if token.named(buf, "row") { cur_row_0 = .None }
+                    continue
+                }
+                if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+
+                if token.named(buf, "sheetView") {
+                    if token.attr(buf, "showGridLines") is .Some(v_a) {
+                        let v = v_a.value(buf)
+                        if v == "0" || omasheets.calc.eq_ascii_ci(v, "false") {
+                            chrome.show_grid_lines = false
+                        }
+                    }
+                } else if token.named(buf, "pane") {
+                    let state = match token.attr(buf, "state") {
+                        .Some(a) => a.value(buf)
+                        .None => ""
+                    }
+                    if state == "frozen" || state == "frozenSplit" {
+                        if tok_attr_u64(token, buf, "ySplit") is .Some(ys) { chrome.frozen_rows = ys }
+                        if tok_attr_u64(token, buf, "xSplit") is .Some(xs) { chrome.frozen_columns = xs }
+                    }
+                } else if token.named(buf, "col") {
+                    let .Some(min_c) = tok_attr_u32(token, buf, "min") else { continue }
+                    let .Some(max_c) = tok_attr_u32(token, buf, "max") else { continue }
+                    let .Some(width) = tok_attr_f64(token, buf, "width") else { continue }
+                    if !width.is_finite() || width <= 0.0 || min_c == 0u32 || max_c < min_c { continue }
+                    let span_end: u32 = if max_c - min_c > 256u32 { min_c + 256u32 } else { max_c }
+                    let c: u32 = min_c
+                    while c <= span_end {
+                        chrome.column_widths.insert(c - 1u32, width)
+                        c += 1u32
+                    }
+                } else if token.named(buf, "row") {
+                    let r1: u32 = tok_attr_u32(token, buf, "r") ?? 0u32
+                    if r1 > 0u32 {
+                        let r0: u32 = r1 - 1u32
+                        if token.kind is .StartTag { cur_row_0 = .Some(r0) } else { cur_row_0 = .None }
+                        if tok_attr_f64(token, buf, "ht") is .Some(ht) {
+                            if ht.is_finite() && ht > 0.0 {
+                                chrome.row_heights.insert(r0, ht)
+                                look.row_points.insert((sheet_name.clone(), r0), ht)
+                            }
+                        }
+                    } else {
+                        cur_row_0 = .None
+                    }
+                } else if token.named(buf, "c") {
+                    let .Some(ref_a) = token.attr(buf, "r") else { continue }
+                    let .Some(style_idx) = tok_attr_u64(token, buf, "s") else { continue }
+                    let reference = ref_a.value(buf)
+                    let .Some((row, col)) = parse_a1_u32(reference) else { continue }
+                    let look_row: u32 = cur_row_0 ?? row
+                    if style_idx < palette.formats_by_style.len() {
+                        let code: str = palette.formats_by_style[style_idx]
+                        if !omasheets.calc.eq_ascii_ci(code, "General") {
+                            look.formats.insert((sheet_name.clone(), look_row, col), code.clone())
+                        }
+                    }
+                    if styled_count < 16384 {
+                        let resolved = palette.resolve(style_idx)
+                        if !resolved.is_plain() {
+                            chrome.cell_styles.insert((row, col), resolved)
+                            styled_count += 1
+                        }
+                    }
+                } else if token.named(buf, "mergeCell") {
+                    if chrome.merges.len() < 4096 {
+                        if token.attr(buf, "ref") is .Some(ref_a) {
+                            if parse_merge_rect(ref_a.value(buf)) is .Some(mr) {
+                                chrome.merges.push(mr)
+                            }
+                        }
+                    }
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+
+    move chrome
+}
+
+// ---------------------------------------------------------------------------
+// Shared XML, ZIP, and coordinate helpers for `format.blood` and `appearance.blood`
+// ---------------------------------------------------------------------------
+
+priv fn ui_xlsx_zip_options() -> zip.Options {
+    let opts = zip.Options.default()
+    opts.max_archive_bytes = 256 * 1024 * 1024
+    opts.max_entry_bytes = 64 * 1024 * 1024
+    opts.max_inflated_bytes = 256 * 1024 * 1024
+    opts
+}
+
+priv fn read_zip_part_text(archive: zip.Archive, opts: zip.Options, name: str) -> Option<str> {
+    omasheets.xlsx.read_zip_text(archive, opts, name)
+}
+
+priv fn parse_sheet_targets(workbook: str, rels: str, sip_key: std.crypto.SipKey) -> Vec<SheetTarget> {
+    let rel_map: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
+    if !rels.is_empty() {
+        let rs = xml.Scanner.new()
+        rs.push(std.bytes.of_str(rels).view_of())
+        rs.finish()
+        loop {
+            let .Ok(step) = (try rs.next()) else { break }
+            match step {
+                .Token { token } => {
+                    let buf = rs.buffer()
+                    if (token.kind is .StartTag || token.kind is .EmptyTag) && token.named(buf, "Relationship") {
+                        if token.attr(buf, "Id") is .Some(id_a) {
+                            if token.attr(buf, "Target") is .Some(tgt_a) {
+                                rel_map.insert(id_a.value(buf), tgt_a.value(buf))
+                            }
+                        }
+                    }
+                }
+                .NeedMore | .Eof => break
+            }
+        }
+    }
+
+    let out: Vec<SheetTarget> = []
+    if workbook.is_empty() { return move out }
+    let ws = xml.Scanner.new()
+    ws.push(std.bytes.of_str(workbook).view_of())
+    ws.finish()
+    let idx: u64 = 0
+    loop {
+        let .Ok(step) = (try ws.next()) else { break }
+        match step {
+            .Token { token } => {
+                let buf = ws.buffer()
+                if (token.kind is .StartTag || token.kind is .EmptyTag) && token.named(buf, "definedNames") {
+                    break
+                }
+                if (token.kind is .StartTag || token.kind is .EmptyTag) && token.named(buf, "sheet") {
+                    idx += 1
+                    let .Some(name_a) = token.attr(buf, "name") else { continue }
+                    let name = name_a.value(buf)
+                    let rid_opt: Option<str> = match token.attr_qualified(buf, "r:id") {
+                        .Some(a) => .Some(a.value(buf))
+                        .None => match token.attr(buf, "id") {
+                            .Some(a) => .Some(a.value(buf))
+                            .None => .None
+                        }
+                    }
+                    let part: str = if rid_opt is .Some(rid) {
+                        match rel_map.get_cloned_str(rid) {
+                            .Some(tgt) => normalize_worksheet_part(tgt)
+                            .None => "xl/worksheets/sheet$idx.xml"
+                        }
+                    } else {
+                        "xl/worksheets/sheet$idx.xml"
+                    }
+                    out.push(SheetTarget { name, part })
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    move out
+}
+
+priv fn normalize_worksheet_part(target: str) -> str {
+    let t: str = target.clone()
+    while t.starts_with("/") {
+        t = t[1..t.len()].clone()
+    }
+    if t.starts_with("xl/") { t } else { "xl/$t" }
+}
+
+priv fn parse_merge_rect(reference: str) -> Option<MergeRect> {
+    let (a, b): (str, str) = match (try reference.find(":")) {
+        .Ok(colon) => (reference[0..colon].clone(), reference[(colon + 1)..reference.len()].clone())
+        .Err(_) => (reference.clone(), reference.clone())
+    }
+    let .Some((r1, c1)) = parse_a1_u32(a) else { return .None }
+    let .Some((r2, c2)) = parse_a1_u32(b) else { return .None }
+    .Some(MergeRect {
+        start_row: if r1 < r2 { r1 } else { r2 }
+        start_column: if c1 < c2 { c1 } else { c2 }
+        end_row: if r1 > r2 { r1 } else { r2 }
+        end_column: if c1 > c2 { c1 } else { c2 }
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn parse_a1_u32(reference: str) -> Option<(u32, u32)> {
+    let bytes: [u8] = reference
+    let col: u32 = 0u32
+    let saw_col: bool = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '$' { i += 1; continue }
+        if b >= 'A' && b <= 'Z' {
+            saw_col = true
+            col = col * 26u32 + (b - 'A' + 1u8).to_u32()
+            i += 1
+        } else if b >= 'a' && b <= 'z' {
+            saw_col = true
+            col = col * 26u32 + (b - 'a' + 1u8).to_u32()
+            i += 1
+        } else {
+            break
+        }
+    }
+    if !saw_col || col == 0u32 { return .None }
+    if i < bytes.len() && bytes[i] == '$' { i += 1 }
+    let row: u32 = 0u32
+    let saw_row: bool = false
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= '0' && b <= '9' {
+            saw_row = true
+            row = row * 10u32 + (b - '0').to_u32()
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    if !saw_row || row == 0u32 { return .None }
+    .Some((row - 1u32, col - 1u32))
+}
+
+priv fn tok_flag_default_true(token: xml.Token, buf: [u8]) -> bool {
+    if token.attr(buf, "val") is .Some(a) {
+        let v = a.value(buf)
+        if v == "0" || omasheets.calc.eq_ascii_ci(v, "false") || omasheets.calc.eq_ascii_ci(v, "none") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tok_attr_u32(token: xml.Token, buf: [u8], name: str) -> Option<u32> {
+    let .Some(a) = token.attr(buf, name) else { return .None }
+    let .Some(v) = omasheets.xlsx.opt_parse_u64(a.value(buf)) else { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn tok_attr_u64(token: xml.Token, buf: [u8], name: str) -> Option<u64> {
+    let .Some(a) = token.attr(buf, name) else { return .None }
+    omasheets.xlsx.opt_parse_u64(a.value(buf))
+}
+
+priv fn tok_attr_f64(token: xml.Token, buf: [u8], name: str) -> Option<f64> {
+    let .Some(a) = token.attr(buf, name) else { return .None }
+    match (try std.num.parse_f64(a.value(buf))) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_argb_or_rgb(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    let hex: str = if s.starts_with("#") { s[1..s.len()].clone() } else { s }
+    let slice: str = if hex.len() == 8 {
+        hex[2..8].clone()
+    } else if hex.len() == 6 {
+        hex
+    } else {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0..6 {
+        let b: u8 = slice.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+priv fn is_xml_truthy(v: str) -> bool {
+    v == "1" || omasheets.calc.eq_ascii_ci(v, "true")
+}

@@ -1,0 +1,302 @@
+/// External link discovery and cached external value parsing from `.xlsx` archives.
+namespace omasheets.xlsx
+
+pub struct CachedExternalCell {
+    pub link_index: u32
+    pub book_file: Option<str>
+    pub sheet: str
+    pub row: u32
+    pub column: u32
+    pub value: omasheets.calc.Value
+}
+
+pub struct ExternalSheetNote {
+    pub link_index: u32
+    pub book_file: Option<str>
+    pub sheet: str
+    pub broken: bool
+}
+
+pub struct ExternalLinkRecord {
+    pub index: u32
+    pub book_file: Option<str>
+    /// Normalized relative target path (if local/safe), plus whether it is basename-only.
+    pub relative_target: Option<str>
+    pub basename_only: bool
+    pub xml: str
+}
+
+pub struct ExternalCacheLoad {
+    pub cells: Vec<CachedExternalCell>
+    pub sheets: Vec<ExternalSheetNote>
+}
+
+pub fn external_reference_ids(workbook_xml: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    scan_elements(workbook_xml, "externalReference") { tag, _ =>
+        if attribute(tag, "r:id") is .Some(id) { ids.push(move id) }
+    }
+    move ids
+}
+
+pub fn external_book_relationship_id(ext_xml: str) -> Option<str> {
+    let found: Option<str> = .None
+    scan_elements(ext_xml, "externalBook") { tag, _ =>
+        if found is .None { found = attribute(tag, "r:id") }
+    }
+    move found
+}
+
+priv fn strip_ascii_prefix(text: str, prefix: str) -> Option<str> {
+    if text.len() < prefix.len() { return .None }
+    let head: str = text[0..prefix.len()]
+    if omasheets.calc.eq_ascii_ci(head, prefix) {
+        .Some(text[prefix.len()..text.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn file_url_path(url: str) -> Option<str> {
+    let rest1: str = strip_ascii_prefix(url, "file:") ?? return .None
+    if !rest1.starts_with("//") { return .None }
+    let rest2: str = rest1[2..rest1.len()]
+    let rest3: str = strip_ascii_prefix(rest2, "localhost") ?? rest2.clone()
+    let norm: str = rest3.replace("\\", "/")
+    if norm.is_empty() || norm == "/" { .None } else { .Some(move norm) }
+}
+
+priv fn basename_of_path(path: str) -> Option<str> {
+    let last_sep: Option<u64> = .None
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' { last_sep = .Some(i) }
+    }
+    let seg: str = match last_sep {
+        .Some(idx) => path[idx + 1..path.len()].clone()
+        .None => path.clone()
+    }
+    let trimmed: str = seg.trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." { .None } else { .Some(move trimmed) }
+}
+
+pub fn external_book_label(raw_target: str) -> Option<str> {
+    let decoded: str = omasheets.calc.percent_decode(raw_target.trim())
+    let cut: u64 = decoded.len()
+    for i in 0..decoded.len() {
+        let b: u8 = decoded.byte(i)
+        if b == '?' || b == '#' { cut = i; break }
+    }
+    let trimmed: str = decoded[0..cut]
+    let seg: str = basename_of_path(trimmed) ?? return .None
+    if seg.contains(":") { .None } else { .Some(move seg) }
+}
+
+/// Returns `(relative_path, basename_only)` for a safe local external link target,
+/// rejecting network URLs and `..` parent traversal.
+pub fn local_relative_target(raw_target: str) -> Option<(str, bool)> {
+    let decoded: str = omasheets.calc.percent_decode(raw_target.trim())
+    if decoded.is_empty() { return .None }
+    let lower: str = omasheets.calc.ascii_lower(decoded)
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("mailto:")
+        || (lower.contains("://") && !lower.starts_with("file:"))
+    {
+        return .None
+    }
+    let is_file_url: bool = lower.starts_with("file:")
+    let path_text: str = if is_file_url {
+        file_url_path(decoded) ?? return .None
+    } else {
+        decoded.replace("\\", "/")
+    }
+    let trimmed: str = path_text.trim()
+    let is_abs: bool = trimmed.starts_with("/")
+        || (trimmed.len() >= 2 && trimmed.byte(1) == ':')
+    if is_file_url || is_abs {
+        let base: str = basename_of_path(trimmed) ?? return .None
+        return .Some((move base, true))
+    }
+    let parts: Vec<str> = []
+    for seg in trimmed.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." || seg.contains(":") { return .None }
+        parts.push(seg.clone())
+    }
+    if parts.len() == 0 { return .None }
+    .Some((std.text.join(parts, "/"), false))
+}
+
+pub fn external_sheet_names(xml_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    scan_elements(xml_text, "sheetNames") { _, body =>
+        scan_elements(body, "sheetName") { tag, _ =>
+            if attribute(tag, "val") is .Some(n) { out.push(move n) }
+        }
+    }
+    move out
+}
+
+pub fn refresh_failed_sheets(xml_text: str) -> Set<str> {
+    let names = external_sheet_names(xml_text)
+    let broken: Set<str> = Set.new()
+    scan_elements(xml_text, "sheetDataSet") { _, body =>
+        scan_elements(body, "sheetData") { tag, _ =>
+            let err_flag: bool = match attribute(tag, "refreshError") {
+                .Some(v) => v != "0"
+                .None => false
+            }
+            if !err_flag { return }
+            let .Some(sid_s) = attribute(tag, "sheetId") else { return }
+            let .Some(sid) = opt_parse_u64(sid_s) else { return }
+            if sid < names.len() { let _ = broken.insert(names[sid].clone()) }
+        }
+    }
+    move broken
+}
+
+pub fn external_cache_has_cell(xml_text: str) -> bool {
+    xml_text.contains("<cell ")
+}
+
+priv fn excel_error(raw: str) -> omasheets.calc.CalcError {
+    if raw == "#DIV/0!" { .DivisionByZero }
+    else if raw == "#N/A" { .NotAvailable }
+    else if raw == "#NAME?" { .InvalidName }
+    else if raw == "#NULL!" { .NullIntersection }
+    else if raw == "#NUM!" { .InvalidNumber }
+    else if raw == "#VALUE!" { .InvalidValue }
+    else { .InvalidReference }
+}
+
+priv fn cached_cell_value(tag: str, body: str) -> Option<omasheets.calc.Value> {
+    let kind: str = attribute(tag, "t") ?? ""
+    if kind == "s" { return .None }
+    let raw: str = match xml_text_element(body, "v") {
+        .Some(v) => move v
+        .None => xml_text_element(body, "t") ?? return .None
+    }
+    if kind == "str" || kind == "inlineStr" {
+        return .Some(.Text(move raw))
+    }
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() { return .None }
+    if kind == "b" {
+        return .Some(.Boolean(trimmed == "1" || omasheets.calc.eq_ascii_ci(trimmed, "true")))
+    }
+    if kind == "e" {
+        return .Some(.Error(excel_error(trimmed)))
+    }
+    match (try std.num.parse_f64(trimmed)) {
+        .Ok(n) => .Some(.Number(n))
+        .Err(_) => .None
+    }
+}
+
+pub fn charge_cells(mut used: u64, add: u64, maximum: u64) fails { ImportError } {
+    if add > maximum || used > maximum - add {
+        let obs: u64 = if add > std.u64.MAX - used { std.u64.MAX } else { used + add }
+        fail ImportError.TooManyCells { observed: obs, maximum }
+    }
+    used += add
+}
+
+pub fn append_external_cache(
+    xml_text: str,
+    link_index: u32,
+    book_file: Option<str>,
+    mut used_cells: u64,
+    maximum: u64,
+    mut cells: Vec<CachedExternalCell>,
+) fails { ImportError } {
+    let sheet_names = external_sheet_names(xml_text)
+    let failed: Option<ImportError> = .None
+    scan_elements(xml_text, "sheetDataSet") { _, body =>
+        if failed.is_some() { return }
+        scan_elements(body, "sheetData") { tag, data =>
+            if failed.is_some() { return }
+            let .Some(sid_s) = attribute(tag, "sheetId") else { return }
+            let .Some(sid) = opt_parse_u64(sid_s) else { return }
+            if sid >= sheet_names.len() { return }
+            let sheet: str = sheet_names[sid].clone()
+            scan_elements(data, "row") { _, rbody =>
+                if failed.is_some() { return }
+                scan_elements(rbody, "cell") { ctag, cbody =>
+                    if failed.is_some() { return }
+                    let .Some(ref_s) = attribute(ctag, "r") else { return }
+                    let .Some(pos) = parse_cell_reference(ref_s) else { return }
+                    let .Some(val) = cached_cell_value(ctag, cbody) else { return }
+                    if (try charge_cells(mut used_cells, 1, maximum)) is .Err(e) {
+                        failed = .Some(move e)
+                        return
+                    }
+                    cells.push(CachedExternalCell {
+                        link_index
+                        book_file: book_file.clone()
+                        sheet: sheet.clone()
+                        row: pos.0
+                        column: pos.1
+                        value: move val
+                    })
+                }
+            }
+        }
+    }
+    if failed is .Some(e) { fail e }
+}
+
+pub fn read_external_links_from_archive(archive: zip.Archive, opts: zip.Options) -> Vec<ExternalLinkRecord> {
+    let .Some(wb_xml) = read_zip_text(archive, opts, "xl/workbook.xml") else { return [] }
+    let rels_xml: str = read_zip_text(archive, opts, "xl/_rels/workbook.xml.rels") ?? ""
+    let rels = parse_relationships(rels_xml)
+    let out: Vec<ExternalLinkRecord> = []
+    let ref_ids = external_reference_ids(wb_xml)
+    for offset in 0..ref_ids.len() {
+        let index: u32 = (offset + 1).to_u32()
+        let rel_id = ref_ids[offset]
+        let part_target_opt: Option<str> = for r in rels {
+            if r.id == rel_id { break .Some(r.target.clone()) }
+        } else { .None }
+        let .Some(part_target) = move part_target_opt else {
+            out.push(ExternalLinkRecord { index, book_file: .None, relative_target: .None, basename_only: false, xml: "" })
+            continue
+        }
+        let part: str = resolve_package_part("xl/workbook.xml", part_target)
+        let xml_text: str = read_zip_text(archive, opts, part) ?? ""
+        let lrels = parse_relationships(read_zip_text(archive, opts, package_rels_path(part)) ?? "")
+        let book_rel = external_book_relationship_id(xml_text)
+        let raw_target: Option<str> = .None
+        if book_rel is .Some(bid) {
+            for lr in lrels {
+                if lr.id == bid { raw_target = .Some(lr.target.clone()); break }
+            }
+        }
+        if raw_target is .None {
+            for lr in lrels {
+                if lr.kind.ends_with("/externalLinkPath") { raw_target = .Some(lr.target.clone()); break }
+            }
+        }
+        let book_file: Option<str> = match raw_target {
+            .Some(rt) => external_book_label(rt)
+            .None => .None
+        }
+        let rel_tgt: Option<str> = .None
+        let base_only: bool = false
+        if raw_target is .Some(rt) {
+            if local_relative_target(rt) is .Some(pair) {
+                rel_tgt = .Some(move pair.0)
+                base_only = pair.1
+            }
+        }
+        out.push(ExternalLinkRecord {
+            index
+            book_file: move book_file
+            relative_target: move rel_tgt
+            basename_only: base_only
+            xml: move xml_text
+        })
+    }
+    move out
+}

@@ -1,0 +1,14 @@
+/// Local Unix-socket JSON-line service with CSV and XLSX export (Parquet dropped).
+Package {
+    name: "omasheets_service"
+    src: "."
+    entry: "omasheets.service.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "omasheets_calc" }
+        Dep { name: "omasheets_core" }
+        Dep { name: "omasheets_store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "omasheets_xlsx" }
+        Dep { name: "csv", source: .Blood }
+    ]
+}

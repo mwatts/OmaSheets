@@ -1,0 +1,1009 @@
+/// Bounded corpus indexer, verifier, scorer, standalone xlsx-score entry,
+/// and head-to-head Blood vs Rust calculation parity comparator.
+namespace omasheets.corpus
+
+pub const MAX_CORPUS_FILES: u64 = 1_000
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024
+pub const MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024
+pub const MAX_PROBE_STDOUT: u64 = 1024 * 1024
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 30
+pub const MAX_TIMEOUT_SECONDS: u64 = 300
+
+pub fn usage() -> str {
+    "usage:\n  omasheets-corpus index ROOT OUTPUT.jsonl\n  omasheets-corpus verify MANIFEST.jsonl ROOT\n  omasheets-corpus score MANIFEST.jsonl ROOT OUTPUT.json [--timeout-seconds N] [--require-all]\n  omasheets-corpus compare MANIFEST.jsonl ROOT OUTPUT.json --rust-score-bin PATH [--timeout-seconds N]"
+}
+
+// --- Filesystem-backed XLSX import with safe sibling external link loading ---
+
+priv fn parent_dir(path: str) -> str {
+    match (try std.path.parent(path)) {
+        .Ok(p) => move p
+        .Err(_) => "."
+    }
+}
+
+pub fn import_xlsx_file(
+    path: str,
+    limits: omasheets.xlsx.ImportLimits,
+) -> omasheets.xlsx.ImportedWorkbook needs { std.sys.Fs } fails { omasheets.xlsx.ImportError } {
+    let raw_bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES) catch {
+        e => fail omasheets.xlsx.ImportError.Open(std.text.show(e))
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move raw_bytes)
+    let dir: str = parent_dir(path)
+    let externals: Map<str, Vec<u8>> = Map.new()
+    let queue: Vec<str> = omasheets.xlsx.external_link_targets(raw.view_of())
+    let qhead: u64 = 0
+    while qhead < queue.len() && externals.len() < omasheets.xlsx.MAX_EXTERNAL_WORKBOOKS {
+        let rel: str = queue[qhead].clone()
+        qhead += 1
+        if externals.contains(rel) { continue }
+        let cand: str = std.path.join(dir, rel)
+        let st_res = try std.sys.Fs.lstat(cand)
+        if st_res is .Ok(st) && st.kind == .File {
+            if (try std.sys.Fs.read_regular_bounded_nofollow(cand, MAX_INPUT_BYTES)) is .Ok(bs) {
+                let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move bs)
+                let more = omasheets.xlsx.external_link_targets(bytes.view_of())
+                for m in more {
+                    if !externals.contains(m) && !queue.contains(m) { queue.push(m.clone()) }
+                }
+                externals.insert(rel.clone(), move bytes)
+            }
+        }
+    }
+    omasheets.xlsx.import_xlsx_bytes_with_externals(raw.view_of(), limits, externals)?
+}
+
+// --- Schema types (compatible with scripts/check_import_corpus.py & Rust oracle) ---
+
+@derive(Eq, Show, std.Json)
+pub struct ManifestEntry {
+    pub id: str
+    pub path: str
+    pub sha256: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProbeTiming {
+    pub open: f64
+    pub load: f64
+    pub evaluate: f64
+    pub total: f64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProbeReport {
+    pub schema: u8
+    pub engine: str
+    pub sheet_count: u64
+    pub value_cells_observed: Option<u64>
+    pub formula_cells_observed: Option<u64>
+    pub value_slots_loaded: Option<u64>
+    pub formula_cells_loaded: Option<u64>
+    pub timing_ms: ProbeTiming
+    pub peak_rss_bytes: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OwnedProbe {
+    pub schema: u8
+    pub report: omasheets.xlsx.ScoreReport
+    pub timing_ms: f64
+    pub peak_rss_bytes: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProbeFailure {
+    pub schema: u8
+    pub error: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScoreEntry {
+    pub id: str
+    pub sha256: str
+    pub status: str
+    pub probe: Option<ProbeReport>
+    pub error: Option<str>
+    pub owned_status: str
+    pub owned: Option<OwnedProbe>
+    pub owned_error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScoreSummary {
+    pub files: u64
+    pub succeeded: u64
+    pub failed: u64
+    pub timed_out: u64
+    pub value_cells_observed: Option<u64>
+    pub formula_cells_observed: Option<u64>
+    pub formula_cells_loaded: Option<u64>
+    pub formula_parse_rate: Option<f64>
+    pub peak_rss_bytes_max: Option<u64>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FunctionMiss {
+    pub formula_cells: u64
+    pub workbooks: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OwnedSummary {
+    pub files: u64
+    pub opened: u64
+    pub failed: u64
+    pub timed_out: u64
+    pub formula_cells_observed: u64
+    pub formula_cells_loaded: u64
+    pub formula_cells_compared: u64
+    pub stored_values_matched: u64
+    pub stored_values_mismatched: u64
+    pub unsupported_formulas: u64
+    pub formula_parse_rate: Option<f64>
+    pub comparison_coverage: Option<f64>
+    pub stored_value_match_rate: Option<f64>
+    pub unsupported_functions: Map<str, FunctionMiss>
+    pub unsupported_reasons: Map<str, u64>
+    pub syntax_failure_tokens: Map<str, u64>
+    pub reference_failure_kinds: Map<str, u64>
+    pub mismatch_value_kinds: Map<str, u64>
+    pub workbooks_with_skipped_sheets: u64
+    pub skipped_sheets: u64
+    pub peak_rss_bytes_max: Option<u64>
+}
+
+pub fn OwnedSummary.empty() -> OwnedSummary {
+    OwnedSummary {
+        files: 0
+        opened: 0
+        failed: 0
+        timed_out: 0
+        formula_cells_observed: 0
+        formula_cells_loaded: 0
+        formula_cells_compared: 0
+        stored_values_matched: 0
+        stored_values_mismatched: 0
+        unsupported_formulas: 0
+        formula_parse_rate: .None
+        comparison_coverage: .None
+        stored_value_match_rate: .None
+        unsupported_functions: Map.new()
+        unsupported_reasons: Map.new()
+        syntax_failure_tokens: Map.new()
+        reference_failure_kinds: Map.new()
+        mismatch_value_kinds: Map.new()
+        workbooks_with_skipped_sheets: 0
+        skipped_sheets: 0
+        peak_rss_bytes_max: .None
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CorpusScoreReport {
+    pub schema: u8
+    pub engine: str
+    pub owned_engine: str
+    pub stored_value_comparison: str
+    pub summary: ScoreSummary
+    pub owned_summary: OwnedSummary
+    pub entries: Vec<ScoreEntry>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyEntry {
+    pub id: str
+    pub status: str
+    pub error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyReport {
+    pub schema: u8
+    pub files: u64
+    pub verified: u64
+    pub failed: u64
+    pub entries: Vec<VerifyEntry>
+}
+
+/// Calculation parity diff between Blood and Rust on one workbook.
+@derive(Eq, Show, std.Json)
+pub struct CompareEntry {
+    pub id: str
+    pub path: str
+    pub parity_ok: bool
+    pub differences: Vec<str>
+    pub blood_report: Option<omasheets.xlsx.ScoreReport>
+    pub rust_report: Option<omasheets.xlsx.ScoreReport>
+    pub error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompareReport {
+    pub schema: u8
+    pub files: u64
+    pub matched: u64
+    pub differed: u64
+    pub entries: Vec<CompareEntry>
+}
+
+@derive(Eq, Show)
+pub enum CorpusError {
+    Usage(str)
+    Message(str)
+}
+
+pub fn CorpusError.text(e: CorpusError) -> str {
+    match e {
+        .Usage(s) => s.clone()
+        .Message(s) => s.clone()
+    }
+}
+
+// --- Validation helpers ---
+
+pub fn valid_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 { return false }
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn valid_sha256(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn validate_relative_xlsx(value: str) -> str fails { CorpusError } {
+    if !value.ends_with(".xlsx") {
+        fail CorpusError.Message("corpus entries must name lowercase .xlsx files")
+    }
+    if value.starts_with("/") || value.starts_with("\\") || value.contains(":") {
+        fail CorpusError.Message("corpus entry paths must stay below the declared root")
+    }
+    let norm: str = value.replace("\\", "/")
+    let parts = norm.split("/")
+    for seg in parts {
+        if seg == ".." || seg.is_empty() {
+            fail CorpusError.Message("corpus entry paths must stay below the declared root")
+        }
+    }
+    move norm
+}
+
+pub fn sanitize_error(raw: str, path: str) -> str {
+    let redacted: str = if path.is_empty() { raw.clone() } else { raw.replace(path, "<input>") }
+    let chars: Vec<u32> = omasheets.calc.collect_chars(redacted)
+    if chars.len() <= 512 { return move redacted }
+    let out = std.bytes.Bytes.new()
+    for i in 0..512u64 {
+        omasheets.xlsx.push_utf8_cp(mut out, chars[i])
+    }
+    out.to_str() ?? redacted
+}
+
+pub fn manifest_identifier(
+    digest: str,
+    mut identifiers: Set<str>,
+    mut digests: Set<str>,
+) -> str fails { CorpusError } {
+    if !digests.insert(digest.clone()) {
+        fail CorpusError.Message("duplicate workbook bytes require an explicit curated manifest")
+    }
+    let prefix: u64 = 16
+    while prefix <= 60 {
+        let sub: str = digest[0..prefix].clone()
+        let cand: str = "wb-$sub"
+        if identifiers.insert(cand.clone()) {
+            return move cand
+        }
+        prefix += 4
+    }
+    fail CorpusError.Message("SHA-256 prefix collision requires an explicit curated manifest")
+}
+
+priv fn ratio(num: u64, den: u64) -> Option<f64> {
+    if den > 0 { .Some(num.to_f64() / den.to_f64()) } else { .None }
+}
+
+priv fn file_sha256(path: str) -> str needs { std.sys.Fs } fails { CorpusError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => fail CorpusError.Message(std.text.show(e))
+    }
+    if st.kind != .File {
+        fail CorpusError.Message("corpus input must be a regular file")
+    }
+    if st.len > MAX_INPUT_BYTES {
+        fail CorpusError.Message("corpus input exceeds the 512 MiB limit")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_INPUT_BYTES) catch {
+        e => fail CorpusError.Message(std.text.show(e))
+    }
+    omasheets.xlsx.sha256_hex(bytes.view_of())
+}
+
+priv fn write_new_file(path: str, data: [u8]) needs { std.sys.Fs } fails { CorpusError } {
+    let exists: bool = (try std.sys.Fs.exists(path)).ok() ?? false
+    if exists {
+        fail CorpusError.Message("refusing to replace output: $path")
+    }
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail CorpusError.Message(std.text.show(e))
+            }
+        }
+    }
+    let vec: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data { vec.push(b) }
+    std.sys.Fs.write(path, vec) catch {
+        e => fail CorpusError.Message("refusing to replace output: ${std.text.show(e)}")
+    }
+}
+
+priv fn walk_xlsx(root: str, rel_dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { CorpusError } {
+    let cur: str = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = std.sys.Fs.list(cur) catch {
+        e => fail CorpusError.Message(std.text.show(e))
+    }
+    for entry in entries {
+        if entry.kind == .Symlink { continue }
+        let rel: str = if rel_dir.is_empty() { entry.name.clone() } else { "$rel_dir/${entry.name}" }
+        if entry.kind == .Dir {
+            walk_xlsx(root, rel, mut out)?
+        } else if entry.kind == .File && entry.name.ends_with(".xlsx") {
+            out.push(move rel)
+            if out.len() > MAX_CORPUS_FILES {
+                fail CorpusError.Message("corpus exceeds the $MAX_CORPUS_FILES-file limit")
+            }
+        }
+    }
+}
+
+pub fn index_command(root: str, output: str) needs { std.sys.Fs } fails { CorpusError } {
+    let st = std.sys.Fs.lstat(root) catch {
+        e => fail CorpusError.Message(std.text.show(e))
+    }
+    if st.kind != .Dir {
+        fail CorpusError.Message("corpus root must be a directory")
+    }
+    let paths: Vec<str> = []
+    walk_xlsx(root, "", mut paths)?
+    paths.sort()
+    if paths.len() == 0 {
+        fail CorpusError.Message("corpus root contains no .xlsx files")
+    }
+    let identifiers: Set<str> = Set.new()
+    let digests: Set<str> = Set.new()
+    let payload = std.bytes.Bytes.new()
+    for rel in paths {
+        let full: str = std.path.join(root, rel)
+        let digest: str = file_sha256(full)?
+        let id: str = manifest_identifier(digest, mut identifiers, mut digests)?
+        let entry = ManifestEntry { id: move id, path: rel.clone(), sha256: move digest }
+        payload.push_str(std.json.encode(entry))
+        payload.push_byte('\n')
+    }
+    if payload.len() > MAX_MANIFEST_BYTES {
+        fail CorpusError.Message("generated manifest exceeds the 1 MiB limit")
+    }
+    write_new_file(output, payload.view_of())?
+}
+
+pub fn read_manifest(path: str) -> Vec<ManifestEntry> needs { std.sys.Fs } fails { CorpusError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => fail CorpusError.Message(std.text.show(e))
+    }
+    if st.kind != .File || st.len > MAX_MANIFEST_BYTES {
+        fail CorpusError.Message("manifest must be a regular file no larger than 1 MiB")
+    }
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail CorpusError.Message("could not read manifest")
+        std.Malformed { .. } => fail CorpusError.Message("manifest is not valid UTF-8")
+    }
+    let entries: Vec<ManifestEntry> = []
+    let ids: Set<str> = Set.new()
+    let paths: Set<str> = Set.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        if line.is_empty() { continue }
+        if entries.len() >= MAX_CORPUS_FILES {
+            fail CorpusError.Message("manifest exceeds the $MAX_CORPUS_FILES-file limit")
+        }
+        let line_no: u64 = i + 1
+        let entry: ManifestEntry = std.json.decode<ManifestEntry>(line) catch {
+            e => fail CorpusError.Message("invalid manifest line $line_no: ${e.format()}")
+        }
+        if !valid_id(entry.id) || !valid_sha256(entry.sha256) {
+            fail CorpusError.Message("invalid manifest line $line_no")
+        }
+        let _ = validate_relative_xlsx(entry.path)?
+        if !ids.insert(entry.id.clone()) || !paths.insert(entry.path.clone()) {
+            fail CorpusError.Message("manifest IDs and paths must be unique")
+        }
+        entries.push(move entry)
+    }
+    if entries.len() == 0 {
+        fail CorpusError.Message("manifest contains no workbooks")
+    }
+    move entries
+}
+
+pub fn resolve_entry(root: str, entry: ManifestEntry) -> str needs { std.sys.Fs } fails { CorpusError } {
+    let rel: str = validate_relative_xlsx(entry.path)?
+    let cur: str = root.clone()
+    for seg in rel.split("/") {
+        cur = std.path.join(cur, seg)
+        let st = std.sys.Fs.lstat(cur) catch {
+            _ => fail CorpusError.Message("corpus input is unavailable")
+        }
+        if st.kind == .Symlink {
+            fail CorpusError.Message("corpus inputs cannot traverse symbolic links")
+        }
+    }
+    let observed: str = file_sha256(cur) catch {
+        _ => fail CorpusError.Message("corpus input could not be hashed")
+    }
+    if !omasheets.calc.eq_ascii_ci(observed, entry.sha256) {
+        fail CorpusError.Message("corpus input does not match its manifest SHA-256")
+    }
+    move cur
+}
+
+// --- Probe commands ---
+
+pub fn owned_probe(path: str) -> OwnedProbe needs { std.sys.Clock, std.sys.Fs } fails { CorpusError } {
+    let t0: u64 = std.sys.Clock.now()
+    let imported = import_xlsx_file(path, omasheets.xlsx.ImportLimits.default()) catch {
+        e => fail CorpusError.Message(e.message())
+    }
+    let t1: u64 = std.sys.Clock.now()
+    let elapsed_ms: f64 = if t1 >= t0 { (t1 - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+    OwnedProbe {
+        schema: 1
+        report: imported.report()
+        timing_ms: elapsed_ms
+        peak_rss_bytes: .None
+    }
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let line: str = "$s\n"
+    if (try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(line).view_of())) is .Err(_) {}
+}
+
+pub fn owned_probe_command(path: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    match (try owned_probe(path)) {
+        .Ok(probe) => {
+            write_stdout_line(std.json.encode(probe))
+            true
+        }
+        .Err(e) => {
+            let f = ProbeFailure { schema: 1, error: sanitize_error(e.text(), path) }
+            write_stdout_line(std.json.encode(f))
+            false
+        }
+    }
+}
+
+pub fn probe_disabled_command(path: str) -> bool needs { std.sys.Stdio } {
+    let f = ProbeFailure {
+        schema: 1
+        error: sanitize_error("the Formualizer probe is disabled in this build", path)
+    }
+    write_stdout_line(std.json.encode(f))
+    false
+}
+
+// --- Owned summary accumulation ---
+
+priv fn bump_map_u64(mut m: Map<str, u64>, k: str, delta: u64) {
+    let prev: u64 = m.lookup(k) ?? 0
+    m.insert(k.clone(), prev + delta)
+}
+
+pub fn accumulate_owned(mut summary: OwnedSummary, owned: OwnedProbe) {
+    let rep = owned.report
+    summary.opened += 1
+    summary.formula_cells_observed += rep.formula_cells_observed
+    summary.formula_cells_loaded += rep.formula_cells_loaded
+    summary.formula_cells_compared += rep.formula_cells_compared
+    summary.stored_values_matched += rep.stored_values_matched
+    summary.stored_values_mismatched += rep.stored_values_mismatched
+    summary.unsupported_formulas += rep.unsupported_formulas
+    rep.unsupported_functions.for_each { name, cells =>
+        if summary.unsupported_functions.len() < omasheets.xlsx.MAX_REPORTED_FUNCTIONS
+            || summary.unsupported_functions.contains(name)
+        {
+            let prev = summary.unsupported_functions.lookup(name) ?? FunctionMiss { formula_cells: 0, workbooks: 0 }
+            summary.unsupported_functions.insert(
+                name.clone(),
+                FunctionMiss { formula_cells: prev.formula_cells + cells, workbooks: prev.workbooks + 1 },
+            )
+        }
+    }
+    rep.unsupported_reasons.for_each { r, c => bump_map_u64(mut summary.unsupported_reasons, r, c) }
+    rep.syntax_failure_tokens.for_each { t, c => bump_map_u64(mut summary.syntax_failure_tokens, t, c) }
+    rep.reference_failure_kinds.for_each { k, c => bump_map_u64(mut summary.reference_failure_kinds, k, c) }
+    rep.mismatch_value_kinds.for_each { k, c => bump_map_u64(mut summary.mismatch_value_kinds, k, c) }
+    if rep.skipped_sheets.len() > 0 {
+        summary.workbooks_with_skipped_sheets += 1
+        summary.skipped_sheets += rep.skipped_sheets.len()
+    }
+    if owned.peak_rss_bytes is .Some(rss) {
+        let cur: u64 = summary.peak_rss_bytes_max ?? 0
+        if rss > cur { summary.peak_rss_bytes_max = .Some(rss) }
+    }
+}
+
+pub fn finish_owned(mut summary: OwnedSummary) {
+    if summary.opened == 0 { return }
+    summary.formula_parse_rate = ratio(summary.formula_cells_loaded, summary.formula_cells_observed)
+    summary.comparison_coverage = ratio(summary.formula_cells_compared, summary.formula_cells_observed)
+    summary.stored_value_match_rate = ratio(summary.stored_values_matched, summary.formula_cells_compared)
+}
+
+// --- Subprocess runner for bounded scoring & Rust comparison ---
+
+priv fn run_child(
+    program: str,
+    args: Vec<str>,
+    timeout_secs: u64,
+) -> std.sys.BytesOutput needs { std.sys.Process } fails { CorpusError } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: args.clone()
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: timeout_secs * 1_000_000_000
+    }
+    std.sys.run_bytes(cmd, MAX_PROBE_STDOUT) catch {
+        e => fail CorpusError.Message(std.text.show(e))
+    }
+}
+
+priv fn child_ok(out: std.sys.BytesOutput) -> bool {
+    out.spawn is .None && !out.timed_out && !out.truncated && out.status == .Code { code: 0 }
+}
+
+priv fn child_error_text(out: std.sys.BytesOutput) -> str {
+    if out.spawn is .Some(e) { return std.text.show(e) }
+    if out.timed_out { return "probe timed out and was terminated" }
+    if out.truncated { return "probe output exceeded its bound" }
+    if (try std.json.decode_bytes<ProbeFailure>(out.stdout.view_of())) is .Ok(pf) {
+        return pf.error
+    }
+    if (try std.text.from_utf8(out.stderr)) is .Ok(es) {
+        let t: str = es.trim()
+        if !t.is_empty() { return sanitize_error(t, "") }
+    }
+    match out.status {
+        .Code { code } => "probe exited with code $code"
+        .Signal { number } => "probe terminated by signal $number"
+        .Unknown => "probe exited with unknown status"
+    }
+}
+
+// --- score, verify, and compare commands ---
+
+pub fn score_command(
+    manifest: str,
+    root: str,
+    output: str,
+    timeout_secs: u64,
+    require_all: bool,
+) -> bool needs { std.sys.Fs, std.sys.Process } fails { CorpusError } {
+    let entries = read_manifest(manifest)?
+    let st = std.sys.Fs.lstat(root) catch {
+        e => fail CorpusError.Message(std.text.show(e))
+    }
+    if st.kind != .Dir {
+        fail CorpusError.Message("corpus root must be a directory")
+    }
+    let self_bin: str = std.sys.Process.self_path() catch {
+        e => fail CorpusError.Message(std.text.show(e))
+    }
+    let reports: Vec<ScoreEntry> = Vec.with_capacity(entries.len())
+    let owned_summary = OwnedSummary.empty()
+    for entry in entries {
+        let sha: str = omasheets.calc.ascii_lower(entry.sha256)
+        let cand_res = try resolve_entry(root, entry)
+        let owned_status: str = "failed"
+        let owned_opt: Option<OwnedProbe> = .None
+        let owned_err: Option<str> = .None
+        match cand_res {
+            .Ok(path) => {
+                let child = run_child(self_bin, ["probe-owned", path.clone()], timeout_secs)?
+                let still_ok: bool = (try resolve_entry(root, entry)).is_ok()
+                if !still_ok {
+                    owned_summary.failed += 1
+                    owned_err = .Some("corpus input changed while it was being scored")
+                } else if child_ok(child) {
+                    match (try std.json.decode_bytes<OwnedProbe>(child.stdout.view_of())) {
+                        .Ok(op) => {
+                            accumulate_owned(mut owned_summary, op)
+                            owned_status = "ok"
+                            owned_opt = .Some(move op)
+                        }
+                        .Err(_) => {
+                            owned_summary.failed += 1
+                            owned_err = .Some("owned probe returned invalid bounded JSON")
+                        }
+                    }
+                } else {
+                    owned_summary.failed += 1
+                    if child.timed_out {
+                        owned_summary.timed_out += 1
+                        owned_status = "timed_out"
+                    }
+                    owned_err = .Some(child_error_text(child))
+                }
+            }
+            .Err(e) => {
+                owned_summary.failed += 1
+                owned_err = .Some(sanitize_error(e.text(), ""))
+            }
+        }
+        reports.push(ScoreEntry {
+            id: entry.id.clone()
+            sha256: move sha
+            status: "failed"
+            probe: .None
+            error: .Some("the Formualizer probe is disabled in this build")
+            owned_status: move owned_status
+            owned: move owned_opt
+            owned_error: move owned_err
+        })
+    }
+    let files: u64 = reports.len()
+    owned_summary.files = files
+    finish_owned(mut owned_summary)
+    let owned_failed: u64 = owned_summary.failed
+    let report = CorpusScoreReport {
+        schema: 2
+        engine: "disabled"
+        owned_engine: omasheets.xlsx.ENGINE_NAME
+        stored_value_comparison: "owned-m0"
+        summary: ScoreSummary {
+            files
+            succeeded: 0
+            failed: files
+            timed_out: 0
+            value_cells_observed: .None
+            formula_cells_observed: .None
+            formula_cells_loaded: .None
+            formula_parse_rate: .None
+            peak_rss_bytes_max: .None
+        }
+        owned_summary: move owned_summary
+        entries: move reports
+    }
+    let raw_json: str = std.json.encode(report)
+    let pretty: str = (try std.json.format_pretty(raw_json)).ok() ?? raw_json
+    let final_text: str = "$pretty\n"
+    write_new_file(output, std.bytes.of_str(final_text).view_of())?
+    !require_all || owned_failed == 0
+}
+
+pub fn verify_command(manifest: str, root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { CorpusError } {
+    let entries = read_manifest(manifest)?
+    let st = std.sys.Fs.lstat(root) catch {
+        e => fail CorpusError.Message(std.text.show(e))
+    }
+    if st.kind != .Dir {
+        fail CorpusError.Message("corpus root must be a directory")
+    }
+    let verified: u64 = 0
+    let failed: u64 = 0
+    let out_entries: Vec<VerifyEntry> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        match (try resolve_entry(root, entry)) {
+            .Ok(_) => {
+                verified += 1
+                out_entries.push(VerifyEntry { id: entry.id.clone(), status: "ok", error: .None })
+            }
+            .Err(e) => {
+                failed += 1
+                out_entries.push(VerifyEntry { id: entry.id.clone(), status: "failed", error: .Some(e.text()) })
+            }
+        }
+    }
+    let report = VerifyReport { schema: 1, files: entries.len(), verified, failed, entries: move out_entries }
+    let raw: str = std.json.encode(report)
+    let pretty: str = (try std.json.format_pretty(raw)).ok() ?? raw
+    write_stdout_line(pretty)
+    failed == 0
+}
+
+/// Compares calculated output parity between Blood and Rust `ScoreReport`s.
+/// Byte-for-byte JSON or serialization parity is NOT required; calculation metrics must match.
+pub fn diff_score_reports(blood: omasheets.xlsx.ScoreReport, rust: omasheets.xlsx.ScoreReport) -> Vec<str> {
+    let diffs: Vec<str> = []
+    if blood.date_system != rust.date_system {
+        diffs.push("date_system: blood=${blood.date_system} rust=${rust.date_system}")
+    }
+    if blood.sheets != rust.sheets {
+        diffs.push("sheets: blood=${blood.sheets} rust=${rust.sheets}")
+    }
+    if blood.formula_cells_observed != rust.formula_cells_observed {
+        diffs.push("formula_cells_observed: blood=${blood.formula_cells_observed} rust=${rust.formula_cells_observed}")
+    }
+    if blood.formula_cells_loaded != rust.formula_cells_loaded {
+        diffs.push("formula_cells_loaded: blood=${blood.formula_cells_loaded} rust=${rust.formula_cells_loaded}")
+    }
+    if blood.formula_cells_compared != rust.formula_cells_compared {
+        diffs.push("formula_cells_compared: blood=${blood.formula_cells_compared} rust=${rust.formula_cells_compared}")
+    }
+    if blood.stored_values_matched != rust.stored_values_matched {
+        diffs.push("stored_values_matched: blood=${blood.stored_values_matched} rust=${rust.stored_values_matched}")
+    }
+    if blood.stored_values_mismatched != rust.stored_values_mismatched {
+        diffs.push("stored_values_mismatched: blood=${blood.stored_values_mismatched} rust=${rust.stored_values_mismatched}")
+    }
+    if blood.unsupported_formulas != rust.unsupported_formulas {
+        diffs.push("unsupported_formulas: blood=${blood.unsupported_formulas} rust=${rust.unsupported_formulas}")
+    }
+    if blood.skipped_sheets != rust.skipped_sheets {
+        diffs.push("skipped_sheets differed")
+    }
+    move diffs
+}
+
+pub struct CompareConfig {
+    pub manifest: str
+    pub root: str
+    pub output: str
+    pub rust_score_bin: str
+    pub timeout_secs: u64
+}
+
+pub fn compare_command(cfg: CompareConfig) -> bool needs { std.sys.Fs, std.sys.Process } fails { CorpusError } {
+    let manifest: str = cfg.manifest
+    let root: str = cfg.root
+    let output: str = cfg.output
+    let rust_score_bin: str = cfg.rust_score_bin
+    let timeout_secs: u64 = cfg.timeout_secs
+    let entries = read_manifest(manifest)?
+    let st = std.sys.Fs.lstat(root) catch {
+        e => fail CorpusError.Message(std.text.show(e))
+    }
+    if st.kind != .Dir {
+        fail CorpusError.Message("corpus root must be a directory")
+    }
+    let matched: u64 = 0
+    let differed: u64 = 0
+    let out_entries: Vec<CompareEntry> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let cand_res = try resolve_entry(root, entry)
+        match cand_res {
+            .Err(e) => {
+                differed += 1
+                out_entries.push(CompareEntry {
+                    id: entry.id.clone()
+                    path: entry.path.clone()
+                    parity_ok: false
+                    differences: []
+                    blood_report: .None
+                    rust_report: .None
+                    error: .Some(e.text())
+                })
+            }
+            .Ok(path) => {
+                let blood_res = try import_xlsx_file(path, omasheets.xlsx.ImportLimits.default())
+                let rust_child = run_child(rust_score_bin, [path.clone()], timeout_secs)?
+                let rust_res: Result<omasheets.xlsx.ScoreReport, str> = if child_ok(rust_child) {
+                    match (try std.json.decode_bytes<omasheets.xlsx.ScoreReport>(rust_child.stdout.view_of())) {
+                        .Ok(rr) => .Ok(move rr)
+                        .Err(e) => .Err("rust oracle returned invalid JSON: ${e.format()}")
+                    }
+                } else {
+                    .Err("rust oracle failed: ${child_error_text(rust_child)}")
+                }
+                match move blood_res {
+                    .Ok(b_imp) => {
+                        let b_rep = b_imp.report()
+                        match move rust_res {
+                            .Ok(r_rep) => {
+                                let diffs = diff_score_reports(b_rep, r_rep)
+                                let ok: bool = diffs.len() == 0
+                                if ok { matched += 1 } else { differed += 1 }
+                                out_entries.push(CompareEntry {
+                                    id: entry.id.clone()
+                                    path: entry.path.clone()
+                                    parity_ok: ok
+                                    differences: move diffs
+                                    blood_report: .Some(move b_rep)
+                                    rust_report: .Some(move r_rep)
+                                    error: .None
+                                })
+                            }
+                            .Err(re) => {
+                                differed += 1
+                                out_entries.push(CompareEntry {
+                                    id: entry.id.clone()
+                                    path: entry.path.clone()
+                                    parity_ok: false
+                                    differences: []
+                                    blood_report: .Some(move b_rep)
+                                    rust_report: .None
+                                    error: .Some(move re)
+                                })
+                            }
+                        }
+                    }
+                    .Err(be) => {
+                        match move rust_res {
+                            .Err(_) => {
+                                // Both engines refused the workbook
+                                matched += 1
+                                out_entries.push(CompareEntry {
+                                    id: entry.id.clone()
+                                    path: entry.path.clone()
+                                    parity_ok: true
+                                    differences: []
+                                    blood_report: .None
+                                    rust_report: .None
+                                    error: .Some("both refused: ${be.message()}")
+                                })
+                            }
+                            .Ok(r_rep) => {
+                                differed += 1
+                                out_entries.push(CompareEntry {
+                                    id: entry.id.clone()
+                                    path: entry.path.clone()
+                                    parity_ok: false
+                                    differences: ["blood failed while rust succeeded"]
+                                    blood_report: .None
+                                    rust_report: .Some(move r_rep)
+                                    error: .Some(be.message())
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let report = CompareReport {
+        schema: 1
+        files: entries.len()
+        matched
+        differed
+        entries: move out_entries
+    }
+    let raw: str = std.json.encode(report)
+    let pretty: str = (try std.json.format_pretty(raw)).ok() ?? raw
+    let final_text: str = "$pretty\n"
+    write_new_file(output, std.bytes.of_str(final_text).view_of())?
+    differed == 0
+}
+
+// --- CLI option parsing & entrypoints ---
+
+pub fn parse_score_options(args: [str]) -> (u64, bool) fails { CorpusError } {
+    let timeout: u64 = DEFAULT_TIMEOUT_SECONDS
+    let require_all: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--require-all" {
+            require_all = true
+            i += 1
+        } else if a == "--timeout-seconds" {
+            if i + 1 >= args.len() { fail CorpusError.Usage(usage()) }
+            let t: u64 = omasheets.xlsx.opt_parse_u64(args[i + 1]) ?? fail CorpusError.Message("invalid timeout")
+            if t < 1 || t > MAX_TIMEOUT_SECONDS {
+                fail CorpusError.Message("timeout must be between 1 and $MAX_TIMEOUT_SECONDS seconds")
+            }
+            timeout = t
+            i += 2
+        } else {
+            fail CorpusError.Usage(usage())
+        }
+    }
+    (timeout, require_all)
+}
+
+pub fn run_corpus_cli(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("omasheets-corpus: ${usage()}")
+        return 1
+    }
+    let cmd = args[0]
+    let res: Result<bool, CorpusError> = try {
+        if cmd == "index" && args.len() == 3 {
+            index_command(args[1], args[2])?
+            true
+        } else if cmd == "probe" && args.len() == 2 {
+            probe_disabled_command(args[1])
+        } else if cmd == "probe-owned" && args.len() == 2 {
+            owned_probe_command(args[1])
+        } else if cmd == "verify" && args.len() == 3 {
+            verify_command(args[1], args[2])?
+        } else if cmd == "score" && args.len() >= 4 {
+            let tail: Vec<str> = []
+            for k in 4..args.len() { tail.push(args[k].clone()) }
+            let opts = parse_score_options(tail.view_of())?
+            score_command(args[1], args[2], args[3], opts.0, opts.1)?
+        } else if cmd == "compare" && args.len() >= 6 {
+            let rust_bin: Option<str> = .None
+            let timeout: u64 = DEFAULT_TIMEOUT_SECONDS
+            let i: u64 = 4
+            while i < args.len() {
+                if args[i] == "--rust-score-bin" && i + 1 < args.len() {
+                    rust_bin = .Some(args[i + 1].clone())
+                    i += 2
+                } else if args[i] == "--timeout-seconds" && i + 1 < args.len() {
+                    let t: u64 = omasheets.xlsx.opt_parse_u64(args[i + 1]) ?? fail CorpusError.Message("invalid timeout")
+                    if t < 1 || t > MAX_TIMEOUT_SECONDS {
+                        fail CorpusError.Message("timeout must be between 1 and $MAX_TIMEOUT_SECONDS seconds")
+                    }
+                    timeout = t
+                    i += 2
+                } else {
+                    fail CorpusError.Usage(usage())
+                }
+            }
+            let .Some(rb) = move rust_bin else { fail CorpusError.Usage(usage()) }
+            compare_command(CompareConfig {
+                manifest: args[1].clone()
+                root: args[2].clone()
+                output: args[3].clone()
+                rust_score_bin: move rb
+                timeout_secs: timeout
+            })?
+        } else {
+            fail CorpusError.Usage(usage())
+        }
+    }
+    match res {
+        .Ok(true) => 0
+        .Ok(false) => 2
+        .Err(e) => {
+            std.sys.Stdio.eprintln("omasheets-corpus: ${e.text()}")
+            1
+        }
+    }
+}
+
+pub fn run_score_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("omasheets-xlsx-score: usage: omasheets-xlsx-score INPUT.xlsx")
+        return 1
+    }
+    match (try import_xlsx_file(args[0], omasheets.xlsx.ImportLimits.default())) {
+        .Ok(imp) => {
+            let raw: str = std.json.encode(imp.report())
+            let pretty: str = (try std.json.format_pretty(raw)).ok() ?? raw
+            write_stdout_line(pretty)
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("omasheets-xlsx-score: ${e.message()}")
+            1
+        }
+    }
+}
+
+/// Standalone `omasheets-corpus` binary entrypoint.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    run_corpus_cli(args.view_of())
+}

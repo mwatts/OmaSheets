@@ -1,0 +1,466 @@
+/// Top-level OmaSheets CLI (`omasheets`), porting `src/omasheets/cli.py` to Blood
+/// and intentionally excluding `mcp.py`.
+namespace omasheets.cli
+
+pub const VERSION: str = "0.1.0-blood"
+
+pub const CLI_USAGE: str = "usage: omasheets <command> [args...]\n\ncommands:\n  launch [PATH]                 Open a workbook in the standalone Blood desktop viewer (omasheets-view)\n  window PATH                   Open PATH in the desktop viewer\n  select PATH                   Select a local workbook (.omasheets or .xlsx)\n  status [--json]               Show local OmaSheets runtime status\n  doctor [--json]               Check installed OmaSheets Blood runtime components\n  score INPUT.xlsx              Score an .xlsx workbook with the owned calculation engine\n  bench [--formulas N] [--iterations N] [--fixture linear|fan_out|sparse]\n  import-xlsx SRC.xlsx OUT.omasheets [--name NAME]\n  export-csv STORE.omasheets SHEET OUT.csv [--branch NAME]\n  export-xlsx STORE.omasheets OUT.xlsx [--branch NAME]\n  store <replay|check|branch|diff|merge> ...\n  service <serve|call> ...\n  corpus <index|verify|score|compare> ...\n  --version"
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorCheck {
+    pub name: str
+    pub ok: bool
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorReport {
+    pub version: str
+    pub ready: bool
+    pub checks: Vec<DoctorCheck>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SelectionRecord {
+    pub path: str
+    pub kind: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StatusReport {
+    pub version: str
+    pub runtime_dir: str
+    pub service_socket_present: bool
+    pub selected: Option<SelectionRecord>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BenchReport {
+    pub schema: u8
+    pub fixture: str
+    pub formulas: u64
+    pub iterations: u64
+    pub cells_evaluated_per_edit: u64
+    pub build_ns: u64
+    pub edit_recalc_p50_ns: u64
+    pub edit_recalc_p95_ns: u64
+    pub edit_recalc_max_ns: u64
+    pub last_value: f64
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let line: str = "$s\n"
+    if (try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(line).view_of())) is .Err(_) {}
+}
+
+priv fn runtime_dir() -> str needs { std.sys.Env } {
+    let base: str = std.sys.Env.var("XDG_RUNTIME_DIR")
+        ?? std.sys.Env.var("TMPDIR")
+        ?? "/tmp"
+    std.path.join(base, "omasheets")
+}
+
+priv fn sibling_binary(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let self_p: str = (try std.sys.Process.self_path()).ok() ?? return .None
+    let dir: str = (try std.path.parent(self_p)).ok() ?? return .None
+    let cand: str = std.path.join(dir, name)
+    let exists: bool = (try std.sys.Fs.exists(cand)).ok() ?? false
+    if exists { .Some(move cand) } else { .None }
+}
+
+pub fn run_doctor() -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let checks: Vec<DoctorCheck> = []
+    let self_p: str = (try std.sys.Process.self_path()).ok() ?? "omasheets"
+    checks.push(DoctorCheck { name: "omasheets", ok: true, detail: self_p })
+
+    let view_opt = sibling_binary("omasheets-view")
+    checks.push(DoctorCheck {
+        name: "omasheets-view"
+        ok: view_opt.is_some()
+        detail: view_opt ?? "not found beside omasheets binary"
+    })
+    let svc_opt = sibling_binary("omasheets-service")
+    checks.push(DoctorCheck {
+        name: "omasheets-service"
+        ok: svc_opt.is_some()
+        detail: svc_opt ?? "not found beside omasheets binary"
+    })
+    let corpus_opt = sibling_binary("omasheets-corpus")
+    checks.push(DoctorCheck {
+        name: "omasheets-corpus"
+        ok: corpus_opt.is_some()
+        detail: corpus_opt ?? "not found beside omasheets binary"
+    })
+    let rt: str = runtime_dir()
+    checks.push(DoctorCheck { name: "runtime_dir", ok: !rt.is_empty(), detail: rt })
+    DoctorReport {
+        version: VERSION
+        ready: true
+        checks: move checks
+    }
+}
+
+priv fn run_select(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let exists: bool = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists {
+        std.sys.Stdio.eprintln("omasheets: file not found: $path")
+        return 1
+    }
+    let kind: str = if path.ends_with(".omasheets") {
+        "native"
+    } else if path.ends_with(".xlsx") || path.ends_with(".XLSX") {
+        "xlsx"
+    } else {
+        std.sys.Stdio.eprintln("omasheets: expected a .omasheets or .xlsx file: $path")
+        return 1
+    }
+    let rt: str = runtime_dir()
+    if (try std.sys.Fs.make_dir_all(rt)) is .Err(e) {
+        std.sys.Stdio.eprintln("omasheets: could not create runtime dir: ${std.text.show(e)}")
+        return 1
+    }
+    let rec = SelectionRecord { path: path.clone(), kind }
+    let json_text: str = std.json.encode(rec)
+    let sel_path: str = std.path.join(rt, "selection.json")
+    let w_res = try std.sys.Fs.write(sel_path, std.bytes.of_str(json_text))
+    if w_res.is_err() {
+        std.sys.Stdio.eprintln("omasheets: could not write selection state")
+        return 1
+    }
+    let pretty: str = (try std.json.format_pretty(json_text)).ok() ?? json_text
+    write_line(pretty)
+    0
+}
+
+priv fn run_status(as_json: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let rt: str = runtime_dir()
+    let sock: str = std.path.join(rt, "native.sock")
+    let sock_present: bool = (try std.sys.Fs.exists(sock)).ok() ?? false
+    let sel_path: str = std.path.join(rt, "selection.json")
+    let text_opt: Option<str> = try std.sys.Fs.read_text(sel_path)
+    let selected: Option<SelectionRecord> = match move text_opt {
+        .Some(text) => (try std.json.decode<SelectionRecord>(text)).ok()
+        .None => .None
+    }
+    let rep = StatusReport {
+        version: VERSION
+        runtime_dir: rt
+        service_socket_present: sock_present
+        selected: move selected
+    }
+    if as_json {
+        let raw = std.json.encode(rep)
+        let pretty = (try std.json.format_pretty(raw)).ok() ?? raw
+        write_line(pretty)
+    } else {
+        write_line("version: ${rep.version}")
+        write_line("runtime_dir: ${rep.runtime_dir}")
+        let sp: str = if rep.service_socket_present { "running" } else { "stopped" }
+        write_line("service: $sp")
+        match rep.selected {
+            .Some(s) => write_line("selected: ${s.path} (${s.kind})")
+            .None => write_line("selected: none")
+        }
+    }
+    0
+}
+
+priv fn run_launch(path_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(view_bin) = sibling_binary("omasheets-view") else {
+        std.sys.Stdio.eprintln("omasheets: omasheets-view binary not found beside omasheets")
+        return 1
+    }
+    let cmd_args: Vec<str> = []
+    if path_opt is .Some(p) { cmd_args.push(p.clone()) }
+    let cmd = std.sys.Command {
+        program: view_bin
+        args: move cmd_args
+        cwd: ""
+        env: .None
+        stdout: .Inherit
+        stderr: .Inherit
+        timeout_ns: 0
+    }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => match out.status {
+            .Code { code } => code
+            _ => 1
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("omasheets: failed to launch omasheets-view: ${std.text.show(e)}")
+            1
+        }
+    }
+}
+
+priv fn percentile_ns(sorted: [u64], pct: u64) -> u64 {
+    if sorted.len() == 0 { return 0 }
+    let idx: u64 = (sorted.len() * pct + 99) / 100
+    let clamped: u64 = if idx == 0 { 0 } else if idx > sorted.len() { sorted.len() - 1 } else { idx - 1 }
+    sorted[clamped]
+}
+
+pub fn run_bench(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let formulas: u64 = 1_000
+    let iterations: u64 = 10
+    let fixture: str = "linear"
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--formulas" && i + 1 < args.len() {
+            formulas = omasheets.xlsx.opt_parse_u64(args[i + 1]) ?? 0
+            i += 2
+        } else if args[i] == "--iterations" && i + 1 < args.len() {
+            iterations = omasheets.xlsx.opt_parse_u64(args[i + 1]) ?? 0
+            i += 2
+        } else if args[i] == "--fixture" && i + 1 < args.len() {
+            fixture = args[i + 1].clone()
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("usage: omasheets bench [--formulas N] [--iterations N] [--fixture linear|fan_out|sparse]")
+            return 1
+        }
+    }
+    if formulas == 0 || formulas > 1_000_000 || iterations == 0 || iterations > 10_000 {
+        std.sys.Stdio.eprintln("omasheets bench: invalid --formulas or --iterations")
+        return 1
+    }
+    let fix_name: str = if fixture == "linear" {
+        "linear_dirty_closure"
+    } else if fixture == "fan_out" {
+        "fan_out_dirty_closure"
+    } else if fixture == "sparse" {
+        if formulas < 1_000 {
+            std.sys.Stdio.eprintln("omasheets bench: --fixture sparse needs at least 1000 formulas")
+            return 1
+        }
+        "sparse_chain_edit"
+    } else {
+        std.sys.Stdio.eprintln("omasheets bench: unknown fixture $fixture")
+        return 1
+    }
+
+    let wb = omasheets.calc.Workbook.new()
+    let t0: u64 = std.sys.Clock.now()
+    let root = omasheets.calc.CellId.new(0, 0, 0)
+    let edited = root
+    let probe = omasheets.calc.CellId.new(0, formulas.to_u32(), 0)
+    wb.begin_bulk()
+    if fixture == "linear" {
+        let _ = wb.set_number(root, 1.0)
+        for row in 1u64..=formulas {
+            if (try wb.set_formula(omasheets.calc.CellId.new(0, row.to_u32(), 0), "=A$row + 1")) is .Err(e) {
+                std.sys.Stdio.eprintln("omasheets: bench formula error: ${e.message()}")
+                return 1
+            }
+        }
+    } else if fixture == "fan_out" {
+        let _ = wb.set_number(root, 1.0)
+        for row in 1u64..=formulas {
+            if (try wb.set_formula(omasheets.calc.CellId.new(0, row.to_u32(), 0), "=A1 + 1")) is .Err(e) {
+                std.sys.Stdio.eprintln("omasheets: bench formula error: ${e.message()}")
+                return 1
+            }
+        }
+    } else {
+        let chains: u64 = formulas / 1_000
+        for ch in 0..chains {
+            let base: u64 = ch * 1_000
+            let _ = wb.set_number(omasheets.calc.CellId.new(0, base.to_u32(), 0), 1.0)
+            for off in 1u64..1_000 {
+                let r: u64 = base + off
+                if (try wb.set_formula(omasheets.calc.CellId.new(0, r.to_u32(), 0), "=A$r + 1")) is .Err(e) {
+                    std.sys.Stdio.eprintln("omasheets: bench formula error: ${e.message()}")
+                    return 1
+                }
+            }
+        }
+        let ed_row: u64 = (chains / 2) * 1_000
+        edited = omasheets.calc.CellId.new(0, ed_row.to_u32(), 0)
+        probe = omasheets.calc.CellId.new(0, (ed_row + 999).to_u32(), 0)
+    }
+    let _ = wb.end_bulk()
+    let build_ns: u64 = std.sys.Clock.now() - t0
+
+    let samples: Vec<u64> = Vec.with_capacity(iterations)
+    let eval_count: u64 = 0
+    for it in 0..iterations {
+        let s0: u64 = std.sys.Clock.now()
+        let rep = wb.set_number(edited, (it + 2).to_f64())
+        let dt: u64 = std.sys.Clock.now() - s0
+        samples.push(dt)
+        eval_count = rep.evaluated_cells
+    }
+    samples.sort()
+    let last_val: f64 = match wb.value(probe) {
+        .Number(n) => n
+        _ => 0.0
+    }
+    let report = BenchReport {
+        schema: 1
+        fixture: move fix_name
+        formulas
+        iterations
+        cells_evaluated_per_edit: eval_count
+        build_ns
+        edit_recalc_p50_ns: percentile_ns(samples.view_of(), 50)
+        edit_recalc_p95_ns: percentile_ns(samples.view_of(), 95)
+        edit_recalc_max_ns: samples[samples.len() - 1]
+        last_value: last_val
+    }
+    let raw = std.json.encode(report)
+    let pretty = (try std.json.format_pretty(raw)).ok() ?? raw
+    write_line(pretty)
+    0
+}
+
+priv fn tail_args(args: [str], from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if from < args.len() {
+        for i in from..args.len() { out.push(args[i].clone()) }
+    }
+    move out
+}
+
+pub fn run_cli(
+    args: [str],
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix, omasheets.store.EventStoreBackend } {
+    if args.len() == 0 {
+        return run_launch(.None)
+    }
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "version" {
+        write_line("omasheets $VERSION")
+        return 0
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        write_line(CLI_USAGE)
+        return 0
+    }
+    if cmd == "mcp" {
+        std.sys.Stdio.eprintln("omasheets: MCP server is excluded from the Blood CLI build")
+        return 2
+    }
+    if cmd == "launch" {
+        let p: Option<str> = if args.len() >= 2 { .Some(args[1].clone()) } else { .None }
+        return run_launch(p)
+    }
+    if cmd == "window" {
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: omasheets window PATH")
+            return 1
+        }
+        return run_launch(.Some(args[1].clone()))
+    }
+    if cmd == "select" {
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: omasheets select PATH")
+            return 1
+        }
+        return run_select(args[1])
+    }
+    if cmd == "status" {
+        let as_json: bool = args.len() >= 2 && args[1] == "--json"
+        return run_status(as_json)
+    }
+    if cmd == "doctor" {
+        let as_json: bool = args.len() >= 2 && args[1] == "--json"
+        let rep = run_doctor()
+        if as_json {
+            let raw = std.json.encode(rep)
+            let pretty = (try std.json.format_pretty(raw)).ok() ?? raw
+            write_line(pretty)
+        } else {
+            for ch in rep.checks {
+                let mark: str = if ch.ok { "ok     " } else { "missing" }
+                write_line("$mark ${ch.name}: ${ch.detail}")
+            }
+            write_line(if rep.ready { "ready" } else { "not ready" })
+        }
+        return if rep.ready { 0 } else { 1 }
+    }
+    if cmd == "score" {
+        let sub = tail_args(args, 1)
+        return omasheets.corpus.run_score_cli(sub.view_of())
+    }
+    if cmd == "bench" {
+        let sub = tail_args(args, 1)
+        return run_bench(sub.view_of())
+    }
+    if cmd == "store" {
+        let sub = tail_args(args, 1)
+        return omasheets.store.run_store_cli(sub.view_of())
+    }
+    if cmd == "service" {
+        let sub = tail_args(args, 1)
+        return omasheets.service.run_service_cli(sub.view_of())
+    }
+    if cmd == "corpus" {
+        let sub = tail_args(args, 1)
+        return omasheets.corpus.run_corpus_cli(sub.view_of())
+    }
+    if cmd == "import-xlsx" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: omasheets import-xlsx SOURCE.xlsx OUTPUT.omasheets [--name NAME]")
+            return 1
+        }
+        let name_opt: Option<str> = if args.len() >= 5 && args[3] == "--name" { .Some(args[4].clone()) } else { .None }
+        let svc = omasheets.service.Service.new()
+        let actor = omasheets.core.Actor.new(.Import, "omasheets-cli")
+        let res = try svc.handle(.ImportXlsx { source: args[1].clone(), output: args[2].clone(), actor, name: name_opt })
+        svc.close_all()
+        return match res {
+            .Ok(resp) => {
+                let raw = std.json.encode(resp)
+                let pretty = (try std.json.format_pretty(raw)).ok() ?? raw
+                write_line(pretty)
+                0
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("omasheets: ${e.message}"); 1 }
+        }
+    }
+    if cmd == "export-csv" {
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("usage: omasheets export-csv STORE.omasheets SHEET OUTPUT.csv [--branch NAME]")
+            return 1
+        }
+        let branch_opt: Option<str> = if args.len() >= 6 && args[4] == "--branch" { .Some(args[5].clone()) } else { .None }
+        let svc = omasheets.service.Service.new()
+        let res = try svc.handle(.ExportCsv { path: args[1].clone(), branch: branch_opt, sheet: args[2].clone(), output: args[3].clone() })
+        svc.close_all()
+        return match res {
+            .Ok(resp) => {
+                let raw = std.json.encode(resp)
+                let pretty = (try std.json.format_pretty(raw)).ok() ?? raw
+                write_line(pretty)
+                0
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("omasheets: ${e.message}"); 1 }
+        }
+    }
+    if cmd == "export-xlsx" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: omasheets export-xlsx STORE.omasheets OUTPUT.xlsx [--branch NAME]")
+            return 1
+        }
+        let branch_opt: Option<str> = if args.len() >= 5 && args[3] == "--branch" { .Some(args[4].clone()) } else { .None }
+        let svc = omasheets.service.Service.new()
+        let res = try svc.handle(.ExportXlsx { path: args[1].clone(), branch: branch_opt, output: args[2].clone() })
+        svc.close_all()
+        return match res {
+            .Ok(resp) => {
+                let raw = std.json.encode(resp)
+                let pretty = (try std.json.format_pretty(raw)).ok() ?? raw
+                write_line(pretty)
+                0
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("omasheets: ${e.message}"); 1 }
+        }
+    }
+    std.sys.Stdio.eprintln("omasheets: unknown command '$cmd'\n$CLI_USAGE")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix, omasheets.store.EventStoreBackend } {
+    let args = std.os.args()
+    run_cli(args.view_of())
+}

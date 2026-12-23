@@ -1,0 +1,685 @@
+namespace omasheets.store
+
+priv struct StoreTestFail {
+    pub msg: str
+}
+
+priv fn t_human() -> omasheets.core.Actor {
+    omasheets.core.Actor.new(.Human, "tom")
+}
+
+priv fn t_agent() -> omasheets.core.Actor {
+    omasheets.core.Actor.new(.Agent, "planner")
+}
+
+priv linear struct Setup {
+    pub store: EventStore
+    pub main: omasheets.core.BranchId
+    pub sheet: omasheets.core.SheetId
+    pub clock: i64
+}
+
+priv fn Setup.close_quiet(move s: Setup) needs { EventStoreBackend } {
+    let Setup { store, main: _, sheet: _, clock: _ } = move s
+    EventStore.close_quiet(move store)
+}
+
+priv fn Setup.close(move s: Setup) needs { EventStoreBackend } fails { StoreError } {
+    let Setup { store, main: _, sheet: _, clock: _ } = move s
+    EventStore.close(move store)?
+}
+
+priv fn consume_store_res(move r: Result<EventStore, StoreError>) -> Result<(), StoreError> needs { EventStoreBackend } {
+    match move r {
+        .Ok(st) => {
+            EventStore.close_quiet(move st)
+            .Ok(())
+        }
+        .Err(e) => .Err(move e)
+    }
+}
+
+priv fn Setup.new(path: str) -> Setup needs { EventStoreBackend } fails { StoreError, StoreTestFail } {
+    let store = EventStore.create(
+        path,
+        omasheets.core.DocumentId.from_seed("store-test"),
+        "Budget",
+        t_human(),
+        1_000,
+    )?
+    let main = store.branch_id("main") catch {
+        e => { EventStore.close_quiet(move store); fail e }
+    }
+    let ev = store.append(main, t_human(), 1_001, .AddSheet { name: "Summary" }) catch {
+        e => { EventStore.close_quiet(move store); fail e }
+    }
+    let .AddSheet { sheet, .. } = ev.operation else {
+        EventStore.close_quiet(move store)
+        fail StoreTestFail { msg: "expected AddSheet" }
+    }
+    let s = Setup { store: move store, main, sheet, clock: 1_001 }
+    let _ = s.run(main, t_human(), .AddColumns { sheet, count: 2, at: 0 }) catch {
+        e => { Setup.close_quiet(move s); fail e }
+    }
+    let _ = s.run(main, t_human(), .AddRows { sheet, count: 4, at: 0, table: .None }) catch {
+        e => { Setup.close_quiet(move s); fail e }
+    }
+    move s
+}
+
+priv fn Setup.run(
+    mut s: Setup,
+    branch: omasheets.core.BranchId,
+    actor: omasheets.core.Actor,
+    command: omasheets.core.Command,
+) -> omasheets.core.Event needs { EventStoreBackend } fails { StoreError } {
+    s.clock += 1
+    s.store.append(branch, actor, s.clock, command)?
+}
+
+priv fn Setup.set(
+    mut s: Setup,
+    branch: omasheets.core.BranchId,
+    a1: str,
+    value: f64,
+) -> omasheets.core.Event needs { EventStoreBackend } fails { StoreError } {
+    let sheet = s.sheet
+    s.run(branch, t_human(), .SetValue { sheet, a1: a1.clone(), value: .Number(value) })?
+}
+
+priv fn Setup.value(
+    mut s: Setup,
+    branch: omasheets.core.BranchId,
+    a1: str,
+) -> omasheets.core.CellValue needs { EventStoreBackend } fails { StoreError, omasheets.core.ApplyError } {
+    let doc = s.store.load_document(branch)?
+    let cell = doc.resolve_a1(s.sheet, a1)?
+    doc.value(cell)
+}
+
+test "create then open accepts format marker and check integrity passes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path: str = dir.join("format-ok.omasheets")?
+        let created_store = EventStore.create(
+            path,
+            omasheets.core.DocumentId.from_seed("format-ok"),
+            "Budget",
+            t_human(),
+            1,
+        )?
+        EventStore.close(move created_store)?
+        let opened = EventStore.open(path)?
+        defer EventStore.close_quiet(move opened)
+        assert opened.schema_version()? == SCHEMA_VERSION
+        assert opened.check_integrity()?
+    }
+}
+
+test "single batch persistence failure reloads and checkpoint failure keeps saved event" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path: str = dir.join("single-batch.omasheets")?
+        let s = Setup.new(path)?
+        defer Setup.close_quiet(move s)
+        let main = s.main
+        let before: str = s.store.load_document(main)?.digest()
+        let cmd: omasheets.core.Command = .SetValue {
+            sheet: s.sheet
+            a1: "A1"
+            value: .Number(42.0)
+        }
+        EventStoreBackend.exec_sql(
+            path,
+            "CREATE TRIGGER refuse_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )?
+        let cmds1: [omasheets.core.Command; 1] = [cmd.clone()]
+        let r1: Result<Vec<omasheets.core.Event>, StoreError> = try s.store.append_batch(main, t_human(), 2_000, cmds1)
+        assert r1.is_err()
+        assert s.store.load_document(main)?.digest() == before
+
+        EventStoreBackend.exec_sql(
+            path,
+            "DROP TRIGGER refuse_event; CREATE TRIGGER refuse_snapshot BEFORE INSERT ON snapshots BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )?
+        s.store.set_snapshot_interval(1)
+        let cmds2: [omasheets.core.Command; 1] = [cmd.clone()]
+        let events = s.store.append_batch(main, t_human(), 2_001, cmds2)?
+        s.store.evict()
+        assert s.store.load_document(main)?.head == .Some(events[0].id)
+        assert s.value(main, "A1")? == .Number(42.0)
+    }
+}
+
+test "deferred edit batch and snapshot restore preserve overlapping formula results" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path: str = dir.join("deferred-calc.omasheets")?
+        let s = Setup.new(path)?
+        defer Setup.close_quiet(move s)
+        let main = s.main
+        let sheet = s.sheet
+        let _ = s.run(main, t_human(), .AddColumns { sheet, count: 1, at: 2 })?
+        let _ = s.run(main, t_human(), .SetFormula { sheet, a1: "C1", source: "=SUM(A1:B2)" })?
+        let _ = s.run(main, t_human(), .SetFormula { sheet, a1: "C2", source: "=C1*2" })?
+        let cmds: Vec<omasheets.core.Command> = [
+            .SetValue { sheet, a1: "A1", value: .Number(1.0) },
+            .SetValue { sheet, a1: "B1", value: .Number(2.0) },
+            .SetValue { sheet, a1: "A2", value: .Number(3.0) },
+            .SetValue { sheet, a1: "B2", value: .Number(4.0) },
+            .ClearCell { sheet, a1: "B2" },
+        ]
+        let _ = s.store.append_batch(main, t_human(), 3_000, cmds.view_of())?
+        assert s.value(main, "C2")? == .Number(12.0)
+        let expected: str = s.store.load_document(main)?.digest()
+        s.store.save_snapshot(main)?
+        s.store.evict()
+        assert s.store.load_document(main)?.digest() == expected
+        assert s.value(main, "C2")? == .Number(12.0)
+        EventStoreBackend.exec_sql(path, "DELETE FROM snapshots")?
+        s.store.evict()
+        assert s.store.load_document(main)?.digest() == expected
+    }
+}
+
+test "resolved event import validates every event before persisting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path: str = dir.join("resolved-events.omasheets")?
+        let s = Setup.new(path)?
+        defer Setup.close_quiet(move s)
+        let main = s.main
+        let before: str = s.store.load_document(main)?.digest()
+        let planning = s.store.load_document(main)?
+        let e1 = planning.command(t_human(), 3_000, .SetValue { sheet: s.sheet, a1: "A1", value: .Number(4.0) })?
+        let e2 = planning.command(t_human(), 3_001, .SetFormula { sheet: s.sheet, a1: "B1", source: "=A1*2" })?
+        let events: Vec<omasheets.core.Event> = [e1.clone(), e2.clone()]
+        let corrupt: Vec<omasheets.core.Event> = events.clone()
+        corrupt[1].timestamp += 1
+        let bad_res: Result<(), StoreError> = try s.store.append_events(main, corrupt.view_of())
+        assert bad_res is .Err(.Apply(.InvalidEventId))
+        assert s.store.load_document(main)?.digest() == before
+        s.store.evict()
+        assert s.store.load_document(main)?.digest() == before
+        s.store.append_events(main, events.view_of())?
+        assert s.store.load_document(main)?.digest() == planning.digest()
+        assert s.value(main, "B1")? == .Number(8.0)
+        s.store.evict()
+        assert s.store.load_document(main)?.digest() == planning.digest()
+    }
+}
+
+test "batch append is atomic and replays identically" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path: str = dir.join("batch.omasheets")?
+        let s = Setup.new(path)?
+        defer Setup.close_quiet(move s)
+        let main = s.main
+        let before: str = s.store.load_document(main)?.digest()
+        let bad_cmds: Vec<omasheets.core.Command> = [
+            .SetValue { sheet: s.sheet, a1: "A1", value: .Number(1.0) },
+            .SetValue { sheet: s.sheet, a1: "A99", value: .Number(99.0) },
+        ]
+        let rejected: Result<Vec<omasheets.core.Event>, StoreError> = try s.store.append_batch(main, t_human(), 2_000, bad_cmds.view_of())
+        assert rejected is .Err(.Apply(_))
+        assert s.store.load_document(main)?.digest() == before
+
+        let good_cmds: Vec<omasheets.core.Command> = [
+            .SetValue { sheet: s.sheet, a1: "A1", value: .Number(1.0) },
+            .SetValue { sheet: s.sheet, a1: "B1", value: .Number(2.0) },
+        ]
+        let evs = s.store.append_batch(main, t_human(), 2_001, good_cmds.view_of())?
+        assert evs.len() == 2
+        let expected: str = s.store.load_document(main)?.digest()
+
+        let reopened = EventStore.open(path)?
+        defer EventStore.close_quiet(move reopened)
+        assert reopened.load_document(main)?.digest() == expected
+    }
+}
+
+test "committed events survive without close and rejected commands write nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path: str = dir.join("durable.omasheets")?
+        let s = Setup.new(path)?
+        defer Setup.close_quiet(move s)
+        let main = s.main
+        let sheet = s.sheet
+        let before_err: str = s.store.load_document(main)?.digest()
+        let cyc_res: Result<omasheets.core.Event, StoreError> = try s.store.append(
+            main,
+            t_human(),
+            5_000,
+            .SetFormula { sheet, a1: "A1", source: "=A1+1" },
+        )
+        assert cyc_res is .Err(.Apply(.Formula(_)))
+        assert EventStoreBackend.query_i64(path, "SELECT COUNT(*) FROM events")? == .Some(4)
+        assert s.store.load_document(main)?.digest() == before_err
+
+        let _ = s.set(main, "A1", 2.0)?
+        let _ = s.run(main, t_human(), .SetFormula { sheet, a1: "A2", source: "=A1*3" })?
+        let doc = s.store.load_document(main)?
+        let digest: str = doc.digest()
+        let count: u64 = doc.event_count
+
+        let reopened = EventStore.open(path)?
+        defer EventStore.close_quiet(move reopened)
+        assert reopened.schema_version()? == SCHEMA_VERSION
+        let rdoc = reopened.load_document(main)?
+        assert rdoc.digest() == digest
+        assert rdoc.event_count == count
+        assert reopened.load_report(main).map { move r => r.path } == .Some(.FullReplay)
+        assert reopened.events(main)?.len() == count
+    }
+}
+
+test "snapshot plus tail equals full replay and corrupt snapshots fall back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path: str = dir.join("snapshot.omasheets")?
+        let (main, sheet, expected) = {
+            let s = Setup.new(path)?
+            defer Setup.close(move s)?
+            let main = s.main
+            let sheet = s.sheet
+            s.store.set_snapshot_interval(3)
+            for v in 1..=7 {
+                let _ = s.set(main, "A1", v.to_f64())?
+            }
+            let expected: str = s.store.load_document(main)?.digest()
+            (main, sheet, move expected)
+        }
+
+        let reopened = EventStore.open(path)?
+        defer EventStore.close_quiet(move reopened)
+        let doc = reopened.load_document(main)?
+        assert doc.digest() == expected
+        let .Some(rep) = reopened.load_report(main) else { fail StoreTestFail { msg: "missing load report" } }
+        assert rep.path == .SnapshotPlusTail
+        assert rep.events_replayed == 0
+
+        // Corrupt the newest snapshot payload: store must reject and replay.
+        EventStoreBackend.exec_sql(
+            path,
+            "UPDATE snapshots SET payload = replace(payload, '\"Budget\"', '\"Broken\"')",
+        )?
+        reopened.evict()
+        let doc2 = reopened.load_document(main)?
+        assert doc2.digest() == expected
+        assert reopened.load_report(main).map { move r => r.path } == .Some(.SnapshotRejected)
+
+        // Append after snapshot: tail replay covers only the new event.
+        EventStoreBackend.exec_sql(path, "DELETE FROM snapshots")?
+        reopened.evict()
+        reopened.set_snapshot_interval(1_000)
+        let _ = reopened.append(main, t_human(), 9_000, .SetValue { sheet, a1: "B1", value: .Text("tail") })?
+        reopened.save_snapshot(main)?
+        let _ = reopened.append(main, t_human(), 9_001, .SetValue { sheet, a1: "B2", value: .Text("after") })?
+        let full: str = reopened.load_document(main)?.digest()
+        // Corrupt seq=1 canonical JSON to prove valid snapshot skips earlier events!
+        EventStoreBackend.exec_sql(path, "UPDATE events SET canonical = 'unparseable' WHERE seq = 1")?
+        reopened.evict()
+        assert reopened.load_document(main)?.digest() == full
+        let .Some(rep2) = reopened.load_report(main) else { fail StoreTestFail { msg: "missing load report" } }
+        assert rep2.path == .SnapshotPlusTail
+        assert rep2.events_replayed == 1
+        assert EventStoreBackend.query_i64(path, "SELECT COUNT(*) FROM snapshots")? == .Some(1)
+    }
+}
+
+test "version zero files migrate forward and foreign files are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-store")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let v0_path: str = dir.join("v0.omasheets")?
+        let created = omasheets.core.Document.create(
+            omasheets.core.DocumentId.from_seed("v0"),
+            "Legacy",
+            t_human(),
+            1,
+        )?
+        let doc = move created.0
+        let ev = move created.1
+        {
+            let db = bsqlite.Database.open_rw(v0_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\nCREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, parent TEXT, branch TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_id TEXT NOT NULL, timestamp INTEGER NOT NULL, canonical TEXT NOT NULL);\nCREATE TABLE branches (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, parent TEXT, base_event TEXT, head TEXT);\nCREATE TABLE snapshots (branch TEXT NOT NULL, seq INTEGER NOT NULL, head TEXT NOT NULL, event_count INTEGER NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (branch, seq));",
+            )?
+            let ev_params: [bsqlite.OwnedVal; 7] = [
+                .Text(std.bytes.of_str(ev.id.to_hex())),
+                .Null,
+                .Text(std.bytes.of_str(ev.branch.to_hex())),
+                .Text(std.bytes.of_str(ev.actor.kind.as_str())),
+                .Text(std.bytes.of_str(ev.actor.id)),
+                .Int(ev.timestamp),
+                .Text(std.bytes.of_str(ev.canonical_json())),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO events (id, parent, branch, actor_kind, actor_id, timestamp, canonical) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                ev_params,
+            )?
+            let br_params: [bsqlite.OwnedVal; 2] = [
+                .Text(std.bytes.of_str(doc.branch.to_hex())),
+                .Text(std.bytes.of_str(ev.id.to_hex())),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO branches (id, name, parent, base_event, head) VALUES (?1, 'main', NULL, NULL, ?2)",
+                br_params,
+            )?
+        }
+
+        let store = EventStore.open(v0_path)?
+        defer EventStore.close_quiet(move store)
+        assert store.schema_version()? == 1
+        let main = store.branch_id("main")?
+        assert store.load_document(main)?.name == "Legacy"
+        assert EventStoreBackend.query_i64(
+            v0_path,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'events_branch_seq'",
+        )? == .Some(1)
+
+        // Foreign SQLite file without meta table.
+        let foreign_path: str = dir.join("foreign.db")?
+        {
+            let fdb = bsqlite.Database.open_rw(foreign_path)?
+            defer bsqlite.Database.close(move fdb)
+            let _ = fdb.exec("CREATE TABLE other (x);")?
+        }
+        let r_foreign = consume_store_res(try EventStore.open(foreign_path))
+        assert r_foreign is .Err(.NotADocumentStore(_))
+
+        // Wrong format marker.
+        let wrong_path: str = dir.join("wrong.db")?
+        {
+            let wdb = bsqlite.Database.open_rw(wrong_path)?
+            defer bsqlite.Database.close(move wdb)
+            let _ = wdb.exec(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\nINSERT INTO meta (key, value) VALUES ('schema_version', '1'), ('format', 'application/vnd.sqlite3');",
+            )?
+        }
+        let r_wrong = consume_store_res(try EventStore.open(wrong_path))
+        assert r_wrong is .Err(.WrongFormat { found: .Some("application/vnd.sqlite3"), .. })
+
+        // Missing format marker.
+        let miss_fmt_path: str = dir.join("missing-fmt.db")?
+        {
+            let mdb = bsqlite.Database.open_rw(miss_fmt_path)?
+            defer bsqlite.Database.close(move mdb)
+            let _ = mdb.exec(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\nINSERT INTO meta (key, value) VALUES ('schema_version', '1');",
+            )?
+        }
+        let r_miss_fmt = consume_store_res(try EventStore.open(miss_fmt_path))
+        assert r_miss_fmt is .Err(.WrongFormat { found: .None, .. })
+
+        // Missing file.
+        let missing_path: str = dir.join("does-not-exist.omasheets")?
+        let r_missing = consume_store_res(try EventStore.open(missing_path))
+        assert r_missing is .Err(.NotADocumentStore(_))
+    }
+}
+
+test "branches diff semantically preview merge and human gated merges" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path: str = dir.join("branches.omasheets")?
+        let (main, work, expected) = {
+            let s = Setup.new(path)?
+            defer Setup.close(move s)?
+            let main = s.main
+            let sheet = s.sheet
+            let _ = s.set(main, "A1", 10.0)?
+            let _ = s.run(main, t_human(), .SetFormula { sheet, a1: "A2", source: "=A1*2" })?
+            let _ = s.run(main, t_human(), .SetFormula { sheet, a1: "A3", source: "=A2<=100" })?
+            let _ = s.run(main, t_human(), .WatchOutput { name: "double", sheet, a1: "A2" })?
+            let _ = s.run(main, t_human(), .AddCheck {
+                name: "bounded"
+                sheet
+                a1: "A3"
+                severity: .Error
+                message: "A2 must stay at or below 100"
+            })?
+
+            let work = s.store.create_branch(main, "agent-work", t_agent(), 2_000)?
+            assert s.store.branches()? == ["main", "agent-work"]
+            let dup_res: Result<omasheets.core.BranchId, StoreError> = try s.store.create_branch(main, "agent-work", t_agent(), 2_001)
+            assert dup_res is .Err(.DuplicateBranch(_))
+
+            // Agent proposes on branch; main untouched.
+            let _ = s.run(work, t_agent(), .SetValue { sheet, a1: "A1", value: .Number(80.0) })?
+            assert s.value(work, "A2")? == .Number(160.0)
+            assert s.value(main, "A2")? == .Number(20.0)
+
+            // Failing check blocks merge.
+            let diff = s.store.diff_branches(work, main)?
+            assert diff.source_operations.len() == 1
+            assert diff.source_operations[0].operation == "set_value"
+            assert diff.target_operations.len() == 0
+            assert diff.watched_changes.len() == 1
+            assert diff.watched_changes[0].name == "double"
+            assert diff.watched_changes[0].before == .Number(20.0)
+            assert diff.watched_changes[0].after == .Number(160.0)
+            assert diff.conflicts.len() == 0
+            let r_chk: Result<MergeReport, StoreError> = try s.store.merge_branch(work, main, t_human(), 3_000)
+            assert r_chk is .Err(.ChecksFailed(_))
+
+            // Fix on branch; agent still cannot merge.
+            let _ = s.run(work, t_agent(), .SetValue { sheet, a1: "A1", value: .Number(40.0) })?
+            let preview = s.store.preview_merge(work, main)?
+            assert preview.value(preview.resolve_a1(sheet, "A2")?) == .Number(80.0)
+            let r_unauth: Result<MergeReport, StoreError> = try s.store.merge_branch(work, main, t_agent(), 3_001)
+            assert r_unauth is .Err(.Unauthorized(_))
+
+            // Conflicting edit on main blocks merge.
+            let _ = s.set(main, "A1", 11.0)?
+            let diff2 = s.store.diff_branches(work, main)?
+            assert diff2.conflicts.len() == 1
+            assert diff2.conflicts[0] is .Cell { .. }
+            let r_conf: Result<MergeReport, StoreError> = try s.store.merge_branch(work, main, t_human(), 3_002)
+            assert r_conf is .Err(.Conflicts(_))
+
+            // Non-conflicting side branch merges with human approval.
+            let side = s.store.create_branch(main, "side", t_human(), 4_000)?
+            let _ = s.run(side, t_agent(), .SetValue { sheet, a1: "B1", value: .Text("note") })?
+            let report = s.store.merge_branch(side, main, t_human(), 4_500)?
+            assert report.replayed.len() == 1
+            assert s.value(main, "B1")? == .Text("note")
+            let doc = s.store.load_document(main)?
+            assert doc.merges.len() == 1
+            assert doc.merges[0].source == side
+            let b1 = doc.resolve_a1(sheet, "B1")?
+            assert doc.lineage(b1).map { move l => l.kind } == .Some(.Agent)
+            let r_empty: Result<MergeReport, StoreError> = try s.store.merge_branch(side, main, t_human(), 4_600)
+            assert r_empty is .Err(.NothingToMerge)
+
+            // Everything survives close + reopen by snapshot and by full replay.
+            let expected: str = s.store.load_document(main)?.digest()
+            (main, work, move expected)
+        }
+        let reopened = EventStore.open(path)?
+        defer EventStore.close_quiet(move reopened)
+        assert reopened.check_integrity()?
+        assert reopened.load_document(main)?.digest() == expected
+        let work_digest: str = reopened.load_document(work)?.digest()
+        reopened.evict()
+        EventStoreBackend.exec_sql(path, "DELETE FROM snapshots")?
+        assert reopened.load_document(main)?.digest() == expected
+        assert reopened.load_document(work)?.digest() == work_digest
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-process CLI capture helper and end-to-end CLI test
+// ---------------------------------------------------------------------------
+
+priv fn invoke_cli(args: [str]) -> (u8, str, str) needs { EventStoreBackend, std.sys.Clock } {
+    provide { std.sys.Stdio.Capture } {
+        let code: u8 = store_cli_main(args)
+        let out_str: str = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        let err_str: str = (try std.sys.Stdio.Capture.stderr_text()).ok() ?? ""
+        (code, move out_str, move err_str)
+    }
+}
+
+test "cli drives replay check branch diff and merge" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path: str = dir.join("cli.omasheets")?
+
+        let sheet = {
+            let store = EventStore.create(
+                path,
+                omasheets.core.DocumentId.from_seed("cli"),
+                "Plan",
+                t_human(),
+                1,
+            )?
+            defer EventStore.close(move store)?
+            let main = store.branch_id("main")?
+            let ev = store.append(main, t_human(), 2, .AddSheet { name: "Model" })?
+            let .AddSheet { sheet, .. } = ev.operation else { fail StoreTestFail { msg: "expected AddSheet" } }
+            let _ = store.append(main, t_human(), 3, .AddColumns { sheet, count: 1, at: 0 })?
+            let _ = store.append(main, t_human(), 4, .AddRows { sheet, count: 3, at: 0, table: .None })?
+            let _ = store.append(main, t_human(), 5, .SetValue { sheet, a1: "A1", value: .Number(4.0) })?
+            let _ = store.append(main, t_human(), 6, .SetFormula { sheet, a1: "A2", source: "=A1<10" })?
+            let _ = store.append(main, t_human(), 7, .AddCheck {
+                name: "small"
+                sheet
+                a1: "A2"
+                severity: .Error
+                message: "A1 must stay below 10"
+            })?
+            sheet
+        }
+
+        // close() wrote a snapshot, so replay loads snapshot plus tail.
+        let r1 = invoke_cli(["replay", path.clone()])
+        assert r1.0 == 0
+        assert r1.1.contains("\"path\": \"snapshot_plus_tail\"")
+        assert r1.1.contains("\"events_replayed\": 0")
+        assert r1.1.contains("\"event_count\": 7")
+
+        let r2 = invoke_cli(["check", path.clone()])
+        assert r2.0 == 0
+        assert r2.1.contains("\"passed\": true")
+
+        let r3 = invoke_cli(["branch", path.clone(), "agent-work", "--from", "main", "--actor", "tom"])
+        assert r3.0 == 0
+        assert r3.1.contains("\"branch\": \"agent-work\"")
+
+        // Agent edit on branch breaks the check.
+        let work = {
+            let s2 = EventStore.open(path)?
+            defer EventStore.close(move s2)?
+            let work = s2.branch_id("agent-work")?
+            let _ = s2.append(work, t_agent(), 8, .SetValue { sheet, a1: "A1", value: .Number(50.0) })?
+            work
+        }
+
+        let r4 = invoke_cli(["check", path.clone(), "--branch", "agent-work"])
+        assert r4.0 == 2
+        assert r4.1.contains("\"passed\": false")
+
+        let r5 = invoke_cli(["diff", path.clone(), "agent-work"])
+        assert r5.0 == 0
+        assert r5.1.contains("\"operation\": \"set_value\"")
+        assert r5.1.contains("\"conflicts\": []")
+
+        let r6 = invoke_cli(["merge", path.clone(), "agent-work", "--approved-by", "tom"])
+        assert r6.0 == 1
+        assert r6.2.contains("error-severity checks failed")
+
+        // Fix on branch, then human-approved merge lands.
+        {
+            let s3 = EventStore.open(path)?
+            defer EventStore.close(move s3)?
+            let _ = s3.append(work, t_agent(), 9, .SetValue { sheet, a1: "A1", value: .Number(6.0) })?
+        }
+
+        let r7 = invoke_cli(["merge", path.clone(), "agent-work", "--approved-by", "tom"])
+        assert r7.0 == 0
+        assert r7.1.contains("\"replayed\"")
+
+        let r8 = invoke_cli(["replay", path.clone()])
+        assert r8.0 == 0
+        assert r8.1.contains("\"path\": \"snapshot_plus_tail\"")
+
+        // Error cases.
+        let r9 = invoke_cli(["merge", path.clone(), "agent-work", "--approved-by", ""])
+        assert r9.0 == 1
+        assert r9.2.contains("actor names")
+
+        let r10 = invoke_cli(["bogus", path.clone()])
+        assert r10.0 == 1
+        assert r10.2.contains("usage")
+
+        let r11 = invoke_cli(["replay", dir.join("nonexistent.omasheets")?])
+        assert r11.0 == 1
+        assert r11.2.contains("not an OmaSheets store")
+    }
+}
+
+test "memory backend runs full store lifecycle, snapshots, branches, diffs, and merges with zero disk" {
+    provide { std.sys.Clock.Test, EventStoreBackend.Memory } {
+        let path: str = "mem://budget.omasheets"
+        let (main, work, expected) = {
+            let s = Setup.new(path)?
+            defer Setup.close(move s)?
+            let main = s.main
+            let sheet = s.sheet
+            s.store.set_snapshot_interval(2)
+            let _ = s.set(main, "A1", 10.0)?
+            let _ = s.run(main, t_human(), .SetFormula { sheet, a1: "A2", source: "=A1*5" })?
+            let _ = s.run(main, t_human(), .SetFormula { sheet, a1: "A3", source: "=A2>0" })?
+            let _ = s.run(main, t_human(), .AddCheck {
+                name: "positive"
+                sheet
+                a1: "A3"
+                severity: .Error
+                message: "A2 must be positive"
+            })?
+            assert s.value(main, "A2")? == .Number(50.0)
+
+            let work = s.store.create_branch(main, "proposal", t_agent(), 2_000)?
+            let _ = s.run(work, t_agent(), .SetValue { sheet, a1: "A1", value: .Number(30.0) })?
+            assert s.value(work, "A2")? == .Number(150.0)
+            assert s.value(main, "A2")? == .Number(50.0)
+
+            let diff = s.store.diff_branches(work, main)?
+            assert diff.source_operations.len() == 1
+            assert diff.conflicts.is_empty()
+
+            let report = s.store.merge_branch(work, main, t_human(), 3_000)?
+            assert report.replayed.len() == 1
+            assert s.value(main, "A2")? == .Number(150.0)
+            let dig = s.store.load_document(main)?.digest()
+            (main, work, move dig)
+        }
+
+        // Reopen from the in-memory layer and verify snapshot + integrity + CLI with Clock.Test
+        let reopened = EventStore.open(path)?
+        defer EventStore.close_quiet(move reopened)
+        assert reopened.schema_version()? == SCHEMA_VERSION
+        assert reopened.check_integrity()?
+        assert reopened.load_document(main)?.digest() == expected
+        let _ = reopened.load_document(work)?
+
+        std.sys.Clock.Test.advance(std.time.millis(500))
+        let r_chk = invoke_cli(["check", path.clone()])
+        assert r_chk.0 == 0
+        assert r_chk.1.contains("\"passed\": true")
+    }
+}

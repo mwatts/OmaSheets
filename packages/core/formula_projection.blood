@@ -1,0 +1,192 @@
+namespace omasheets.core
+
+// Present stable bindings at their current A1 addresses without changing events.
+
+priv struct RefSpan {
+    pub start: u64
+    pub end: u64
+    pub first: str
+    pub last: Option<str>
+    pub qualified: bool
+}
+
+priv fn skip_space(source: str, at_in: u64) -> u64 {
+    let at: u64 = at_in
+    while at < source.len() && is_ascii_whitespace(source.byte(at)) {
+        at += 1
+    }
+    at
+}
+
+priv fn scan_token(source: str, at_in: u64) -> u64 {
+    let at: u64 = at_in
+    while at < source.len() {
+        let b: u8 = source.byte(at)
+        if is_ascii_alphanumeric(b) || b == 36 || b == 95 || b == 46 {
+            at += 1
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn scan_quoted(source: str, at_in: u64, quote: u8) -> u64 {
+    let at: u64 = at_in + 1
+    while at < source.len() {
+        let b: u8 = source.byte(at)
+        at += 1
+        if b == quote {
+            if at < source.len() && source.byte(at) == quote {
+                at += 1
+            } else {
+                break
+            }
+        }
+    }
+    at
+}
+
+priv fn collect_spans(source: str) -> Option<Vec<RefSpan>> {
+    let out: Vec<RefSpan> = []
+    let at: u64 = 0
+    while at < source.len() {
+        let start: u64 = at
+        let b: u8 = source.byte(at)
+        if b == 34 {
+            at = scan_quoted(source, at, 34)
+            continue
+        }
+        if b == 91 {
+            return .None
+        }
+        let qualified: bool = false
+        let first_start: u64 = at
+        if b == 39 {
+            at = skip_space(source, scan_quoted(source, at, 39))
+            if at >= source.len() || source.byte(at) != 33 {
+                return .None
+            }
+            qualified = true
+            first_start = skip_space(source, at + 1)
+            at = scan_token(source, first_start)
+        } else if is_ascii_alphanumeric(b) || b == 36 || b == 95 || b == 46 {
+            at = scan_token(source, at)
+            let next: u64 = skip_space(source, at)
+            if next < source.len() && source.byte(next) == 33 {
+                qualified = true
+                first_start = skip_space(source, next + 1)
+                at = scan_token(source, first_start)
+            } else if next < source.len() && source.byte(next) == 40 {
+                continue
+            }
+        } else {
+            let dec = std.text.decode_char(source, at)
+            at += dec.len
+            continue
+        }
+        let first: str = source[first_start..at].clone()
+        if parse_a1(first) is .None {
+            if at == start { at += 1 }
+            continue
+        }
+        let last: Option<str> = .None
+        let next: u64 = skip_space(source, at)
+        if next < source.len() && source.byte(next) == 58 {
+            let second_start: u64 = skip_space(source, next + 1)
+            at = scan_token(source, second_start)
+            let second: str = source[second_start..at].clone()
+            if parse_a1(second) is .None { return .None }
+            last = .Some(move second)
+        }
+        out.push(RefSpan {
+            start
+            end: at
+            first: move first
+            last: move last
+            qualified
+        })
+    }
+    .Some(move out)
+}
+
+priv fn with_markers(address: str, original: str) -> str {
+    let letters: u64 = 0
+    while letters < address.len() && is_ascii_alphabetic(address.byte(letters)) {
+        letters += 1
+    }
+    let col_abs: bool = original.starts_with("$")
+    let trimmed_start: u64 = 0
+    while trimmed_start < original.len() && original.byte(trimmed_start) == 36 {
+        trimmed_start += 1
+    }
+    let row_abs: bool = original[trimmed_start..original.len()].contains("$")
+    let out = std.bytes.Bytes.with_capacity(address.len() + 2)
+    if col_abs { out.push_str("$") }
+    out.push_str(address[0..letters])
+    if row_abs { out.push_str("$") }
+    out.push_str(address[letters..address.len()])
+    (try out.to_str()).ok() ?? address.clone()
+}
+
+/// Exact editable/exportable source, or `.None` when a stable range no longer
+/// has a faithful rectangular spelling. The original source remains in history.
+pub fn Document.project_formula(doc: Document, cell: CellRef, formula: CompiledFormula) -> Option<str> {
+    if formula.current_table.is_some() || formula.table_bindings.len() > 0 {
+        return .None
+    }
+    let references: Vec<CellRef> = formula.expanded_references()
+    if (try doc.compile_formula(cell.sheet, formula.source)) is .Ok(current) {
+        if current.expanded_references() == references {
+            return .Some(formula.source.clone())
+        }
+    }
+    let .Some(spans) = collect_spans(formula.source) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(formula.source.len() + 32)
+    let offset: u64 = 0
+    let reference: u64 = 0
+    for span in spans {
+        if reference >= references.len() { return .None }
+        let first: CellRef = references[reference]
+        let count: u64 = match span.last {
+            .Some(last_str) => {
+                let .Some(p0) = parse_a1(span.first) else { return .None }
+                let .Some(p1) = parse_a1(last_str) else { return .None }
+                if p1.0 < p0.0 || p1.1 < p0.1 { return .None }
+                let dr: u64 = p1.0 - p0.0 + 1
+                let dc: u64 = p1.1 - p0.1 + 1
+                if dr > std.u64.MAX / dc { return .None }
+                dr * dc
+            }
+            .None => 1
+        }
+        if count == 0 || reference + count > references.len() { return .None }
+        let last: CellRef = references[reference + count - 1]
+        if first.sheet != last.sheet { return .None }
+        out.push_str(formula.source[offset..span.start])
+        if span.qualified || first.sheet != cell.sheet {
+            let .Some(sname) = doc.sheet_name(first.sheet) else { return .None }
+            out.push_str("'")
+            out.push_str(sname.replace("'", "''"))
+            out.push_str("'!")
+        }
+        let .Some(first_a1) = doc.project_a1(first) else { return .None }
+        out.push_str(with_markers(first_a1, span.first))
+        if span.last is .Some(orig_last) {
+            let .Some(last_a1) = doc.project_a1(last) else { return .None }
+            out.push_str(":")
+            out.push_str(with_markers(last_a1, orig_last))
+        }
+        offset = span.end
+        reference += count
+    }
+    if reference != references.len() { return .None }
+    out.push_str(formula.source[offset..formula.source.len()])
+    let .Ok(projected) = try out.to_str() else { return .None }
+    let .Ok(recompiled) = try doc.compile_formula(cell.sheet, projected) else { return .None }
+    if recompiled.expanded_references() == references {
+        .Some(move projected)
+    } else {
+        .None
+    }
+}

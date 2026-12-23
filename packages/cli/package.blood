@@ -1,0 +1,15 @@
+/// Top-level OmaSheets CLI (native launch, store, service, corpus, bench, doctor; excludes MCP).
+Package {
+    name: "omasheets_cli"
+    src: "."
+    entry: "omasheets.cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "omasheets_calc" }
+        Dep { name: "omasheets_core" }
+        Dep { name: "omasheets_store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "omasheets_xlsx" }
+        Dep { name: "omasheets_service", caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio] }
+        Dep { name: "omasheets_corpus", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+    ]
+}

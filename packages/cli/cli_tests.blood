@@ -1,0 +1,46 @@
+namespace omasheets.cli
+
+test "cli version help doctor bench and mcp exclusion" {
+    provide { std.sys.Host, omasheets.store.EventStoreBackend.Bsqlite } {
+        assert run_cli(["--version"]) == 0
+        assert run_cli(["--help"]) == 0
+        assert run_cli(["doctor", "--json"]) == 0
+        assert run_cli(["mcp", "serve"]) == 2
+        assert run_cli(["bench", "--formulas", "50", "--iterations", "3", "--fixture", "linear"]) == 0
+    }
+}
+
+test "cli import xlsx and export csv and xlsx end to end" {
+    provide { std.sys.Host, omasheets.store.EventStoreBackend.Bsqlite } {
+        let dir = std.r#test.TempDir.with_prefix("omasheets-cli-test")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sheets: Vec<omasheets.xlsx.ExportSheet> = [
+            omasheets.xlsx.ExportSheet {
+                name: "Data"
+                cells: [
+                    omasheets.xlsx.ExportCell { row: 0, column: 0, value: .Number(10.0), formula: .None }
+                    omasheets.xlsx.ExportCell { row: 1, column: 0, value: .Number(15.0), formula: .None }
+                    omasheets.xlsx.ExportCell { row: 2, column: 0, value: .Number(25.0), formula: .Some("=A1+A2") }
+                ]
+            }
+        ]
+        let src_xlsx = std.path.join(dir.path(), "src.xlsx")
+        let bytes = omasheets.xlsx.export_xlsx_bytes(sheets.view_of())?
+        std.sys.Fs.write(src_xlsx, bytes)?
+
+        let native_path = std.path.join(dir.path(), "doc.omasheets")
+        assert run_cli(["import-xlsx", src_xlsx.clone(), native_path.clone(), "--name", "CliDoc"]) == 0
+        assert run_cli(["score", src_xlsx.clone()]) == 0
+        assert run_cli(["store", "check", native_path.clone()]) == 0
+
+        let out_csv = std.path.join(dir.path(), "out.csv")
+        assert run_cli(["export-csv", native_path.clone(), "Data", out_csv.clone()]) == 0
+        let csv_text = std.sys.Fs.read_text(out_csv)?
+        assert csv_text.contains("25")
+
+        let out_xlsx = std.path.join(dir.path(), "out.xlsx")
+        assert run_cli(["export-xlsx", native_path.clone(), out_xlsx.clone()]) == 0
+        let imp = omasheets.corpus.import_xlsx_file(out_xlsx, omasheets.xlsx.ImportLimits.default())?
+        assert imp.parity().stored_values_matched == 1
+    }
+}

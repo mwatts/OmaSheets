@@ -1,0 +1,2419 @@
+/// Document session for the standalone OmaSheets Blood desktop UI.
+///
+/// Wraps `omasheets.core.Document` (and optional imported XLSX browse engine with
+/// full `WorkbookAppearance` + `WorkbookLook` or durable `.omasheets` SQLite `EventStore`)
+/// without depending on `pkg/ui`.
+namespace omasheets.ui
+
+pub const BACKING_ROWS: u64 = 64
+pub const BACKING_COLUMNS: u64 = 16
+pub const DEFAULT_COL_WIDTH_PX: f32 = 88.0
+pub const DEFAULT_ROW_HEIGHT_PX: f32 = 24.0
+pub const MIN_COL_WIDTH_PX: f32 = 24.0
+pub const MAX_COL_WIDTH_PX: f32 = 2000.0
+pub const MIN_ROW_HEIGHT_PX: f32 = 12.0
+pub const MAX_ROW_HEIGHT_PX: f32 = 400.0
+
+priv const MAX_UNDO_HISTORY: u64 = 64
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CellAddress {
+    pub row: u64
+    pub col: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CellRange {
+    pub start_row: u64
+    pub start_col: u64
+    pub end_row: u64
+    pub end_col: u64
+}
+
+pub fn CellRange.rows(r: CellRange) -> u64 {
+    r.end_row - r.start_row + 1
+}
+
+pub fn CellRange.cols(r: CellRange) -> u64 {
+    r.end_col - r.start_col + 1
+}
+
+pub fn CellRange.contains(r: CellRange, row: u64, col: u64) -> bool {
+    row >= r.start_row && row <= r.end_row && col >= r.start_col && col <= r.end_col
+}
+
+@derive(Copy, Show)
+pub struct SelectionStats {
+    pub count: u64
+    pub numeric_count: u64
+    pub sum: f64
+    pub average: f64
+}
+
+@derive(Eq, Show)
+pub struct FindMatch {
+    pub row: u64
+    pub col: u64
+    pub a1: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct VisibleCell {
+    pub row: u64
+    pub col: u64
+    pub text: str
+    /// Numbers are right-aligned under General alignment; text, booleans, and errors are left-aligned.
+    pub numeric: bool
+    pub is_formula: bool
+    pub selected: bool
+    pub in_selection: bool
+    pub fill: Option<u32>
+    pub font: Option<u32>
+    pub bold: bool
+    pub italic: bool
+    pub underline: bool
+    pub font_size: Option<f32>
+    pub alignment: omasheets.core.Alignment
+    pub border: omasheets.core.Border
+    pub wrap: bool
+    pub note: str
+    pub merged: bool
+    pub covered: bool
+    pub merge_col_span: u64
+    pub merge_row_span: u64
+}
+
+/// Host-observable UI events emitted synchronously by session and view actions.
+@derive(Eq, Show)
+pub enum UiEvent {
+    SelectionChanged {
+        sheet: str
+        a1: str
+    }
+    EditCommitted {
+        sheet: str
+        a1: str
+        source: str
+    }
+    CommandFailed {
+        message: str
+    }
+}
+
+/// Errors produced when opening an `.xlsx` workbook or native `.omasheets` store.
+@derive(Eq, Show)
+pub enum LoadError {
+    Import(omasheets.xlsx.ImportError)
+    Document(omasheets.core.ApplyError)
+    Store(omasheets.store.StoreError)
+    Io(str)
+    NoSheets
+    UnsupportedMediaType(str)
+}
+
+pub fn LoadError.message(e: LoadError) -> str {
+    match e {
+        .Import(err) => err.message()
+        .Document(err) => err.message()
+        .Store(err) => err.message()
+        .Io(msg) => msg.clone()
+        .NoSheets => "workbook has no worksheets"
+        .UnsupportedMediaType(media) => "unsupported spreadsheet media type: $media"
+    }
+}
+
+priv struct CellUndoItem {
+    row: u64
+    col: u64
+    before: str
+    after: str
+}
+
+priv struct UndoEntry {
+    sheet_idx: u64
+    cells: Vec<CellUndoItem>
+}
+
+priv struct BrowseCell {
+    text: str
+    input: str
+    numeric: bool
+    format_color: Option<u32>
+    format_code: str
+}
+
+priv struct BrowseSheet {
+    name: str
+    index: u32
+    rows: u64
+    columns: u64
+}
+
+priv struct BrowseBook {
+    label: str
+    sheets: Vec<BrowseSheet>
+    cells: Map<(u32, u32, u32), BrowseCell>
+    chrome: Map<str, SheetChrome>
+    occupied: u64
+    formulas: u64
+    first_occupied: u64
+    workbook: omasheets.calc.Workbook
+    date_system: omasheets.calc.serial_date.DateSystem
+}
+
+priv struct NativeDurable {
+    path: str
+    branch: omasheets.core.BranchId
+}
+
+/// Applies commands to a spreadsheet document and projects the visible viewport.
+pub struct SpreadsheetSession {
+    pub document: omasheets.core.Document
+    priv actor: omasheets.core.Actor
+    priv clock: i64
+    pub active: u64
+    pub selection: Option<CellAddress>
+    pub anchor: Option<CellAddress>
+    pub origin_row: u64
+    pub origin_col: u64
+    pub fit_rows: u32
+    pub fit_columns: u32
+    pub formula_draft: str
+    pub readonly: bool
+    priv browse: Option<BrowseBook>
+    priv native: Option<NativeDurable>
+    priv col_px: Map<(u64, u64), f32>
+    priv row_px: Map<(u64, u64), f32>
+    priv undo_stack: Vec<UndoEntry>
+    priv redo_stack: Vec<UndoEntry>
+    priv clipboard_tsv: str
+    pub events: Vec<UiEvent>
+}
+
+/// Opens a blank workbook with one sheet (`Sheet`, 64 rows x 16 cols) and selection at `A1`.
+pub fn SpreadsheetSession.open(name: str) -> SpreadsheetSession fails { omasheets.core.ApplyError } {
+    let actor = omasheets.core.Actor.new(.Human, "host")
+    let doc_id = omasheets.core.DocumentId.from_seed(name)
+    let doc_name: str = valid_document_name(name)
+    let (doc, _) = omasheets.core.Document.create(doc_id, doc_name, actor, 1)?
+    let clock: i64 = 2
+    let add_ev = doc.command(actor, clock, omasheets.core.Command.AddSheet { name: "Sheet" })?
+    let sheet = match add_ev.operation {
+        .AddSheet { sheet, .. } => sheet
+        _ => fail omasheets.core.ApplyError.InvalidPresentation("AddSheet did not yield a sheet")
+    }
+    clock += 1
+    let _ = doc.command(actor, clock, omasheets.core.Command.AddColumns { sheet, count: BACKING_COLUMNS, at: 0 })?
+    clock += 1
+    let _ = doc.command(actor, clock, omasheets.core.Command.AddRows { sheet, count: BACKING_ROWS, at: 0, table: .None })?
+    let a1 = CellAddress { row: 0, col: 0 }
+    SpreadsheetSession {
+        document: move doc
+        actor: move actor
+        clock
+        active: 0
+        selection: .Some(a1)
+        anchor: .Some(a1)
+        origin_row: 0
+        origin_col: 0
+        fit_rows: VISIBLE_ROWS
+        fit_columns: VISIBLE_COLUMNS
+        formula_draft: ""
+        readonly: false
+        browse: .None
+        native: .None
+        col_px: Map.new()
+        row_px: Map.new()
+        undo_stack: []
+        redo_stack: []
+        clipboard_tsv: ""
+        events: []
+    }
+}
+
+/// Imports an `.xlsx` workbook from raw bytes, reading `WorkbookAppearance` (fills, fonts,
+/// bold/italic/underline, borders, alignments, column widths, row heights, merges, frozen panes,
+/// gridlines) and `WorkbookLook` (custom & built-in number format codes) alongside engine values.
+pub fn SpreadsheetSession.open_xlsx_bytes(bytes: [u8], label: str) -> SpreadsheetSession fails { LoadError } {
+    let imported = try {
+        omasheets.xlsx.import_xlsx_bytes(bytes, omasheets.xlsx.ImportLimits.default())?
+    } catch {
+        err => fail LoadError.Import(err)
+    }
+    if imported.sheets.is_empty() {
+        fail LoadError.NoSheets
+    }
+    let appearance = read_workbook_appearance_bytes(bytes)
+    let date_system = omasheets.calc.serial_date.DateSystem.parse(imported.date_system) ?? .Excel1900
+    let refused: Set<omasheets.calc.CellId> = Set.new()
+    for item in imported.unsupported {
+        let _ = refused.insert(item.cell)
+    }
+    let idx_to_name: Map<u32, str> = Map.new()
+    for sh in imported.sheets {
+        idx_to_name.insert(sh.index, sh.name.clone())
+    }
+    let cells: Map<(u32, u32, u32), BrowseCell> = Map.new()
+    let formulas: u64 = 0
+    for src in imported.source_cells {
+        let is_formula: bool = src.formula is .Some(_)
+        let value = if is_formula && !refused.contains(src.cell) {
+            imported.workbook.value(src.cell)
+        } else {
+            src.stored.clone()
+        }
+        let sh_name: str = idx_to_name.lookup(src.cell.sheet) ?? ""
+        let fmt_code: str = appearance.look.formats.lookup((sh_name, src.cell.row, src.cell.column)) ?? ""
+        let (text, numeric, format_color) = display_calc_value(value, fmt_code, date_system)
+        let input: str = match src.formula {
+            .Some(f) => {
+                formulas += 1
+                formula_source(f)
+            }
+            .None => match value {
+                .Number(n) => general_number(n)
+                _ => text.clone()
+            }
+        }
+        cells.insert(
+            (src.cell.sheet, src.cell.row, src.cell.column),
+            BrowseCell {
+                text
+                input
+                numeric
+                format_color
+                format_code: fmt_code
+            },
+        )
+    }
+    let occupied: u64 = cells.len()
+    let first_sheet_idx: u32 = if imported.source_cells.is_empty() {
+        0u32
+    } else {
+        imported.source_cells[0].cell.sheet
+    }
+    let browse_sheets: Vec<BrowseSheet> = []
+    let first_occupied: u64 = 0
+    for i in 0..imported.sheets.len() {
+        let sh = imported.sheets[i]
+        if sh.index == first_sheet_idx {
+            first_occupied = i
+        }
+        browse_sheets.push(BrowseSheet {
+            name: sh.name.clone()
+            index: sh.index
+            rows: sh.rows
+            columns: sh.columns
+        })
+    }
+    let actor = omasheets.core.Actor.new(.Human, "host")
+    let doc_name: str = valid_document_name(label)
+    let doc_id = omasheets.core.DocumentId.from_seed(doc_name)
+    let (doc, _) = try {
+        omasheets.core.Document.create(doc_id, doc_name, actor, 1)?
+    } catch {
+        err => fail LoadError.Document(err)
+    }
+    let clock: i64 = 1
+    let used: Set<str> = Set.new()
+    for i in 0..browse_sheets.len() {
+        clock += 1
+        let tab_name = unique_sheet_name(browse_sheets[i].name, i, mut used)
+        let _ = try {
+            doc.command(actor, clock, omasheets.core.Command.AddSheet { name: tab_name })?
+        } catch {
+            err => fail LoadError.Document(err)
+        }
+    }
+    let book = BrowseBook {
+        label: label.clone()
+        sheets: move browse_sheets
+        cells: move cells
+        chrome: move appearance.sheets
+        occupied
+        formulas
+        first_occupied
+        workbook: move imported.workbook
+        date_system
+    }
+    let session = SpreadsheetSession {
+        document: move doc
+        actor: move actor
+        clock
+        active: 0
+        selection: .None
+        anchor: .None
+        origin_row: 0
+        origin_col: 0
+        fit_rows: VISIBLE_ROWS
+        fit_columns: VISIBLE_COLUMNS
+        formula_draft: ""
+        readonly: false
+        browse: .Some(move book)
+        native: .None
+        col_px: Map.new()
+        row_px: Map.new()
+        undo_stack: []
+        redo_stack: []
+        clipboard_tsv: ""
+        events: []
+    }
+    if !session.activate_sheet(first_occupied) {
+        let _ = session.select(0, 0)
+    }
+    move session
+}
+
+/// Reads an `.xlsx` workbook from disk and imports it into a session.
+pub fn SpreadsheetSession.open_xlsx(path: str) -> SpreadsheetSession needs { std.sys.Fs } fails { LoadError } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail LoadError.Io(std.text.show(err))
+    }
+    let label = basename_stem(path)
+    SpreadsheetSession.open_xlsx_bytes(bytes.view_of(), label)?
+}
+
+/// Opens a native `.omasheets` SQLite `EventStore` on the `main` branch.
+pub fn SpreadsheetSession.open_omasheets(
+    path: str,
+) -> SpreadsheetSession needs { omasheets.store.EventStoreBackend } fails { LoadError } {
+    let store = try {
+        omasheets.store.EventStore.open(path)?
+    } catch {
+        err => fail LoadError.Store(err)
+    }
+    defer omasheets.store.EventStore.close_quiet(move store)
+    let branch = try {
+        store.branch_id("main")?
+    } catch {
+        err => fail LoadError.Store(err)
+    }
+    let doc = try {
+        store.document(branch)?
+    } catch {
+        err => fail LoadError.Store(err)
+    }
+    if doc.sheet_order.is_empty() {
+        fail LoadError.NoSheets
+    }
+    let clock: i64 = doc.event_count.to_i64()
+    let session = SpreadsheetSession {
+        document: move doc
+        actor: omasheets.core.Actor.new(.Human, "host")
+        clock
+        active: 0
+        selection: .None
+        anchor: .None
+        origin_row: 0
+        origin_col: 0
+        fit_rows: VISIBLE_ROWS
+        fit_columns: VISIBLE_COLUMNS
+        formula_draft: ""
+        readonly: false
+        browse: .None
+        native: .Some(NativeDurable { path: path.clone(), branch })
+        col_px: Map.new()
+        row_px: Map.new()
+        undo_stack: []
+        redo_stack: []
+        clipboard_tsv: ""
+        events: []
+    }
+    if session.cell_ref(0, 0) is .Some(_) {
+        let a1 = CellAddress { row: 0, col: 0 }
+        session.selection = .Some(a1)
+        session.anchor = .Some(a1)
+        session.formula_draft = session.input_text(0, 0)
+    }
+    move session
+}
+
+// ---------------------------------------------------------------------------
+// Inspection & metadata getters
+// ---------------------------------------------------------------------------
+
+pub fn SpreadsheetSession.is_browsing(s: SpreadsheetSession) -> bool {
+    s.browse is .Some(_)
+}
+
+pub fn SpreadsheetSession.is_native_durable(s: SpreadsheetSession) -> bool {
+    s.native is .Some(_)
+}
+
+pub fn SpreadsheetSession.set_readonly(mut s: SpreadsheetSession, ro: bool) {
+    s.readonly = ro
+}
+
+pub fn SpreadsheetSession.can_undo(s: SpreadsheetSession) -> bool {
+    !s.undo_stack.is_empty()
+}
+
+pub fn SpreadsheetSession.can_redo(s: SpreadsheetSession) -> bool {
+    !s.redo_stack.is_empty()
+}
+
+pub fn SpreadsheetSession.active_sheet_id(s: SpreadsheetSession) -> Option<omasheets.core.SheetId> {
+    s.document.sheet_order.get_cloned(s.active)
+}
+
+pub fn SpreadsheetSession.workbook_name(s: SpreadsheetSession) -> str {
+    if s.browse is .Some(book) {
+        return book.label.clone()
+    }
+    s.document.name.clone()
+}
+
+pub fn SpreadsheetSession.sheet_names(s: SpreadsheetSession) -> Vec<str> {
+    let out: Vec<str> = []
+    for sh in s.document.sheet_order {
+        if s.document.sheet_name(sh) is .Some(name) {
+            out.push(name)
+        }
+    }
+    move out
+}
+
+pub fn SpreadsheetSession.active_sheet_name(s: SpreadsheetSession) -> Option<str> {
+    let .Some(sh) = s.active_sheet_id() else { return .None }
+    s.document.sheet_name(sh)
+}
+
+pub fn SpreadsheetSession.selected_a1(s: SpreadsheetSession) -> Option<str> {
+    let .Some(addr) = s.selection else { return .None }
+    .Some(format_a1(addr.row, addr.col))
+}
+
+pub fn SpreadsheetSession.selection_bounds(s: SpreadsheetSession) -> Option<CellRange> {
+    let .Some(sel) = s.selection else { return .None }
+    let anc = s.anchor ?? sel
+    .Some(CellRange {
+        start_row: if sel.row < anc.row { sel.row } else { anc.row }
+        start_col: if sel.col < anc.col { sel.col } else { anc.col }
+        end_row: if sel.row > anc.row { sel.row } else { anc.row }
+        end_col: if sel.col > anc.col { sel.col } else { anc.col }
+    })
+}
+
+pub fn SpreadsheetSession.selection_label(s: SpreadsheetSession) -> str {
+    let .Some(rng) = s.selection_bounds() else { return "—" }
+    let a = format_a1(rng.start_row, rng.start_col)
+    if rng.start_row == rng.end_row && rng.start_col == rng.end_col {
+        a
+    } else {
+        let b = format_a1(rng.end_row, rng.end_col)
+        "$a:$b"
+    }
+}
+
+pub fn SpreadsheetSession.selection_stats(s: SpreadsheetSession) -> SelectionStats {
+    let .Some(rng) = s.selection_bounds() else {
+        return SelectionStats { count: 0, numeric_count: 0, sum: 0.0, average: 0.0 }
+    }
+    let area: u64 = rng.rows() * rng.cols()
+    if area > 4096 {
+        return SelectionStats { count: area, numeric_count: 0, sum: 0.0, average: 0.0 }
+    }
+    let count: u64 = 0
+    let num_count: u64 = 0
+    let sum: f64 = 0.0
+    for r in rng.start_row..=rng.end_row {
+        for c in rng.start_col..=rng.end_col {
+            if s.cell_numeric_value(r, c) is .Some(n) {
+                count += 1
+                num_count += 1
+                sum += n
+            } else {
+                let (txt, _, _, _) = s.display_cell_basic(r, c)
+                if !txt.is_empty() {
+                    count += 1
+                }
+            }
+        }
+    }
+    let avg: f64 = if num_count > 0 { sum / num_count.to_f64() } else { 0.0 }
+    SelectionStats { count, numeric_count: num_count, sum, average: avg }
+}
+
+pub fn SpreadsheetSession.selected_style(s: SpreadsheetSession) -> ResolvedCellStyle {
+    let .Some(addr) = s.selection else { return ResolvedCellStyle.default() }
+    s.effective_cell_style(addr.row, addr.col)
+}
+
+pub fn SpreadsheetSession.selected_number_format(s: SpreadsheetSession) -> str {
+    let .Some(addr) = s.selection else { return "" }
+    s.cell_number_format(addr.row, addr.col)
+}
+
+pub fn SpreadsheetSession.show_grid_lines(s: SpreadsheetSession) -> bool {
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            if book.chrome.get_view(sh.name) is .Some(ch) {
+                return ch.show_grid_lines
+            }
+        }
+        return true
+    }
+    let .Some(sheet) = s.active_sheet_id() else { return true }
+    if (try s.document.presentation(sheet)) is .Ok(pres) {
+        return pres.show_grid_lines
+    }
+    true
+}
+
+pub fn SpreadsheetSession.frozen_panes(s: SpreadsheetSession) -> (u64, u64) {
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            if book.chrome.get_view(sh.name) is .Some(ch) {
+                return (ch.frozen_rows, ch.frozen_columns)
+            }
+        }
+        return (0, 0)
+    }
+    let .Some(sheet) = s.active_sheet_id() else { return (0, 0) }
+    if (try s.document.presentation(sheet)) is .Ok(pres) {
+        return (pres.frozen_rows, pres.frozen_columns)
+    }
+    (0, 0)
+}
+
+pub fn SpreadsheetSession.document_digest(s: SpreadsheetSession) -> str {
+    s.document.digest()
+}
+
+pub fn SpreadsheetSession.set_formula_draft(mut s: SpreadsheetSession, text: str) {
+    s.formula_draft = text.clone()
+}
+
+pub fn SpreadsheetSession.set_fit(mut s: SpreadsheetSession, rows: u32, cols: u32) {
+    let r = if rows < 1u32 { 1u32 } else if rows > VISIBLE_ROWS { VISIBLE_ROWS } else { rows }
+    let c = if cols < 1u32 { 1u32 } else if cols > VISIBLE_COLUMNS { VISIBLE_COLUMNS } else { cols }
+    s.fit_rows = r
+    s.fit_columns = c
+}
+
+pub fn SpreadsheetSession.column_labels(s: SpreadsheetSession) -> Vec<str> {
+    let out: Vec<str> = []
+    for offset in 0..VISIBLE_COLUMNS.to_u64() {
+        out.push(omasheets.core.column_letters(s.origin_col + offset))
+    }
+    move out
+}
+
+pub fn SpreadsheetSession.row_labels(s: SpreadsheetSession) -> Vec<str> {
+    let out: Vec<str> = []
+    for offset in 0..VISIBLE_ROWS.to_u64() {
+        let num: u64 = s.origin_row + offset + 1
+        out.push("$num")
+    }
+    move out
+}
+
+pub fn SpreadsheetSession.place(s: SpreadsheetSession) -> str {
+    let sheet: str = s.active_sheet_name() ?? "Sheet"
+    let cell: str = s.selection_label()
+    let origin: str = format_a1(s.origin_row, s.origin_col)
+    "$sheet · $cell · window $origin"
+}
+
+pub fn SpreadsheetSession.summary(s: SpreadsheetSession) -> str {
+    let p = s.place()
+    if s.is_browsing() {
+        if s.browse is .Some(book) {
+            let sheets_n = book.sheets.len()
+            let cells_n = book.occupied
+            let forms_n = book.formulas
+            let lbl = book.label
+            return "$lbl · $p · $sheets_n sheets · $cells_n cells · $forms_n formulas · engine values"
+        }
+    }
+    let kind: str = if s.is_native_durable() { "native" } else { "draft" }
+    let dig: str = s.document_digest()
+    let short_dig: str = if dig.len() > 8 { dig[0..8].clone() } else { dig }
+    "$p · $kind · #$short_dig"
+}
+
+// ---------------------------------------------------------------------------
+// Selection, navigation, scrolling, go-to, and find
+// ---------------------------------------------------------------------------
+
+/// Selects the absolute `(row, col)` cell on the active sheet and refreshes `formula_draft`.
+pub fn SpreadsheetSession.select(mut s: SpreadsheetSession, row: u64, col: u64) -> UiEvent {
+    s.select_ext(row, col, false)
+}
+
+/// Selects `(row, col)`, optionally extending the rectangular selection from `anchor`.
+pub fn SpreadsheetSession.select_ext(mut s: SpreadsheetSession, row: u64, col: u64, extend: bool) -> UiEvent {
+    let (rows, cols) = s.sheet_bounds()
+    if row >= rows || col >= cols {
+        let a1 = format_a1(row, col)
+        let ev = UiEvent.CommandFailed { message: "ReferenceOutOfView($a1)" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    if s.browse is .None {
+        if s.cell_ref(row, col) is .None {
+            let a1 = format_a1(row, col)
+            let ev = UiEvent.CommandFailed { message: "ReferenceOutOfView($a1)" }
+            s.events.push(ev.clone())
+            return ev
+        }
+    }
+    // Snap single-cell selection to merge anchor if clicking inside a merged range.
+    let target_row: u64 = row
+    let target_col: u64 = col
+    if !extend {
+        if s.merge_at_cell(row, col) is .Some(m) {
+            target_row = m.start_row.to_u64()
+            target_col = m.start_column.to_u64()
+        }
+    }
+    let addr = CellAddress { row: target_row, col: target_col }
+    s.selection = .Some(addr)
+    if !extend || s.anchor is .None {
+        s.anchor = .Some(addr)
+    }
+    s.formula_draft = s.input_text(target_row, target_col)
+    let sheet: str = s.active_sheet_name() ?? "Sheet"
+    let a1: str = format_a1(target_row, target_col)
+    let ev = UiEvent.SelectionChanged { sheet, a1 }
+    s.events.push(ev.clone())
+    ev
+}
+
+/// Moves the selection by `(drow, dcol)`, scrolling the viewport when needed.
+pub fn SpreadsheetSession.navigate(mut s: SpreadsheetSession, drow: i64, dcol: i64) -> UiEvent {
+    s.navigate_ext(drow, dcol, false)
+}
+
+/// Moves the selection by `(drow, dcol)`, optionally extending the rectangular selection.
+pub fn SpreadsheetSession.navigate_ext(mut s: SpreadsheetSession, drow: i64, dcol: i64, extend: bool) -> UiEvent {
+    let (rows, cols) = s.sheet_bounds()
+    let cur = s.selection ?? CellAddress { row: 0, col: 0 }
+    // Skip past merged span when stepping forward out of a merge anchor.
+    let eff_dr: i64 = drow
+    let eff_dc: i64 = dcol
+    if !extend {
+        if s.merge_at_cell(cur.row, cur.col) is .Some(m) {
+            if drow == 1 && m.end_row > m.start_row {
+                eff_dr = (m.end_row - m.start_row + 1u32).to_i64()
+            }
+            if dcol == 1 && m.end_column > m.start_column {
+                eff_dc = (m.end_column - m.start_column + 1u32).to_i64()
+            }
+        }
+    }
+    let next_row = shift_u64(cur.row, eff_dr, rows)
+    let next_col = shift_u64(cur.col, eff_dc, cols)
+    s.reveal(next_row, next_col)
+    s.select_ext(next_row, next_col, extend)
+}
+
+/// Excel / GPUI Cmd+Arrow jump: jumps to edge of contiguous occupied cells or sheet bounds.
+pub fn SpreadsheetSession.jump_navigate(mut s: SpreadsheetSession, drow: i64, dcol: i64, extend: bool) -> UiEvent {
+    let (rows, cols) = s.sheet_bounds()
+    if rows == 0 || cols == 0 {
+        return s.navigate_ext(drow, dcol, extend)
+    }
+    let cur = s.selection ?? CellAddress { row: 0, col: 0 }
+    let r: u64 = cur.row
+    let c: u64 = cur.col
+    let step_r: i64 = if drow > 0 { 1 } else if drow < 0 { -1 } else { 0 }
+    let step_c: i64 = if dcol > 0 { 1 } else if dcol < 0 { -1 } else { 0 }
+    if step_r == 0 && step_c == 0 {
+        return s.select_ext(r, c, extend)
+    }
+    let cur_occupied: bool = s.is_cell_occupied(r, c)
+    let nr = shift_u64(r, step_r, rows)
+    let nc = shift_u64(c, step_c, cols)
+    if nr == r && nc == c {
+        return s.select_ext(r, c, extend)
+    }
+    let next_occupied: bool = s.is_cell_occupied(nr, nc)
+    let target_r: u64 = nr
+    let target_c: u64 = nc
+    let max_scan: u64 = 512
+    let scanned: u64 = 0
+    if cur_occupied && next_occupied {
+        // Walk to the last occupied cell in this contiguous run.
+        while scanned < max_scan {
+            let pr = shift_u64(target_r, step_r, rows)
+            let pc = shift_u64(target_c, step_c, cols)
+            if pr == target_r && pc == target_c { break }
+            if !s.is_cell_occupied(pr, pc) { break }
+            target_r = pr
+            target_c = pc
+            scanned += 1
+        }
+    } else {
+        // Walk until we hit the next occupied cell or sheet boundary.
+        while scanned < max_scan && !s.is_cell_occupied(target_r, target_c) {
+            let pr = shift_u64(target_r, step_r, rows)
+            let pc = shift_u64(target_c, step_c, cols)
+            if pr == target_r && pc == target_c { break }
+            target_r = pr
+            target_c = pc
+            scanned += 1
+        }
+    }
+    s.reveal(target_r, target_c)
+    s.select_ext(target_r, target_c, extend)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EdgeTarget {
+    RowStart
+    RowEnd
+    SheetStart
+    SheetEnd
+}
+
+/// Navigates to Home / End / Cmd+Home / Cmd+End.
+pub fn SpreadsheetSession.navigate_edge(mut s: SpreadsheetSession, target: EdgeTarget, extend: bool) -> UiEvent {
+    let (rows, cols) = s.sheet_bounds()
+    let cur = s.selection ?? CellAddress { row: 0, col: 0 }
+    let max_r: u64 = if rows > 0 { rows - 1 } else { 0 }
+    let max_c: u64 = if cols > 0 { cols - 1 } else { 0 }
+    let (tr, tc): (u64, u64) = match target {
+        .RowStart => (cur.row, 0)
+        .RowEnd => (cur.row, max_c)
+        .SheetStart => (0, 0)
+        .SheetEnd => (max_r, max_c)
+    }
+    s.reveal(tr, tc)
+    s.select_ext(tr, tc, extend)
+}
+
+/// Parses an A1 cell or `A1:D10` range and moves selection there.
+pub fn SpreadsheetSession.go_to_ref(mut s: SpreadsheetSession, raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("Enter a cell reference such as A1 or B2:D10")
+    }
+    let (a, b_opt): (str, Option<str>) = match (try trimmed.find(":")) {
+        .Ok(colon) => (trimmed[0..colon].trim(), .Some(trimmed[(colon + 1)..trimmed.len()].trim()))
+        .Err(_) => (trimmed.clone(), .None)
+    }
+    let .Some((r1, c1)) = parse_a1_u32(a) else {
+        return .Err("Invalid cell address: $trimmed")
+    }
+    let (rows, cols) = s.sheet_bounds()
+    if r1.to_u64() >= rows || c1.to_u64() >= cols {
+        return .Err("Cell $a is outside the sheet bounds")
+    }
+    s.reveal(r1.to_u64(), c1.to_u64())
+    let _ = s.select_ext(r1.to_u64(), c1.to_u64(), false)
+    if b_opt is .Some(b) {
+        let .Some((r2, c2)) = parse_a1_u32(b) else {
+            return .Err("Invalid range end: $b")
+        }
+        if r2.to_u64() >= rows || c2.to_u64() >= cols {
+            return .Err("Cell $b is outside the sheet bounds")
+        }
+        let _ = s.select_ext(r2.to_u64(), c2.to_u64(), true)
+    }
+    .Ok(s.selection_label())
+}
+
+/// Searches values and formulas on the active sheet (case-insensitive substring).
+pub fn SpreadsheetSession.find_matches(s: SpreadsheetSession, query: str) -> Vec<FindMatch> {
+    let q = omasheets.calc.ascii_lower(query.trim())
+    let out: Vec<FindMatch> = []
+    if q.is_empty() {
+        return move out
+    }
+    if s.browse is .Some(book) {
+        let .Some(sh) = book.sheets.get_view(s.active) else { return move out }
+        for k in book.cells.keys_view() {
+            if k.0 != sh.index { continue }
+            if book.cells.lookup(k) is .Some(cell) {
+                let txt_lo = omasheets.calc.ascii_lower(cell.text)
+                let inp_lo = omasheets.calc.ascii_lower(cell.input)
+                if txt_lo.contains(q) || inp_lo.contains(q) {
+                    let r = k.1.to_u64()
+                    let c = k.2.to_u64()
+                    out.push(FindMatch { row: r, col: c, a1: format_a1(r, c), text: cell.text.clone() })
+                    if out.len() >= 200 { break }
+                }
+            }
+        }
+        return move out
+    }
+    let (rows, cols) = s.sheet_bounds()
+    let max_r = if rows > 512 { 512 } else { rows }
+    let max_c = if cols > 128 { 128 } else { cols }
+    for r in 0..max_r {
+        for c in 0..max_c {
+            let (txt, _, _, _) = s.display_cell_basic(r, c)
+            let inp = s.input_text(r, c)
+            if txt.is_empty() && inp.is_empty() { continue }
+            let txt_lo = omasheets.calc.ascii_lower(txt)
+            let inp_lo = omasheets.calc.ascii_lower(inp)
+            if txt_lo.contains(q) || inp_lo.contains(q) {
+                out.push(FindMatch { row: r, col: c, a1: format_a1(r, c), text: txt })
+                if out.len() >= 200 { return move out }
+            }
+        }
+    }
+    move out
+}
+
+/// Scrolls the viewport origin by `(drow, dcol)`, clamped to sheet bounds.
+pub fn SpreadsheetSession.scroll_by(mut s: SpreadsheetSession, drow: i64, dcol: i64) {
+    s.origin_row = offset_u64(s.origin_row, drow)
+    s.origin_col = offset_u64(s.origin_col, dcol)
+    s.clamp_origin()
+}
+
+/// Activates sheet at `idx`, resetting the viewport origin and selecting `A1` if present.
+pub fn SpreadsheetSession.activate_sheet(mut s: SpreadsheetSession, idx: u64) -> bool {
+    if idx >= s.document.sheet_order.len() {
+        return false
+    }
+    s.active = idx
+    s.origin_row = 0
+    s.origin_col = 0
+    s.selection = .None
+    s.anchor = .None
+    s.formula_draft = ""
+    let (rows, cols) = s.sheet_bounds()
+    if rows > 0 && cols > 0 {
+        if s.browse is .Some(_) || s.cell_ref(0, 0) is .Some(_) {
+            let a1 = CellAddress { row: 0, col: 0 }
+            s.selection = .Some(a1)
+            s.anchor = .Some(a1)
+            s.formula_draft = s.input_text(0, 0)
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Editing, clearing, undo/redo, clipboard, and fill
+// ---------------------------------------------------------------------------
+
+/// Commits `formula_draft` into the selected cell, recording undo history and emitting `EditCommitted` or `CommandFailed`.
+pub fn SpreadsheetSession.commit_formula(mut s: SpreadsheetSession) -> UiEvent {
+    if s.readonly {
+        let ev = UiEvent.CommandFailed { message: "workbook is read-only" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let .Some(addr) = s.selection else {
+        let ev = UiEvent.CommandFailed { message: "no cell is selected" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let source: str = s.formula_draft.clone()
+    let before: str = s.input_text(addr.row, addr.col)
+    let ev = s.write_cell_raw(addr.row, addr.col, source)
+    if ev is .EditCommitted { .. } && before != source {
+        s.push_undo(UndoEntry {
+            sheet_idx: s.active
+            cells: [CellUndoItem { row: addr.row, col: addr.col, before, after: source }]
+        })
+    }
+    ev
+}
+
+/// Clears all cells in the current selection (single cell or rectangular range).
+pub fn SpreadsheetSession.clear_selection(mut s: SpreadsheetSession) -> UiEvent {
+    if s.readonly {
+        let ev = UiEvent.CommandFailed { message: "workbook is read-only" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let .Some(rng) = s.selection_bounds() else {
+        let ev = UiEvent.CommandFailed { message: "no cell is selected" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let items: Vec<CellUndoItem> = []
+    let last_ev: Option<UiEvent> = .None
+    for r in rng.start_row..=rng.end_row {
+        for c in rng.start_col..=rng.end_col {
+            let before = s.input_text(r, c)
+            if before.is_empty() { continue }
+            let ev = s.write_cell_raw(r, c, "")
+            if ev is .CommandFailed { .. } { return ev }
+            items.push(CellUndoItem { row: r, col: c, before, after: "" })
+            last_ev = .Some(ev)
+        }
+    }
+    if !items.is_empty() {
+        s.push_undo(UndoEntry { sheet_idx: s.active, cells: move items })
+    }
+    if s.selection is .Some(addr) {
+        s.formula_draft = s.input_text(addr.row, addr.col)
+    }
+    match last_ev {
+        .Some(ev) => ev
+        .None => {
+            let sheet = s.active_sheet_name() ?? "Sheet"
+            let a1 = s.selected_a1() ?? "A1"
+            let ev = UiEvent.EditCommitted { sheet, a1, source: "" }
+            s.events.push(ev.clone())
+            ev
+        }
+    }
+}
+
+/// Copies the current selection into the internal TSV clipboard buffer using `pkg/csv` (`csv.Options.tsv()`).
+pub fn SpreadsheetSession.copy_selection(mut s: SpreadsheetSession) -> Option<str> {
+    let .Some(rng) = s.selection_bounds() else { return .None }
+    let opts = csv.Options.tsv()
+    let out = std.bytes.Bytes.new()
+    for r in rng.start_row..=rng.end_row {
+        if r > rng.start_row { out.push_byte('\n') }
+        for c in rng.start_col..=rng.end_col {
+            if c > rng.start_col { out.push_byte('\t') }
+            let inp = s.input_text(r, c)
+            csv.write_field(mut out, std.bytes.of_str(inp).view_of(), opts)
+        }
+    }
+    let tsv = out.to_str() ?? ""
+    s.clipboard_tsv = tsv.clone()
+    .Some(move tsv)
+}
+
+/// Cuts the current selection (copies TSV then clears cells).
+pub fn SpreadsheetSession.cut_selection(mut s: SpreadsheetSession) -> Option<str> {
+    if s.readonly { return .None }
+    let copied = s.copy_selection()
+    if copied is .Some(_) {
+        let _ = s.clear_selection()
+    }
+    copied
+}
+
+/// Pastes TSV text (or internal clipboard if `override_tsv` is empty) at the top-left of the selection
+/// using `pkg/csv` (`csv.Options.tsv()`).
+pub fn SpreadsheetSession.paste_tsv(mut s: SpreadsheetSession, override_tsv: str) -> UiEvent {
+    if s.readonly {
+        let ev = UiEvent.CommandFailed { message: "workbook is read-only" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let text: str = if !override_tsv.is_empty() { override_tsv.clone() } else { s.clipboard_tsv.clone() }
+    if text.is_empty() {
+        let ev = UiEvent.CommandFailed { message: "clipboard is empty" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let .Some(rng) = s.selection_bounds() else {
+        let ev = UiEvent.CommandFailed { message: "no cell is selected" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let (max_rows, max_cols) = s.sheet_bounds()
+    let opts = csv.Options.tsv()
+    let raw = std.bytes.of_str(text)
+    let cursor = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+    let items: Vec<CellUndoItem> = []
+    let last_ev: Option<UiEvent> = .None
+    let dr: u64 = 0
+    loop {
+        let row: u64 = rng.start_row + dr
+        if row >= max_rows { break }
+        rec.clear()
+        let next_res: Result<Option<csv.Row>, csv.Error> = try cursor.next_record(raw.view_of(), opts, mut rec)
+        let .Ok(.Some(_)) = next_res else { break }
+        for dc in 0..rec.len() {
+            let col: u64 = rng.start_col + dc
+            if col >= max_cols { break }
+            let val: str = match (try std.text.from_utf8_slice(rec.field(dc))) {
+                .Ok(v) => move v
+                .Err(_) => return UiEvent.CommandFailed { message: "clipboard contains invalid UTF-8" }
+            }
+            let before = s.input_text(row, col)
+            let ev = s.write_cell_raw(row, col, val)
+            if ev is .CommandFailed { .. } { return ev }
+            if before != val {
+                items.push(CellUndoItem { row, col, before, after: val.clone() })
+            }
+            last_ev = .Some(ev)
+        }
+        dr += 1
+    }
+    if !items.is_empty() {
+        s.push_undo(UndoEntry { sheet_idx: s.active, cells: move items })
+    }
+    if s.selection is .Some(addr) {
+        s.formula_draft = s.input_text(addr.row, addr.col)
+    }
+    match last_ev {
+        .Some(ev) => ev
+        .None => UiEvent.CommandFailed { message: "nothing pasted" }
+    }
+}
+
+/// Fill down (`Ctrl+D`): copies top row of selection (or cell above if 1 row selected) across selection.
+pub fn SpreadsheetSession.fill_down(mut s: SpreadsheetSession) -> UiEvent {
+    if s.readonly {
+        let ev = UiEvent.CommandFailed { message: "workbook is read-only" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let .Some(rng) = s.selection_bounds() else {
+        let ev = UiEvent.CommandFailed { message: "no cell is selected" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let items: Vec<CellUndoItem> = []
+    let last_ev: Option<UiEvent> = .None
+    if rng.rows() == 1 {
+        if rng.start_row == 0 {
+            return UiEvent.CommandFailed { message: "no row above to fill from" }
+        }
+        let src_r = rng.start_row - 1
+        for c in rng.start_col..=rng.end_col {
+            let src = s.input_text(src_r, c)
+            let before = s.input_text(rng.start_row, c)
+            let ev = s.write_cell_raw(rng.start_row, c, src)
+            if ev is .CommandFailed { .. } { return ev }
+            if before != src { items.push(CellUndoItem { row: rng.start_row, col: c, before, after: src }) }
+            last_ev = .Some(ev)
+        }
+    } else {
+        for c in rng.start_col..=rng.end_col {
+            let src = s.input_text(rng.start_row, c)
+            for r in (rng.start_row + 1)..=rng.end_row {
+                let before = s.input_text(r, c)
+                let ev = s.write_cell_raw(r, c, src)
+                if ev is .CommandFailed { .. } { return ev }
+                if before != src { items.push(CellUndoItem { row: r, col: c, before, after: src.clone() }) }
+                last_ev = .Some(ev)
+            }
+        }
+    }
+    if !items.is_empty() {
+        s.push_undo(UndoEntry { sheet_idx: s.active, cells: move items })
+    }
+    if s.selection is .Some(addr) {
+        s.formula_draft = s.input_text(addr.row, addr.col)
+    }
+    last_ev ?? UiEvent.CommandFailed { message: "nothing filled" }
+}
+
+/// Fill right (`Ctrl+R`): copies leftmost column of selection (or cell to left if 1 col selected).
+pub fn SpreadsheetSession.fill_right(mut s: SpreadsheetSession) -> UiEvent {
+    if s.readonly {
+        let ev = UiEvent.CommandFailed { message: "workbook is read-only" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let .Some(rng) = s.selection_bounds() else {
+        let ev = UiEvent.CommandFailed { message: "no cell is selected" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let items: Vec<CellUndoItem> = []
+    let last_ev: Option<UiEvent> = .None
+    if rng.cols() == 1 {
+        if rng.start_col == 0 {
+            return UiEvent.CommandFailed { message: "no column to the left to fill from" }
+        }
+        let src_c = rng.start_col - 1
+        for r in rng.start_row..=rng.end_row {
+            let src = s.input_text(r, src_c)
+            let before = s.input_text(r, rng.start_col)
+            let ev = s.write_cell_raw(r, rng.start_col, src)
+            if ev is .CommandFailed { .. } { return ev }
+            if before != src { items.push(CellUndoItem { row: r, col: rng.start_col, before, after: src }) }
+            last_ev = .Some(ev)
+        }
+    } else {
+        for r in rng.start_row..=rng.end_row {
+            let src = s.input_text(r, rng.start_col)
+            for c in (rng.start_col + 1)..=rng.end_col {
+                let before = s.input_text(r, c)
+                let ev = s.write_cell_raw(r, c, src)
+                if ev is .CommandFailed { .. } { return ev }
+                if before != src { items.push(CellUndoItem { row: r, col: c, before, after: src.clone() }) }
+                last_ev = .Some(ev)
+            }
+        }
+    }
+    if !items.is_empty() {
+        s.push_undo(UndoEntry { sheet_idx: s.active, cells: move items })
+    }
+    if s.selection is .Some(addr) {
+        s.formula_draft = s.input_text(addr.row, addr.col)
+    }
+    last_ev ?? UiEvent.CommandFailed { message: "nothing filled" }
+}
+
+/// Undoes the most recent cell edit / clear / paste / fill batch.
+pub fn SpreadsheetSession.undo(mut s: SpreadsheetSession) -> bool {
+    if s.readonly || s.undo_stack.is_empty() { return false }
+    let entry = s.undo_stack.pop() catch { std.NotFound {} => return false }
+    if entry.sheet_idx != s.active {
+        let _ = s.activate_sheet(entry.sheet_idx)
+    }
+    for item in entry.cells {
+        let _ = s.write_cell_raw(item.row, item.col, item.before)
+    }
+    if !entry.cells.is_empty() {
+        let first = entry.cells[0]
+        let _ = s.select(first.row, first.col)
+    }
+    s.redo_stack.push(move entry)
+    true
+}
+
+/// Redoes the most recently undone edit batch.
+pub fn SpreadsheetSession.redo(mut s: SpreadsheetSession) -> bool {
+    if s.readonly || s.redo_stack.is_empty() { return false }
+    let entry = s.redo_stack.pop() catch { std.NotFound {} => return false }
+    if entry.sheet_idx != s.active {
+        let _ = s.activate_sheet(entry.sheet_idx)
+    }
+    for item in entry.cells {
+        let _ = s.write_cell_raw(item.row, item.col, item.after)
+    }
+    if !entry.cells.is_empty() {
+        let first = entry.cells[0]
+        let _ = s.select(first.row, first.col)
+    }
+    s.undo_stack.push(move entry)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Formatting, presentation, merge, freeze, gridlines, and structural edits
+// ---------------------------------------------------------------------------
+
+pub enum StylePatch {
+    ToggleBold
+    ToggleItalic
+    ToggleUnderline
+    ToggleWrap
+    SetAlignment(omasheets.core.Alignment)
+    SetNumberFormat(str)
+    SetFill(Option<u32>)
+    SetFontColor(Option<u32>)
+    CycleBorder
+    ClearFormatting
+}
+
+/// Applies a formatting patch to every cell in the active selection (works on both native and XLSX browse sessions).
+pub fn SpreadsheetSession.apply_style_patch(mut s: SpreadsheetSession, patch: StylePatch) -> Option<UiEvent> {
+    if s.readonly {
+        let ev = UiEvent.CommandFailed { message: "workbook is read-only" }
+        s.events.push(ev.clone())
+        return .Some(ev)
+    }
+    let .Some(rng) = s.selection_bounds() else {
+        let ev = UiEvent.CommandFailed { message: "no cell is selected" }
+        s.events.push(ev.clone())
+        return .Some(ev)
+    }
+    let cur = s.selected_style()
+    let next_bold: bool = !cur.bold
+    let next_italic: bool = !cur.italic
+    let next_underline: bool = !cur.underline
+    let next_wrap: bool = !cur.wrap
+    let next_border: omasheets.core.Border = match cur.border {
+        .None => .All
+        .All => .Bottom
+        .Bottom => .None
+    }
+
+    if s.browse is .Some(_) {
+        let b_opt = std.mem.replace(mut s.browse, .None)
+        let .Some(book) = move b_opt else { return .None }
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            let sh_name = sh.name.clone()
+            let sh_idx = sh.index
+            let chrome = match book.chrome.remove(sh_name) {
+                .Some(existing) => move existing
+                .None => SheetChrome.empty(sh_name)
+            }
+            for r in rng.start_row..=rng.end_row {
+                for c in rng.start_col..=rng.end_col {
+                    let r32 = r.to_u32()
+                    let c32 = c.to_u32()
+                    let st = chrome.cell_styles.lookup((r32, c32)) ?? ResolvedCellStyle.default()
+                    match patch {
+                        .ToggleBold => { st.bold = next_bold }
+                        .ToggleItalic => { st.italic = next_italic }
+                        .ToggleUnderline => { st.underline = next_underline }
+                        .ToggleWrap => { st.wrap = next_wrap }
+                        .SetAlignment(al) => { st.alignment = al }
+                        .SetNumberFormat(code) => {
+                            book.set_cell_number_format(sh_idx, r32, c32, code)
+                        }
+                        .SetFill(opt_rgb) => { st.fill = opt_rgb }
+                        .SetFontColor(opt_rgb) => { st.font = opt_rgb }
+                        .CycleBorder => { st.border = next_border }
+                        .ClearFormatting => {
+                            st = ResolvedCellStyle.default()
+                            book.set_cell_number_format(sh_idx, r32, c32, "")
+                        }
+                    }
+                    if st.is_plain() {
+                        let _ = chrome.cell_styles.remove((r32, c32))
+                    } else {
+                        chrome.cell_styles.insert((r32, c32), st)
+                    }
+                }
+            }
+            book.chrome.insert(sh_name, move chrome)
+        }
+        s.browse = .Some(move book)
+        return .None
+    }
+
+    let .Some(sheet) = s.active_sheet_id() else {
+        return .Some(UiEvent.CommandFailed { message: "no active sheet" })
+    }
+    let pres = match (try s.document.presentation(sheet)) {
+        .Ok(p) => move p
+        .Err(_) => omasheets.core.SheetPresentation.default()
+    }
+    for r in rng.start_row..=rng.end_row {
+        for c in rng.start_col..=rng.end_col {
+            let .Some(cref) = s.cell_ref(r, c) else { continue }
+            let st = match pres.cell(cref) {
+                .Some(pc) => pc.style
+                .None => omasheets.core.CellStyle.default()
+            }
+            match patch {
+                .ToggleBold => { st.bold = next_bold }
+                .ToggleItalic => { st.italic = next_italic }
+                .ToggleUnderline => { st.underline = next_underline }
+                .ToggleWrap => { st.wrap = next_wrap }
+                .SetAlignment(al) => { st.alignment = al }
+                .SetNumberFormat(code) => { st.number_format = code.clone() }
+                .SetFill(opt_rgb) => {
+                    st.background = match opt_rgb {
+                        .Some(rgb) => .Some(format_hex_rgb(rgb))
+                        .None => .None
+                    }
+                }
+                .SetFontColor(opt_rgb) => {
+                    st.foreground = match opt_rgb {
+                        .Some(rgb) => .Some(format_hex_rgb(rgb))
+                        .None => .None
+                    }
+                }
+                .CycleBorder => { st.border = next_border }
+                .ClearFormatting => { st = omasheets.core.CellStyle.default() }
+            }
+            pres.set_cell_style(cref, move st)
+        }
+    }
+    s.apply_command(.SetPresentation { sheet, presentation: move pres })
+}
+
+/// Toggles merge/unmerge on the active rectangular selection.
+pub fn SpreadsheetSession.toggle_merge_selection(mut s: SpreadsheetSession) -> Option<UiEvent> {
+    if s.readonly {
+        return .Some(UiEvent.CommandFailed { message: "workbook is read-only" })
+    }
+    let .Some(rng) = s.selection_bounds() else {
+        return .Some(UiEvent.CommandFailed { message: "no cell is selected" })
+    }
+    if s.browse is .Some(_) {
+        let b_opt = std.mem.replace(mut s.browse, .None)
+        let .Some(book) = move b_opt else { return .None }
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            let sh_name = sh.name.clone()
+            let chrome = match book.chrome.remove(sh_name) {
+                .Some(existing) => move existing
+                .None => SheetChrome.empty(sh_name)
+            }
+            let kept: Vec<MergeRect> = []
+            let removed_any: bool = false
+            for m in chrome.merges {
+                let overlaps = !(m.end_row.to_u64() < rng.start_row
+                    || m.start_row.to_u64() > rng.end_row
+                    || m.end_column.to_u64() < rng.start_col
+                    || m.start_column.to_u64() > rng.end_col)
+                if overlaps {
+                    removed_any = true
+                } else {
+                    kept.push(m)
+                }
+            }
+            if !removed_any && (rng.rows() > 1 || rng.cols() > 1) {
+                kept.push(MergeRect {
+                    start_row: rng.start_row.to_u32()
+                    start_column: rng.start_col.to_u32()
+                    end_row: rng.end_row.to_u32()
+                    end_column: rng.end_col.to_u32()
+                })
+            }
+            chrome.merges = move kept
+            book.chrome.insert(sh_name, move chrome)
+        }
+        s.browse = .Some(move book)
+        return .None
+    }
+    let .Some(sheet) = s.active_sheet_id() else { return .None }
+    let .Some(all_rows) = s.document.rows(sheet) else { return .None }
+    let .Some(all_cols) = s.document.columns(sheet) else { return .None }
+    let pres = match (try s.document.presentation(sheet)) {
+        .Ok(p) => move p
+        .Err(_) => omasheets.core.SheetPresentation.default()
+    }
+    let target_rows: Vec<omasheets.core.RowId> = []
+    for r in rng.start_row..=rng.end_row {
+        if all_rows.get_cloned(r) is .Some(rid) { target_rows.push(rid) }
+    }
+    let target_cols: Vec<omasheets.core.ColumnId> = []
+    for c in rng.start_col..=rng.end_col {
+        if all_cols.get_cloned(c) is .Some(cid) { target_cols.push(cid) }
+    }
+    let kept: Vec<omasheets.core.Region> = []
+    let removed_any: bool = false
+    for m in pres.merges {
+        let hit: bool = false
+        for tr in target_rows {
+            for tc in target_cols {
+                if m.contains(tr, tc) { hit = true }
+            }
+        }
+        if hit { removed_any = true } else { kept.push(m.clone()) }
+    }
+    if !removed_any && (target_rows.len() > 1 || target_cols.len() > 1) {
+        kept.push(omasheets.core.Region { rows: move target_rows, columns: move target_cols })
+    }
+    pres.merges = move kept
+    s.apply_command(.SetPresentation { sheet, presentation: move pres })
+}
+
+/// Toggles gridlines visibility on the active sheet.
+pub fn SpreadsheetSession.toggle_grid_lines(mut s: SpreadsheetSession) -> Option<UiEvent> {
+    if s.readonly { return .Some(UiEvent.CommandFailed { message: "workbook is read-only" }) }
+    let next_vis: bool = !s.show_grid_lines()
+    if s.browse is .Some(_) {
+        let b_opt = std.mem.replace(mut s.browse, .None)
+        let .Some(book) = move b_opt else { return .None }
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            let sh_name = sh.name.clone()
+            let chrome = match book.chrome.remove(sh_name) {
+                .Some(existing) => move existing
+                .None => SheetChrome.empty(sh_name)
+            }
+            chrome.show_grid_lines = next_vis
+            book.chrome.insert(sh_name, move chrome)
+        }
+        s.browse = .Some(move book)
+        return .None
+    }
+    let .Some(sheet) = s.active_sheet_id() else { return .None }
+    let pres = match (try s.document.presentation(sheet)) {
+        .Ok(p) => move p
+        .Err(_) => omasheets.core.SheetPresentation.default()
+    }
+    pres.show_grid_lines = next_vis
+    s.apply_command(.SetPresentation { sheet, presentation: move pres })
+}
+
+/// Freezes panes at the current selection (or unfreezes if already frozen).
+pub fn SpreadsheetSession.toggle_freeze_panes(mut s: SpreadsheetSession) -> Option<UiEvent> {
+    if s.readonly { return .Some(UiEvent.CommandFailed { message: "workbook is read-only" }) }
+    let (fr, fc) = s.frozen_panes()
+    let (next_r, next_c): (u64, u64) = if fr > 0 || fc > 0 {
+        (0, 0)
+    } else if s.selection is .Some(addr) && (addr.row > 0 || addr.col > 0) {
+        (addr.row, addr.col)
+    } else {
+        (1, 0)
+    }
+    if s.browse is .Some(_) {
+        let b_opt = std.mem.replace(mut s.browse, .None)
+        let .Some(book) = move b_opt else { return .None }
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            let sh_name = sh.name.clone()
+            let chrome = match book.chrome.remove(sh_name) {
+                .Some(existing) => move existing
+                .None => SheetChrome.empty(sh_name)
+            }
+            chrome.frozen_rows = next_r
+            chrome.frozen_columns = next_c
+            book.chrome.insert(sh_name, move chrome)
+        }
+        s.browse = .Some(move book)
+        return .None
+    }
+    let .Some(sheet) = s.active_sheet_id() else { return .None }
+    let pres = match (try s.document.presentation(sheet)) {
+        .Ok(p) => move p
+        .Err(_) => omasheets.core.SheetPresentation.default()
+    }
+    pres.frozen_rows = next_r
+    pres.frozen_columns = next_c
+    s.apply_command(.SetPresentation { sheet, presentation: move pres })
+}
+
+/// Adds a new blank sheet with a unique name and activates it (native/draft workbooks).
+pub fn SpreadsheetSession.add_new_sheet(mut s: SpreadsheetSession) -> Option<UiEvent> {
+    if s.readonly { return .Some(UiEvent.CommandFailed { message: "workbook is read-only" }) }
+    if s.browse is .Some(_) {
+        return .Some(UiEvent.CommandFailed { message: "adding sheets is only supported in native workbooks" })
+    }
+    let used: Set<str> = Set.new()
+    for name in s.sheet_names() {
+        let _ = used.insert(name.clone())
+    }
+    let n: u64 = s.document.sheet_order.len() + 1
+    let cand: str = loop (k: u64 = n) {
+        let trial = "Sheet $k"
+        if !used.contains(trial) { break trial }
+        continue(k + 1)
+    }
+    if s.apply_command(.AddSheet { name: cand }) is .Some(err) {
+        return .Some(err)
+    }
+    let new_idx: u64 = s.document.sheet_order.len() - 1
+    if s.document.sheet_order.get_cloned(new_idx) is .Some(sheet) {
+        let _ = s.apply_command(.AddColumns { sheet, count: BACKING_COLUMNS, at: 0 })
+        let _ = s.apply_command(.AddRows { sheet, count: BACKING_ROWS, at: 0, table: .None })
+    }
+    let _ = s.activate_sheet(new_idx)
+    .None
+}
+
+/// Inserts rows above the selection (native/draft workbooks).
+pub fn SpreadsheetSession.insert_rows_at_selection(mut s: SpreadsheetSession) -> Option<UiEvent> {
+    if s.browse is .Some(_) {
+        return .Some(UiEvent.CommandFailed { message: "row insertion is only supported in native workbooks" })
+    }
+    let .Some(sheet) = s.active_sheet_id() else { return .None }
+    let .Some(rng) = s.selection_bounds() else { return .None }
+    s.apply_command(.AddRows { sheet, count: rng.rows(), at: rng.start_row, table: .None })
+}
+
+/// Inserts columns before the selection (native/draft workbooks).
+pub fn SpreadsheetSession.insert_cols_at_selection(mut s: SpreadsheetSession) -> Option<UiEvent> {
+    if s.browse is .Some(_) {
+        return .Some(UiEvent.CommandFailed { message: "column insertion is only supported in native workbooks" })
+    }
+    let .Some(sheet) = s.active_sheet_id() else { return .None }
+    let .Some(rng) = s.selection_bounds() else { return .None }
+    s.apply_command(.AddColumns { sheet, count: rng.cols(), at: rng.start_col })
+}
+
+/// Applies one `omasheets.core.Command`. Rejection emits `CommandFailed` without mutating the document.
+pub fn SpreadsheetSession.apply_command(
+    mut s: SpreadsheetSession,
+    cmd: omasheets.core.Command,
+) -> Option<UiEvent> {
+    if s.readonly {
+        let ev = UiEvent.CommandFailed { message: "workbook is read-only" }
+        s.events.push(ev.clone())
+        return .Some(ev)
+    }
+    s.clock += 1
+    let res = try s.document.command(s.actor, s.clock, cmd)
+    match res {
+        .Ok(_) => {
+            s.clamp_view()
+            if s.selection is .Some(addr) {
+                s.formula_draft = s.input_text(addr.row, addr.col)
+            }
+            .None
+        }
+        .Err(err) => {
+            let ev = UiEvent.CommandFailed { message: err.message() }
+            s.events.push(ev.clone())
+            .Some(ev)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Viewport projection & sizing
+// ---------------------------------------------------------------------------
+
+/// Projects all `VISIBLE_ROWS * VISIBLE_COLUMNS` cells in the current viewport.
+pub fn SpreadsheetSession.visible_cells(s: SpreadsheetSession) -> Vec<VisibleCell> {
+    let rows_n: u64 = VISIBLE_ROWS.to_u64()
+    let cols_n: u64 = VISIBLE_COLUMNS.to_u64()
+    let out: Vec<VisibleCell> = Vec.with_capacity(rows_n * cols_n)
+    let sel_rng = s.selection_bounds()
+    for r_off in 0..rows_n {
+        let row: u64 = s.origin_row + r_off
+        for c_off in 0..cols_n {
+            let col: u64 = s.origin_col + c_off
+            let selected: bool = match s.selection {
+                .Some(addr) => addr.row == row && addr.col == col
+                .None => false
+            }
+            let in_selection: bool = match sel_rng {
+                .Some(rng) => rng.contains(row, col)
+                .None => false
+            }
+            let (text, numeric, is_formula, format_color) = s.display_cell_basic(row, col)
+            let st = s.effective_cell_style(row, col)
+            let font_final: Option<u32> = match format_color {
+                .Some(fc) => .Some(fc)
+                .None => st.font
+            }
+            let note = s.cell_note_text(row, col)
+            let (merged, covered, span_c, span_r): (bool, bool, u64, u64) = match s.merge_at_cell(row, col) {
+                .Some(m) => {
+                    let is_anchor = m.start_row.to_u64() == row && m.start_column.to_u64() == col
+                    let sc = (m.end_column - m.start_column + 1u32).to_u64()
+                    let sr = (m.end_row - m.start_row + 1u32).to_u64()
+                    (true, !is_anchor, if is_anchor { sc } else { 1 }, if is_anchor { sr } else { 1 })
+                }
+                .None => (false, false, 1, 1)
+            }
+            out.push(VisibleCell {
+                row
+                col
+                text
+                numeric
+                is_formula
+                selected
+                in_selection
+                fill: st.fill
+                font: font_final
+                bold: st.bold
+                italic: st.italic
+                underline: st.underline
+                font_size: st.font_size
+                alignment: st.alignment
+                border: st.border
+                wrap: st.wrap
+                note
+                merged
+                covered
+                merge_col_span: span_c
+                merge_row_span: span_r
+            })
+        }
+    }
+    move out
+}
+
+pub fn SpreadsheetSession.col_width_px(s: SpreadsheetSession, col: u64) -> f32 {
+    if s.col_px.lookup((s.active, col)) is .Some(w) {
+        return w
+    }
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            if book.chrome.get_view(sh.name) is .Some(ch) {
+                if ch.column_width_chars(col.to_u32()) is .Some(w_chars) {
+                    return clamp_f32((w_chars * 8.0).to_f32(), MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX)
+                }
+            }
+        }
+        return DEFAULT_COL_WIDTH_PX
+    }
+    if s.active_sheet_id() is .Some(sheet) {
+        if s.document.columns(sheet) is .Some(cols) {
+            if cols.get_cloned(col) is .Some(col_id) {
+                if (try s.document.presentation(sheet)) is .Ok(pres) {
+                    if pres.column_width(col_id) is .Some(w_chars) {
+                        return clamp_f32((w_chars * 8.0).to_f32(), MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX)
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_COL_WIDTH_PX
+}
+
+pub fn SpreadsheetSession.row_height_px(s: SpreadsheetSession, row: u64) -> f32 {
+    if s.row_px.lookup((s.active, row)) is .Some(h) {
+        return h
+    }
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            if book.chrome.get_view(sh.name) is .Some(ch) {
+                if ch.row_height_pts(row.to_u32()) is .Some(pts) {
+                    return clamp_f32((pts * (24.0 / 15.0)).to_f32(), MIN_ROW_HEIGHT_PX, MAX_ROW_HEIGHT_PX)
+                }
+            }
+        }
+        return DEFAULT_ROW_HEIGHT_PX
+    }
+    if s.active_sheet_id() is .Some(sheet) {
+        if s.document.rows(sheet) is .Some(rows) {
+            if rows.get_cloned(row) is .Some(row_id) {
+                if (try s.document.presentation(sheet)) is .Ok(pres) {
+                    if pres.row_height(row_id) is .Some(pts) {
+                        return clamp_f32((pts * (24.0 / 15.0)).to_f32(), MIN_ROW_HEIGHT_PX, MAX_ROW_HEIGHT_PX)
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_ROW_HEIGHT_PX
+}
+
+pub fn SpreadsheetSession.set_col_width_px(mut s: SpreadsheetSession, col: u64, px: f32) {
+    s.col_px.insert((s.active, col), clamp_f32(px, MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX))
+}
+
+pub fn SpreadsheetSession.set_row_height_px(mut s: SpreadsheetSession, row: u64, px: f32) {
+    s.row_px.insert((s.active, row), clamp_f32(px, MIN_ROW_HEIGHT_PX, MAX_ROW_HEIGHT_PX))
+}
+
+/// Autofits `col` to the widest displayed value in that column (8 px/char + 18 px padding).
+pub fn SpreadsheetSession.autofit_column(mut s: SpreadsheetSession, col: u64) {
+    let longest: u64 = 0
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            let col32 = col.to_u32()
+            for k in book.cells.keys_view() {
+                if k.0 == sh.index && k.2 == col32 {
+                    if book.cells.lookup(k) is .Some(cell) {
+                        if cell.text.len() > longest { longest = cell.text.len() }
+                    }
+                }
+            }
+        }
+    } else {
+        let (rows, _) = s.sheet_bounds()
+        let scan_rows = if rows > 256 { 256 } else { rows }
+        for r in 0..scan_rows {
+            let (txt, _, _, _) = s.display_cell_basic(r, col)
+            if txt.len() > longest { longest = txt.len() }
+        }
+    }
+    let px: f32 = longest.to_f32() * 8.0 + 18.0
+    s.set_col_width_px(col, if px < 54.0 { 54.0 } else { px })
+}
+
+/// Restores default single-line height on double-click of row edge.
+pub fn SpreadsheetSession.autofit_row(mut s: SpreadsheetSession, row: u64) {
+    s.set_row_height_px(row, DEFAULT_ROW_HEIGHT_PX)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn SpreadsheetSession.push_undo(mut s: SpreadsheetSession, move entry: UndoEntry) {
+    s.redo_stack.clear()
+    if s.undo_stack.len() >= MAX_UNDO_HISTORY {
+        // Drop oldest entry by rebuilding bounded tail
+        let next: Vec<UndoEntry> = []
+        for i in 1..s.undo_stack.len() {
+            next.push(s.undo_stack[i].clone())
+        }
+        s.undo_stack = move next
+    }
+    s.undo_stack.push(move entry)
+}
+
+priv fn SpreadsheetSession.write_cell_raw(mut s: SpreadsheetSession, row: u64, col: u64, source: str) -> UiEvent {
+    let a1: str = format_a1(row, col)
+    let sheet_name: str = s.active_sheet_name() ?? "Sheet"
+    if s.browse is .Some(_) {
+        let b_opt = std.mem.replace(mut s.browse, .None)
+        let .Some(book) = move b_opt else {
+            let ev = UiEvent.CommandFailed { message: "the opened workbook has no sheet" }
+            s.events.push(ev.clone())
+            return ev
+        }
+        let apply_res = try book.apply_input(s.active, row.to_u32(), col.to_u32(), source)
+        s.browse = .Some(move book)
+        match apply_res {
+            .Ok(_) => {
+                let ev = UiEvent.EditCommitted { sheet: sheet_name, a1, source: source.clone() }
+                s.events.push(ev.clone())
+                return ev
+            }
+            .Err(err) => {
+                let ev = UiEvent.CommandFailed { message: std.text.show(err) }
+                s.events.push(ev.clone())
+                return ev
+            }
+        }
+    }
+    let .Some(sheet) = s.active_sheet_id() else {
+        let ev = UiEvent.CommandFailed { message: "the document has no sheet" }
+        s.events.push(ev.clone())
+        return ev
+    }
+    let cmd = cell_command(sheet, a1, source)
+    if s.apply_command(cmd) is .Some(fail_ev) {
+        return fail_ev
+    }
+    s.formula_draft = source.clone()
+    let ev = UiEvent.EditCommitted { sheet: sheet_name, a1, source: source.clone() }
+    s.events.push(ev.clone())
+    ev
+}
+
+priv fn SpreadsheetSession.cell_ref(s: SpreadsheetSession, row: u64, col: u64) -> Option<omasheets.core.CellRef> {
+    let .Some(sheet) = s.active_sheet_id() else { return .None }
+    let .Some(rows) = s.document.rows(sheet) else { return .None }
+    let .Some(cols) = s.document.columns(sheet) else { return .None }
+    let .Some(row_id) = rows.get_cloned(row) else { return .None }
+    let .Some(col_id) = cols.get_cloned(col) else { return .None }
+    .Some(omasheets.core.CellRef { sheet, row: row_id, column: col_id })
+}
+
+priv fn SpreadsheetSession.sheet_bounds(s: SpreadsheetSession) -> (u64, u64) {
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            let r = max_u64(max_u64(sh.rows, VISIBLE_ROWS.to_u64()), 1)
+            let c = max_u64(max_u64(sh.columns, VISIBLE_COLUMNS.to_u64()), 1)
+            return (r, c)
+        }
+    }
+    let .Some(sheet) = s.active_sheet_id() else { return (0, 0) }
+    let rows = match s.document.rows(sheet) {
+        .Some(rs) => rs.len()
+        .None => 0
+    }
+    let cols = match s.document.columns(sheet) {
+        .Some(cs) => cs.len()
+        .None => 0
+    }
+    (rows, cols)
+}
+
+priv fn SpreadsheetSession.is_cell_occupied(s: SpreadsheetSession, row: u64, col: u64) -> bool {
+    let (txt, _, _, _) = s.display_cell_basic(row, col)
+    !txt.is_empty()
+}
+
+priv fn SpreadsheetSession.cell_numeric_value(s: SpreadsheetSession, row: u64, col: u64) -> Option<f64> {
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            let cid = omasheets.calc.CellId { sheet: sh.index, row: row.to_u32(), column: col.to_u32() }
+            if book.workbook.value(cid) is .Number(n) && n.is_finite() {
+                return .Some(n)
+            }
+        }
+        return .None
+    }
+    let .Some(cref) = s.cell_ref(row, col) else { return .None }
+    if s.document.value(cref) is .Number(n) && n.is_finite() {
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn SpreadsheetSession.cell_number_format(s: SpreadsheetSession, row: u64, col: u64) -> str {
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            if book.cells.lookup((sh.index, row.to_u32(), col.to_u32())) is .Some(cell) {
+                return cell.format_code.clone()
+            }
+        }
+        return ""
+    }
+    let .Some(cref) = s.cell_ref(row, col) else { return "" }
+    if (try s.document.presentation(cref.sheet)) is .Ok(pres) {
+        if pres.cell(cref) is .Some(pc) {
+            return pc.style.number_format.clone()
+        }
+    }
+    ""
+}
+
+priv fn SpreadsheetSession.effective_cell_style(s: SpreadsheetSession, row: u64, col: u64) -> ResolvedCellStyle {
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            if book.chrome.get_view(sh.name) is .Some(ch) {
+                return ch.style_at(row.to_u32(), col.to_u32()) ?? ResolvedCellStyle.default()
+            }
+        }
+        return ResolvedCellStyle.default()
+    }
+    let .Some(cref) = s.cell_ref(row, col) else { return ResolvedCellStyle.default() }
+    let res = ResolvedCellStyle.default()
+    if (try s.document.presentation(cref.sheet)) is .Ok(pres) {
+        if pres.cell(cref) is .Some(pc) {
+            res = resolved_from_core_style(pc.style)
+        }
+        // Apply conditional formatting rules if this cell holds a matching number.
+        if s.document.value(cref) is .Number(num) {
+            for rule in pres.conditional {
+                if rule.range.contains(cref.row, cref.column) {
+                    let matched: bool = match rule.comparison {
+                        .Greater => num > rule.value
+                        .Less => num < rule.value
+                        .Equal => num == rule.value
+                    }
+                    if matched {
+                        let cond_st = resolved_from_core_style(rule.style)
+                        if cond_st.fill is .Some(_) { res.fill = cond_st.fill }
+                        if cond_st.font is .Some(_) { res.font = cond_st.font }
+                        if cond_st.bold { res.bold = true }
+                        if cond_st.italic { res.italic = true }
+                        if cond_st.underline { res.underline = true }
+                    }
+                }
+            }
+        }
+    }
+    res
+}
+
+priv fn SpreadsheetSession.cell_note_text(s: SpreadsheetSession, row: u64, col: u64) -> str {
+    if s.browse is .Some(_) { return "" }
+    let .Some(cref) = s.cell_ref(row, col) else { return "" }
+    if (try s.document.presentation(cref.sheet)) is .Ok(pres) {
+        if pres.cell(cref) is .Some(pc) {
+            return pc.note.clone()
+        }
+    }
+    ""
+}
+
+priv fn SpreadsheetSession.merge_at_cell(s: SpreadsheetSession, row: u64, col: u64) -> Option<MergeRect> {
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            if book.chrome.get_view(sh.name) is .Some(ch) {
+                return ch.merge_at(row.to_u32(), col.to_u32())
+            }
+        }
+        return .None
+    }
+    let .Some(sheet) = s.active_sheet_id() else { return .None }
+    let .Some(all_rows) = s.document.rows(sheet) else { return .None }
+    let .Some(all_cols) = s.document.columns(sheet) else { return .None }
+    let .Some(rid) = all_rows.get_cloned(row) else { return .None }
+    let .Some(cid) = all_cols.get_cloned(col) else { return .None }
+    if (try s.document.presentation(sheet)) is .Ok(pres) {
+        for m in pres.merges {
+            if m.contains(rid, cid) {
+                let sr: u32 = find_row_index(all_rows.view_of(), m.rows[0]) ?? row.to_u32()
+                let sc: u32 = find_col_index(all_cols.view_of(), m.columns[0]) ?? col.to_u32()
+                let er: u32 = sr + (m.rows.len().to_u32() - 1u32)
+                let ec: u32 = sc + (m.columns.len().to_u32() - 1u32)
+                return .Some(MergeRect { start_row: sr, start_column: sc, end_row: er, end_column: ec })
+            }
+        }
+    }
+    .None
+}
+
+priv fn SpreadsheetSession.display_cell_basic(
+    s: SpreadsheetSession,
+    row: u64,
+    col: u64,
+) -> (str, bool, bool, Option<u32>) {
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            if book.cells.lookup((sh.index, row.to_u32(), col.to_u32())) is .Some(cell) {
+                return (cell.text, cell.numeric, cell.input.starts_with("="), cell.format_color)
+            }
+        }
+        return ("", false, false, .None)
+    }
+    let .Some(cref) = s.cell_ref(row, col) else {
+        return ("", false, false, .None)
+    }
+    let is_formula: bool = match s.document.cell(cref) {
+        .Some(st) => st.input is .Formula { .. }
+        .None => false
+    }
+    let value = s.document.value(cref)
+    let fmt_code: str = s.cell_number_format(row, col)
+    match value {
+        .Blank => ("", false, is_formula, .None)
+        .Number(n) => {
+            let ds = s.document.date_system()
+            let painted = if ds == .Excel1900 {
+                paint_number(n, fmt_code)
+            } else {
+                paint_number_in(ds, n, fmt_code)
+            }
+            (painted.text, true, is_formula, painted.color)
+        }
+        .Text(t) => (t, false, is_formula, .None)
+        .Boolean(b) => (if b { "TRUE" } else { "FALSE" }, false, is_formula, .None)
+        .Error(e) => (e, false, is_formula, .Some(0xF87171u32))
+    }
+}
+
+priv fn SpreadsheetSession.input_text(s: SpreadsheetSession, row: u64, col: u64) -> str {
+    if s.browse is .Some(book) {
+        if book.sheets.get_view(s.active) is .Some(sh) {
+            if book.cells.lookup((sh.index, row.to_u32(), col.to_u32())) is .Some(cell) {
+                return cell.input
+            }
+        }
+        return ""
+    }
+    let .Some(cref) = s.cell_ref(row, col) else { return "" }
+    let .Some(state) = s.document.cell(cref) else { return "" }
+    match state.input {
+        .Formula { formula } => formula.source
+        .Value { value } => literal_text(value)
+    }
+}
+
+priv fn SpreadsheetSession.reveal(mut s: SpreadsheetSession, row: u64, col: u64) {
+    let vis_r: u64 = s.fit_rows.to_u64()
+    let vis_c: u64 = s.fit_columns.to_u64()
+    if row < s.origin_row {
+        s.origin_row = row
+    } else if row >= s.origin_row + vis_r {
+        s.origin_row = row + 1 - vis_r
+    }
+    if col < s.origin_col {
+        s.origin_col = col
+    } else if col >= s.origin_col + vis_c {
+        s.origin_col = col + 1 - vis_c
+    }
+    s.clamp_origin()
+}
+
+priv fn SpreadsheetSession.clamp_origin(mut s: SpreadsheetSession) {
+    let (rows, cols) = s.sheet_bounds()
+    let max_row: u64 = if rows > 1 { rows - 1 } else { 0 }
+    let max_col: u64 = if cols > 1 { cols - 1 } else { 0 }
+    if s.origin_row > max_row { s.origin_row = max_row }
+    if s.origin_col > max_col { s.origin_col = max_col }
+}
+
+priv fn SpreadsheetSession.clamp_view(mut s: SpreadsheetSession) {
+    let count = s.document.sheet_order.len()
+    if count == 0 {
+        s.active = 0
+        s.selection = .None
+        s.anchor = .None
+        s.formula_draft = ""
+        return
+    }
+    if s.active >= count {
+        s.active = count - 1
+        s.selection = .None
+        s.anchor = .None
+        s.formula_draft = ""
+    }
+    if s.selection is .Some(addr) {
+        if s.browse is .None && s.cell_ref(addr.row, addr.col) is .None {
+            s.selection = .None
+            s.anchor = .None
+            s.formula_draft = ""
+        }
+    }
+}
+
+priv fn BrowseBook.set_cell_number_format(
+    mut b: BrowseBook,
+    sheet_idx: u32,
+    row: u32,
+    col: u32,
+    code: str,
+) {
+    let key = (sheet_idx, row, col)
+    let prev = b.cells.lookup(key)
+    let kept_input: str = match prev {
+        .Some(c) => c.input.clone()
+        .None => ""
+    }
+    let value = b.workbook.value(omasheets.calc.CellId { sheet: sheet_idx, row, column: col })
+    let (text, numeric, format_color) = display_calc_value(value, code, b.date_system)
+    b.cells.insert(
+        key,
+        BrowseCell {
+            text
+            input: kept_input
+            numeric
+            format_color
+            format_code: code.clone()
+        },
+    )
+}
+
+priv fn BrowseBook.apply_input(
+    mut b: BrowseBook,
+    active_sheet: u64,
+    row: u32,
+    col: u32,
+    source: str,
+) fails { omasheets.calc.FormulaError } {
+    let .Some(sh) = b.sheets.get_view(active_sheet) else {
+        fail omasheets.calc.FormulaError.UnknownSheet("missing")
+    }
+    let sheet_idx: u32 = sh.index
+    let cell_id = omasheets.calc.CellId { sheet: sheet_idx, row, column: col }
+    let trimmed: str = source.trim()
+    if trimmed.is_empty() {
+        let _ = b.workbook.clear(cell_id)
+    } else if trimmed.starts_with("=") {
+        let _ = b.workbook.set_formula(cell_id, trimmed)?
+    } else if omasheets.calc.eq_ascii_ci(trimmed, "TRUE") {
+        let _ = b.workbook.set_boolean(cell_id, true)
+    } else if omasheets.calc.eq_ascii_ci(trimmed, "FALSE") {
+        let _ = b.workbook.set_boolean(cell_id, false)
+    } else if (try std.num.parse_f64(trimmed)) is .Ok(num) && num.is_finite() {
+        let _ = b.workbook.set_number(cell_id, num)
+    } else {
+        let _ = b.workbook.set_text(cell_id, trimmed)
+    }
+    let cur_sh = b.sheets[active_sheet]
+    let next_rows = max_u64(cur_sh.rows, row.to_u64() + 1)
+    let next_cols = max_u64(cur_sh.columns, col.to_u64() + 1)
+    b.sheets[active_sheet] = BrowseSheet {
+        name: cur_sh.name.clone()
+        index: cur_sh.index
+        rows: next_rows
+        columns: next_cols
+    }
+    let input_val: str = if trimmed.is_empty() {
+        ""
+    } else if trimmed.starts_with("=") {
+        formula_source(trimmed)
+    } else {
+        trimmed.clone()
+    }
+    b.repaint_cell(sheet_idx, row, col, .Some(input_val))
+    // Re-paint all formula cells so dependents show updated calculated values.
+    let keys: Vec<(u32, u32, u32)> = []
+    for k in b.cells.keys_view() {
+        if !(k.0 == sheet_idx && k.1 == row && k.2 == col) {
+            if b.cells.lookup(k) is .Some(existing) && existing.input.starts_with("=") {
+                keys.push(k)
+            }
+        }
+    }
+    for k in keys {
+        b.repaint_cell(k.0, k.1, k.2, .None)
+    }
+}
+
+priv fn BrowseBook.repaint_cell(
+    mut b: BrowseBook,
+    sheet_idx: u32,
+    row: u32,
+    col: u32,
+    new_input: Option<str>,
+) {
+    let key = (sheet_idx, row, col)
+    let prev = b.cells.lookup(key)
+    let fmt_code: str = match prev {
+        .Some(c) => c.format_code.clone()
+        .None => ""
+    }
+    let kept_input: str = match new_input {
+        .Some(inp) => inp.clone()
+        .None => match prev {
+            .Some(c) => c.input.clone()
+            .None => ""
+        }
+    }
+    let value = b.workbook.value(omasheets.calc.CellId { sheet: sheet_idx, row, column: col })
+    let (text, numeric, format_color) = display_calc_value(value, fmt_code, b.date_system)
+    b.cells.insert(
+        key,
+        BrowseCell {
+            text
+            input: kept_input
+            numeric
+            format_color
+            format_code: fmt_code
+        },
+    )
+}
+
+pub fn format_a1(row: u64, col: u64) -> str
+    ensures { s => !s.is_empty() }
+{
+    let letters = omasheets.core.column_letters(col)
+    let r1: u64 = row + 1
+    "$letters$r1"
+}
+
+priv fn resolved_from_core_style(st: omasheets.core.CellStyle) -> ResolvedCellStyle {
+    let fill: Option<u32> = match st.background {
+        .Some(hex) => parse_hex_rgb(hex)
+        .None => .None
+    }
+    let font: Option<u32> = match st.foreground {
+        .Some(hex) => parse_hex_rgb(hex)
+        .None => .None
+    }
+    let sz: Option<f32> = match st.font_size {
+        .Some(v) => .Some(v.to_f32())
+        .None => .None
+    }
+    ResolvedCellStyle {
+        fill
+        font
+        bold: st.bold
+        italic: st.italic
+        underline: st.underline
+        font_size: sz
+        alignment: st.alignment
+        border: st.border
+        wrap: st.wrap
+    }
+}
+
+priv fn find_row_index(rows: [omasheets.core.RowId], target: omasheets.core.RowId) -> Option<u32> {
+    for i in 0..rows.len() {
+        if rows[i] == target { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn find_col_index(cols: [omasheets.core.ColumnId], target: omasheets.core.ColumnId) -> Option<u32> {
+    for i in 0..cols.len() {
+        if cols[i] == target { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn hex_digit(n: u32) -> u8 {
+    if n < 10u32 { '0' + n.to_u8() } else { 'a' + (n - 10u32).to_u8() }
+}
+
+priv fn format_hex_rgb(rgb: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(7)
+    out.push_byte('#')
+    out.push_byte(hex_digit((rgb >> 20u32) & 0xFu32))
+    out.push_byte(hex_digit((rgb >> 16u32) & 0xFu32))
+    out.push_byte(hex_digit((rgb >> 12u32) & 0xFu32))
+    out.push_byte(hex_digit((rgb >> 8u32) & 0xFu32))
+    out.push_byte(hex_digit((rgb >> 4u32) & 0xFu32))
+    out.push_byte(hex_digit(rgb & 0xFu32))
+    out.to_str() ?? "#000000"
+}
+
+priv fn cell_command(sheet: omasheets.core.SheetId, a1: str, source: str) -> omasheets.core.Command {
+    let trimmed: str = source.trim()
+    if trimmed.is_empty() {
+        return .ClearCell { sheet, a1: a1.clone() }
+    }
+    if trimmed.starts_with("=") {
+        return .SetFormula { sheet, a1: a1.clone(), source: trimmed }
+    }
+    if omasheets.calc.eq_ascii_ci(trimmed, "true") {
+        return .SetValue { sheet, a1: a1.clone(), value: .Boolean(true) }
+    }
+    if omasheets.calc.eq_ascii_ci(trimmed, "false") {
+        return .SetValue { sheet, a1: a1.clone(), value: .Boolean(false) }
+    }
+    if (try std.num.parse_f64(trimmed)) is .Ok(num) && num.is_finite() {
+        return .SetValue { sheet, a1: a1.clone(), value: .Number(num) }
+    }
+    .SetValue { sheet, a1: a1.clone(), value: .Text(trimmed) }
+}
+
+priv fn literal_text(value: omasheets.core.Literal) -> str {
+    match value {
+        .Blank => ""
+        .Number(n) => format_number_with_code(n, "General")
+        .Text(t) => t.clone()
+        .Boolean(b) => if b { "TRUE" } else { "FALSE" }
+    }
+}
+
+priv fn display_calc_value(
+    value: omasheets.calc.Value,
+    code: str,
+    date_system: omasheets.calc.serial_date.DateSystem,
+) -> (str, bool, Option<u32>) {
+    match value {
+        .Blank => ("", false, .None)
+        .Number(n) => {
+            let painted = paint_number_in(date_system, n, code)
+            (painted.text, true, painted.color)
+        }
+        .Text(t) => (t.clone(), false, .None)
+        .Boolean(b) => (if b { "TRUE" } else { "FALSE" }, false, .None)
+        .Error(err) => (err.label(), false, .Some(0xF87171u32))
+    }
+}
+
+priv fn formula_source(formula: str) -> str {
+    let trimmed = formula.trim()
+    if trimmed.starts_with("=") { trimmed } else { "=$trimmed" }
+}
+
+priv fn parse_hex_rgb(hex: str) -> Option<u32> {
+    if hex.len() != 7 || hex.byte(0) != '#' { return .None }
+    let acc: u32 = 0
+    for i in 1..7 {
+        let b: u8 = hex.byte(i)
+        let nib: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | nib
+    }
+    .Some(acc)
+}
+
+priv fn valid_label(name: str) -> bool {
+    if name.is_empty() || name.trim() != name || name.len() > 255 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_document_name(name: str) -> str {
+    if valid_label(name) { name.clone() } else { "Workbook" }
+}
+
+priv fn unique_sheet_name(raw: str, idx: u64, mut used: Set<str>) -> str {
+    let base: str = if valid_label(raw) {
+        raw.clone()
+    } else {
+        let n = idx + 1
+        "Sheet $n"
+    }
+    if used.insert(base.clone()) {
+        return base
+    }
+    loop (suffix: u64 = 2) {
+        let cand = "$base ($suffix)"
+        if used.insert(cand.clone()) {
+            return cand
+        }
+        continue(suffix + 1)
+    }
+}
+
+/// Exports the active session (native `Document` or browsed `Xlsx`) to deterministic `.xlsx` bytes.
+pub fn SpreadsheetSession.export_xlsx_bytes(s: SpreadsheetSession) -> Vec<u8> fails { omasheets.xlsx.ExportError } {
+    let export_sheets: Vec<omasheets.xlsx.ExportSheet> = []
+    if s.browse is .Some(book) {
+        for sh in book.sheets {
+            let ecells: Vec<omasheets.xlsx.ExportCell> = []
+            for entry in book.cells.entries() {
+                let (key, bcell) = entry
+                if key.0 != sh.index { continue }
+                let cid = omasheets.calc.CellId.new(sh.index, key.1, key.2)
+                let val = book.workbook.value(cid)
+                let f_opt: Option<str> = if bcell.input.starts_with("=") {
+                    .Some(bcell.input.clone())
+                } else {
+                    .None
+                }
+                if !(val is .Blank) || f_opt.is_some() {
+                    ecells.push(omasheets.xlsx.ExportCell {
+                        row: key.1
+                        column: key.2
+                        value: move val
+                        formula: move f_opt
+                    })
+                }
+            }
+            export_sheets.push(omasheets.xlsx.ExportSheet { name: sh.name.clone(), cells: move ecells })
+        }
+    } else {
+        for sid in s.document.sheet_order {
+            let sname = s.document.sheet_name(sid) ?? "Sheet"
+            let rows = s.document.rows(sid) ?? []
+            let cols = s.document.columns(sid) ?? []
+            let ecells: Vec<omasheets.xlsx.ExportCell> = []
+            for r in 0..rows.len() {
+                for c in 0..cols.len() {
+                    let cref = omasheets.core.CellRef { sheet: sid, row: rows[r], column: cols[c] }
+                    let val: omasheets.calc.Value = match s.document.value(cref) {
+                        .Blank => .Blank
+                        .Number(n) => .Number(n)
+                        .Text(t) => .Text(move t)
+                        .Boolean(b) => .Boolean(b)
+                        .Error(e) => {
+                            if e == "#DIV/0!" { .Error(.DivisionByZero) }
+                            else if e == "#N/A" { .Error(.NotAvailable) }
+                            else if e == "#NAME?" { .Error(.InvalidName) }
+                            else if e == "#NULL!" { .Error(.NullIntersection) }
+                            else if e == "#NUM!" { .Error(.InvalidNumber) }
+                            else if e == "#REF!" { .Error(.InvalidReference) }
+                            else { .Error(.InvalidValue) }
+                        }
+                    }
+                    let f_opt: Option<str> = match s.document.cell(cref) {
+                        .Some(st) => match st.input {
+                            .Formula { formula } => s.document.project_formula(cref, formula)
+                            _ => .None
+                        }
+                        .None => .None
+                    }
+                    if !(val is .Blank) || f_opt.is_some() {
+                        ecells.push(omasheets.xlsx.ExportCell {
+                            row: r.to_u32()
+                            column: c.to_u32()
+                            value: move val
+                            formula: move f_opt
+                        })
+                    }
+                }
+            }
+            export_sheets.push(omasheets.xlsx.ExportSheet { name: move sname, cells: move ecells })
+        }
+    }
+    omasheets.xlsx.export_xlsx_bytes(export_sheets.view_of())?
+}
+
+priv fn basename_stem(path: str) -> str {
+    let last_sep: u64 = 0
+    let found_sep: bool = false
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i
+            found_sep = true
+        }
+    }
+    let file = if found_sep && last_sep + 1 < path.len() {
+        path[(last_sep + 1)..path.len()].clone()
+    } else {
+        path.clone()
+    }
+    let last_dot: u64 = 0
+    let found_dot: bool = false
+    for i in 0..file.len() {
+        if file.byte(i) == '.' {
+            last_dot = i
+            found_dot = true
+        }
+    }
+    if found_dot && last_dot > 0 {
+        file[0..last_dot].clone()
+    } else {
+        file
+    }
+}
+
+priv fn offset_u64(origin: u64, delta: i64) -> u64 {
+    if delta >= 0 {
+        origin + delta.to_u64()
+    } else {
+        let mag = (-delta).to_u64()
+        if origin > mag { origin - mag } else { 0 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shift_u64(idx: u64, delta: i64, len: u64) -> u64
+    ensures { r => len == 0 || r < len }
+{
+    if len == 0 { return 0 }
+    let last = len - 1
+    let moved = offset_u64(idx, delta)
+    if moved > last { last } else { moved }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32
+    requires lo <= hi
+    ensures { r => r >= lo && r <= hi }
+{
+    if v < lo { lo } else if v > hi { hi } else { v }
+}

@@ -1,0 +1,162 @@
+/// Deterministic pure-Blood `.xlsx` archive writer over `pkg/zip`.
+namespace omasheets.xlsx
+
+@derive(Eq, Show)
+pub struct ExportCell {
+    pub row: u32
+    pub column: u32
+    pub value: omasheets.calc.Value
+    pub formula: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ExportSheet {
+    pub name: str
+    pub cells: Vec<ExportCell>
+}
+
+@derive(Eq, Show)
+pub enum ExportError {
+    EmptyWorkbook
+    InvalidSheetName(str)
+    Zip(str)
+}
+
+priv fn cmp_export_cell(a: ExportCell, b: ExportCell) -> Ordering {
+    if a.row < b.row { return .Less }
+    if a.row > b.row { return .Greater }
+    if a.column < b.column { .Less } else if a.column > b.column { .Greater } else { .Equal }
+}
+
+priv fn a1_ref(row: u32, column: u32) -> str {
+    let cols: str = omasheets.calc.column_letters(column)
+    let r1: u32 = row + 1
+    "$cols$r1"
+}
+
+priv fn write_cell_xml(mut out: std.bytes.Bytes, cell: ExportCell) {
+    let rref: str = a1_ref(cell.row, cell.column)
+    let has_f: bool = cell.formula is .Some(f) && !f.is_empty()
+    let fbody: str = match cell.formula {
+        .Some(f) => {
+            let trimmed: str = if f.starts_with("=") { f[1..f.len()].clone() } else { f.clone() }
+            xml_escape(trimmed)
+        }
+        .None => ""
+    }
+    match cell.value {
+        .Blank => {
+            if has_f {
+                out.push_str("<c r=\"$rref\"><f>$fbody</f></c>")
+            }
+        }
+        .Number(n) => {
+            out.push_str("<c r=\"$rref\">")
+            if has_f { out.push_str("<f>$fbody</f>") }
+            out.push_str("<v>$n</v></c>")
+        }
+        .Boolean(b) => {
+            out.push_str("<c r=\"$rref\" t=\"b\">")
+            if has_f { out.push_str("<f>$fbody</f>") }
+            let bv: str = if b { "1" } else { "0" }
+            out.push_str("<v>$bv</v></c>")
+        }
+        .Text(s) => {
+            let esc: str = xml_escape(s)
+            if has_f {
+                out.push_str("<c r=\"$rref\" t=\"str\"><f>$fbody</f><v>$esc</v></c>")
+            } else {
+                out.push_str("<c r=\"$rref\" t=\"inlineStr\"><is><t>$esc</t></is></c>")
+            }
+        }
+        .Error(e) => {
+            let lbl: str = xml_escape(e.label())
+            out.push_str("<c r=\"$rref\" t=\"e\">")
+            if has_f { out.push_str("<f>$fbody</f>") }
+            out.push_str("<v>$lbl</v></c>")
+        }
+    }
+}
+
+priv fn build_worksheet_xml(sheet: ExportSheet) -> str {
+    let sorted: Vec<ExportCell> = []
+    for c in sheet.cells { sorted.push(c.clone()) }
+    sorted.sort_by { a, b => cmp_export_cell(a, b) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    out.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
+    let cur_row: Option<u32> = .None
+    for c in sorted {
+        let skip: bool = c.value is .Blank && (c.formula is .None)
+        if skip { continue }
+        let need_new: bool = match cur_row {
+            .Some(r) => r != c.row
+            .None => true
+        }
+        if need_new {
+            if cur_row.is_some() { out.push_str("</row>") }
+            let r1: u32 = c.row + 1
+            out.push_str("<row r=\"$r1\">")
+            cur_row = .Some(c.row)
+        }
+        write_cell_xml(mut out, c)
+    }
+    if cur_row.is_some() { out.push_str("</row>") }
+    out.push_str("</sheetData></worksheet>")
+    out.to_str() ?? ""
+}
+
+/// Encodes sheets into a deterministic `.xlsx` archive in memory (`caps: []`).
+pub fn export_xlsx_bytes(sheets: [ExportSheet]) -> Vec<u8> fails { ExportError } {
+    if sheets.len() == 0 { fail ExportError.EmptyWorkbook }
+    let archive = zip.Archive.new()
+
+    let ct = std.bytes.Bytes.new()
+    ct.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    ct.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
+    ct.push_str("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
+    ct.push_str("<Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+    ct.push_str("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>")
+
+    let wb = std.bytes.Bytes.new()
+    wb.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    wb.push_str("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>")
+
+    let rels = std.bytes.Bytes.new()
+    rels.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    rels.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+
+    for i in 0..sheets.len() {
+        let sh = sheets[i]
+        if sh.name.trim().is_empty() {
+            fail ExportError.InvalidSheetName(sh.name.clone())
+        }
+        let n: u64 = i + 1
+        let esc_name: str = xml_escape(sh.name)
+        ct.push_str("<Override PartName=\"/xl/worksheets/sheet$n.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+        wb.push_str("<sheet name=\"$esc_name\" sheetId=\"$n\" r:id=\"rId$n\"/>")
+        rels.push_str("<Relationship Id=\"rId$n\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet$n.xml\"/>")
+        let sxml: str = build_worksheet_xml(sh)
+        let sbytes: Vec<u8> = std.bytes.of_str(sxml)
+        archive.put("xl/worksheets/sheet$n.xml", sbytes.view_of(), .Deflated) catch {
+            e => fail ExportError.Zip(std.text.show(e))
+        }
+    }
+
+    ct.push_str("</Types>")
+    wb.push_str("</sheets></workbook>")
+    rels.push_str("</Relationships>")
+
+    let root_rels: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+
+    let ct_b: Vec<u8> = std.bytes.of_str(ct.to_str() ?? "")
+    let rr_b: Vec<u8> = std.bytes.of_str(root_rels)
+    let wb_b: Vec<u8> = std.bytes.of_str(wb.to_str() ?? "")
+    let rl_b: Vec<u8> = std.bytes.of_str(rels.to_str() ?? "")
+
+    archive.put("[Content_Types].xml", ct_b.view_of(), .Deflated) catch { e => fail ExportError.Zip(std.text.show(e)) }
+    archive.put("_rels/.rels", rr_b.view_of(), .Deflated) catch { e => fail ExportError.Zip(std.text.show(e)) }
+    archive.put("xl/workbook.xml", wb_b.view_of(), .Deflated) catch { e => fail ExportError.Zip(std.text.show(e)) }
+    archive.put("xl/_rels/workbook.xml.rels", rl_b.view_of(), .Deflated) catch { e => fail ExportError.Zip(std.text.show(e)) }
+    archive.to_bytes()
+}

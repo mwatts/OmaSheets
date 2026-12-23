@@ -1,0 +1,16 @@
+namespace omasheets.core
+
+// Deterministic stable-ID event-sourced document model for OmaSheets.
+//
+// Every mutation goes through `Document.apply`, which validates the event
+// completely before touching state, so an invalid event leaves the document
+// unchanged. Calculation is delegated to `omasheets.calc`; this package holds
+// zero I/O capabilities.
+
+pub const EVENT_SCHEMA: u16 = 1
+pub const MAX_NAME_CHARS: u64 = 255
+pub const MAX_ACTOR_ID_CHARS: u64 = 128
+pub const MAX_TEXT_CHARS: u64 = 32_768
+pub const MAX_FORMULA_CHARS: u64 = 8_192
+pub const MAX_FORMULA_REFERENCES: u64 = 10_000
+pub const MAX_BATCH: u64 = 10_000
